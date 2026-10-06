@@ -5,6 +5,7 @@ import {
   accountReceivables, 
   purchasers,
   productsInventory,
+  companies,
   transactionProductJunction,
   transactionProductSaleJunction, // NEW
   batchSaleJunction,
@@ -21,6 +22,7 @@ import { alias } from 'drizzle-orm/pg-core';
 
 const sourceAccounts = alias(accounts, 'sourceAccounts');
 const destAccounts = alias(accounts, 'destAccounts');
+const freightSourceAccounts = alias(accounts, 'freightSourceAccounts');
 import { db, insertWithDefaults } from '../db';
 import { eq, desc, sql, count, and, or, like, gte, lte, inArray, isNotNull } from 'drizzle-orm';
 // payablesService and receivablesService removed - functionality moved to transactionsService
@@ -156,6 +158,7 @@ export const transactionsService = {
           remaining_payment: transactions.remaining_payment,
           freight_amount: transactions.freight_amount,
           freight_paid: transactions.freight_paid,
+          freight_source_account_id: transactions.freight_source_account_id,
           profit_loss: transactions.profit_loss, // NEW
           user_id: transactions.user_id, // NEW
           date: transactions.date,
@@ -176,6 +179,8 @@ export const transactionsService = {
           destination_account_name: destAccounts.name,
           destination_account_number: destAccounts.account_number,
           destination_account_type: destAccounts.account_type,
+          freight_source_account_name: freightSourceAccounts.name,
+          freight_source_account_number: freightSourceAccounts.account_number,
           account_payable_name: accountPayables.name,
           account_receivable_name: accountReceivables.name,
           purchaser_name: purchasers.name,
@@ -183,6 +188,7 @@ export const transactionsService = {
         .from(transactions)
         .leftJoin(sourceAccounts, eq(transactions.source_account_id, sourceAccounts.id))
         .leftJoin(destAccounts, eq(transactions.destination_account_id, destAccounts.id))
+        .leftJoin(freightSourceAccounts, eq(transactions.freight_source_account_id, freightSourceAccounts.id))
         .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
         .leftJoin(accountReceivables, eq(transactions.account_receivable_id, accountReceivables.id))
         .leftJoin(purchasers, eq(transactions.purchaser_id, purchasers.id))
@@ -208,8 +214,10 @@ export const transactionsService = {
             transaction.purchaser_name?.toLowerCase().includes(searchTerm) ||
             transaction.source_account_name?.toLowerCase().includes(searchTerm) ||
             transaction.destination_account_name?.toLowerCase().includes(searchTerm) ||
+            transaction.freight_source_account_name?.toLowerCase().includes(searchTerm) ||
             transaction.source_account_number?.toLowerCase().includes(searchTerm) ||
             transaction.destination_account_number?.toLowerCase().includes(searchTerm) ||
+            transaction.freight_source_account_number?.toLowerCase().includes(searchTerm) ||
             transaction.purchase_invoice_number?.toLowerCase().includes(searchTerm) ||
             transaction.payment_invoice_number?.toLowerCase().includes(searchTerm) ||
             transaction.receipt_invoice_number?.toLowerCase().includes(searchTerm) ||
@@ -321,14 +329,16 @@ export const transactionsService = {
               total_amount: transactionProductJunction.total_amount,
               discount: transactionProductJunction.discount,
               discount_per_unit: transactionProductJunction.discount_per_unit,
+              company_id: transactionProductJunction.company_id,
               product_name: productsInventory.name,
               product_brand: productsInventory.brand,
               product_unit: productsInventory.unit,
               product_current_price: productsInventory.current_price,
-              product_company_name: productsInventory.company_name,
+              product_company_name: companies.company_name,
             })
             .from(transactionProductJunction)
             .leftJoin(productsInventory, eq(transactionProductJunction.product_id, productsInventory.id))
+            .leftJoin(companies, eq(transactionProductJunction.company_id, companies.id))
             .where(inArray(transactionProductJunction.transaction_id, transactionIds));
 
           // Group product junctions by transaction_id
@@ -400,6 +410,7 @@ export const transactionsService = {
           remaining_payment: transactions.remaining_payment,
           freight_amount: transactions.freight_amount,
           freight_paid: transactions.freight_paid,
+          freight_source_account_id: transactions.freight_source_account_id,
           profit_loss: transactions.profit_loss, // NEW
           user_id: transactions.user_id, // NEW
           date: transactions.date,
@@ -426,6 +437,13 @@ export const transactionsService = {
             account_type: destAccounts.account_type,
             balance: destAccounts.balance,
           },
+          freight_source_account: {
+            id: freightSourceAccounts.id,
+            name: freightSourceAccounts.name,
+            account_number: freightSourceAccounts.account_number,
+            account_type: freightSourceAccounts.account_type,
+            balance: freightSourceAccounts.balance,
+          },
           accountPayable: {
             id: accountPayables.id,
             name: accountPayables.name,
@@ -449,6 +467,7 @@ export const transactionsService = {
         .from(transactions)
         .leftJoin(sourceAccounts, eq(transactions.source_account_id, sourceAccounts.id))
         .leftJoin(destAccounts, eq(transactions.destination_account_id, destAccounts.id))
+        .leftJoin(freightSourceAccounts, eq(transactions.freight_source_account_id, freightSourceAccounts.id))
         .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
         .leftJoin(accountReceivables, eq(transactions.account_receivable_id, accountReceivables.id))
         .leftJoin(purchasers, eq(transactions.purchaser_id, purchasers.id))
@@ -478,14 +497,16 @@ export const transactionsService = {
             total_amount: transactionProductJunction.total_amount,
             discount: transactionProductJunction.discount,
             discount_per_unit: transactionProductJunction.discount_per_unit,
+            company_id: transactionProductJunction.company_id,
             product_name: productsInventory.name,
             product_brand: productsInventory.brand,
             product_unit: productsInventory.unit,
             product_current_price: productsInventory.current_price,
-            product_company_name: productsInventory.company_name,
+            product_company_name: companies.company_name,
           })
           .from(transactionProductJunction)
           .leftJoin(productsInventory, eq(transactionProductJunction.product_id, productsInventory.id))
+          .leftJoin(companies, eq(transactionProductJunction.company_id, companies.id))
           .where(eq(transactionProductJunction.transaction_id, id))
           .orderBy(transactionProductJunction.created_at);
 
@@ -2370,7 +2391,6 @@ export const transactionsService = {
           discount: product.discount || null, // NEW: Total discount amount
           discount_per_unit: product.discount_per_unit || null, // NEW: Discount per unit
           company_id: currentProduct.company_id || null,
-          company_name: currentProduct.company_name || null,
         };
 
         const processedJunction = await insertWithDefaults('transaction_product_junction', junctionData);
@@ -2581,6 +2601,14 @@ export const transactionsService = {
         const advancePayment = parseFloat(processedTransaction.paid_amount?.toString() || '0');
         const freightAmount = toNumber(processedTransaction.freight_amount);
         const freightPaid = processedTransaction.freight_paid === true;
+        const freightSourceAccountId = (processedTransaction as any).freight_source_account_id || null;
+
+        if (freightPaid && freightAmount > 0 && !freightSourceAccountId) {
+          throw new Error('Freight source account is required when freight is marked as paid');
+        }
+        if ((!freightPaid || freightAmount <= 0) && freightSourceAccountId) {
+          (processedTransaction as any).freight_source_account_id = null;
+        }
         
         // Outstanding = (base bill - paid) + unpaid freight
         const remainingPayment = calculateOutstandingWithFreight({
@@ -2619,7 +2647,14 @@ export const transactionsService = {
           }
 
           currentBalance = parseFloat(account.balance.toString());
-          newBalance = currentBalance - advancePayment;
+          // If freight is also paid from the same account, reserve both amounts
+          const sameAccountFreight =
+            freightPaid &&
+            freightAmount > 0 &&
+            freightSourceAccountId === processedTransaction.source_account_id
+              ? freightAmount
+              : 0;
+          newBalance = currentBalance - advancePayment - sameAccountFreight;
 
           // Check if sufficient balance
           if (newBalance < 0) {
@@ -2627,9 +2662,47 @@ export const transactionsService = {
           }
         }
 
-        // Update transaction with opening and closing balances
-        processedTransaction.opening_balance = currentBalance.toString();
-        processedTransaction.closing_balance = newBalance.toString();
+        // Freight cash deduction (separate account or same — applied after goods payment calc)
+        let freightAccountOpening = 0;
+        let freightAccountClosing = 0;
+        if (freightPaid && freightAmount > 0 && freightSourceAccountId) {
+          const [freightAccount] = await tx
+            .select({ id: accounts.id, balance: accounts.balance })
+            .from(accounts)
+            .where(eq(accounts.id, freightSourceAccountId));
+
+          if (!freightAccount) {
+            throw new Error('Freight source account not found');
+          }
+
+          freightAccountOpening = parseFloat(freightAccount.balance.toString());
+
+          if (freightSourceAccountId === processedTransaction.source_account_id && advancePayment > 0) {
+            // Already reserved in newBalance above; closing is that balance
+            freightAccountClosing = newBalance;
+          } else {
+            freightAccountClosing = freightAccountOpening - freightAmount;
+            if (freightAccountClosing < 0) {
+              throw new Error('Insufficient balance in the freight payment account');
+            }
+          }
+        }
+
+        // Update transaction with opening and closing balances (cash that moved)
+        // Prefer goods payment account; if only freight moved cash, use freight account balances
+        const goodsCashMoved = advancePayment > 0 && !!processedTransaction.source_account_id;
+        const freightCashMoved = freightPaid && freightAmount > 0 && !!freightSourceAccountId;
+
+        if (goodsCashMoved) {
+          processedTransaction.opening_balance = currentBalance.toString();
+          processedTransaction.closing_balance = newBalance.toString();
+        } else if (freightCashMoved) {
+          processedTransaction.opening_balance = freightAccountOpening.toString();
+          processedTransaction.closing_balance = freightAccountClosing.toString();
+        } else {
+          processedTransaction.opening_balance = currentBalance.toString();
+          processedTransaction.closing_balance = newBalance.toString();
+        }
         
         // Create the transaction first
         const [newTransaction] = await tx
@@ -2669,6 +2742,25 @@ export const transactionsService = {
               updated_at: sql`now()`
             })
             .where(eq(accounts.id, processedTransaction.source_account_id));
+        }
+
+        // Deduct freight from freight source account when paid (skip if already deducted with goods payment)
+        if (
+          freightPaid &&
+          freightAmount > 0 &&
+          freightSourceAccountId &&
+          !(
+            freightSourceAccountId === processedTransaction.source_account_id &&
+            advancePayment > 0
+          )
+        ) {
+          await tx
+            .update(accounts)
+            .set({
+              balance: freightAccountClosing,
+              updated_at: sql`now()`,
+            })
+            .where(eq(accounts.id, freightSourceAccountId));
         }
 
         // Process each product for batch creation
@@ -2738,7 +2830,6 @@ export const transactionsService = {
             discount: productCalc.discount || null, // NEW: Total discount amount
             discount_per_unit: productCalc.discount_per_unit || null, // NEW: Discount per unit
             company_id: currentProduct.company_id || null,
-            company_name: currentProduct.company_name || null,
             // inventory_history_id removed - no longer needed
           };
 
@@ -3112,7 +3203,6 @@ export const transactionsService = {
             discount: returnItem.discount || null,
             discount_per_unit: returnItem.discount_per_unit || null,
             company_id: product.company_id || null,
-            company_name: product.company_name || null,
           };
 
           const processedJunction = await insertWithDefaults('transaction_product_junction', junctionData);
@@ -3407,7 +3497,6 @@ export const transactionsService = {
             discount: returnItem.discount || null,
             discount_per_unit: returnItem.discount_per_unit || null,
             company_id: product.company_id || null,
-            company_name: product.company_name || null,
           };
 
           const processedJunction = await insertWithDefaults('transaction_product_junction', junctionData);

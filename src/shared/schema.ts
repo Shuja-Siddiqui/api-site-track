@@ -376,10 +376,12 @@ export const transactions = pgTable("transactions", {
   paid_amount: decimal("paid_amount", { precision: 15, scale: 2 }),
   remaining_payment: decimal("remaining_payment", { precision: 15, scale: 2 }),
   date: timestamp("date"),
-  // Logistics / freight tracking (phase 1: only affects AP/AR outstanding via freight_paid)
+  // Logistics / freight tracking
   freight_amount: decimal("freight_amount", { precision: 15, scale: 2 }).default("0.00").notNull(),
   // When true, freight is considered fully paid and should NOT be added to AP/AR outstanding.
   freight_paid: boolean("freight_paid").default(false).notNull(),
+  /** Cash/bank account that paid freight when freight_paid is true */
+  freight_source_account_id: varchar("freight_source_account_id").references(() => accounts.id),
   purchase_invoice_number: varchar("purchase_invoice_number", { length: 50 }),
   sale_invoice_number: varchar("sale_invoice_number", { length: 50 }),
   payment_invoice_number: varchar("payment_invoice_number", { length: 50 }),
@@ -452,7 +454,6 @@ export const transactionProductJunction = pgTable("transaction_product_junction"
   discount: decimal("discount", { precision: 15, scale: 2 }),
   discount_per_unit: decimal("discount_per_unit", { precision: 15, scale: 2 }),
   company_id: varchar("company_id").references(() => companies.id),
-  company_name: varchar("company_name", { length: 200 }),
   created_at: timestamp("created_at").defaultNow().notNull(),
   updated_at: timestamp("updated_at").defaultNow().notNull(),
 });
@@ -574,6 +575,7 @@ const insertTransactionSchemaBase = createInsertSchema(transactions).omit({
   total_amount: z.string().optional(),
   freight_amount: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid freight amount format").optional(),
   freight_paid: z.boolean().optional(),
+  freight_source_account_id: z.string().nullable().optional(),
   opening_balance: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid opening balance format").optional(),
   closing_balance: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid closing balance format").optional(),
   description: z.string().optional(),
@@ -703,8 +705,7 @@ export const insertTransactionProductJunctionSchema = createInsertSchema(transac
   type: z.string().max(50, "Type must be 50 characters or less").optional(),
   discount: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid discount format").optional(),
   discount_per_unit: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid discount per unit format").optional(),
-  company_id: z.string().optional(),
-  company_name: z.string().max(200, "Company name must be 200 characters or less").optional(),
+  company_id: z.string().optional().nullable(),
 });
 
 // Validation schemas for transaction product sale junction

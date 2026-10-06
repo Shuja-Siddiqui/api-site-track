@@ -145,7 +145,8 @@ export const dbConfig = {
       'account_payable_id', 'account_receivable_id', 'purchaser_id', 'product_id', 
       'source_account_id', 'destination_account_id', 'inventory_history_id',
       'transaction_id', 'batch_id', 'transaction_product_junction_id',
-      'location_account_receivable_id',
+      'location_account_receivable_id', 'company_id', 'freight_source_account_id',
+      'agency_id',
     ];
     
     foreignKeyFields.forEach(field => {

@@ -17,6 +17,7 @@
     "seed:dispatch": "node scripts/seed-dispatch-test-data.js",
     "test:dispatch": "node scripts/test-dispatch-logistics.mjs",
     "flush:dispatch": "node scripts/flush-dispatch-test-data.mjs",
+    "flush:ops": "node scripts/flush-ops-data.js",
     "db:push": "drizzle-kit push --force",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",

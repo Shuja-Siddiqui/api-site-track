@@ -1,6 +1,24 @@
-import { purchasers, type Purchaser, type InsertPurchaser } from '../shared/schema';
+import { purchasers, companies, type Purchaser, type InsertPurchaser } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, count, and, or, like } from 'drizzle-orm';
+import { eq, desc, sql, count, or, like } from 'drizzle-orm';
+
+export type PurchaserWithCompany = Purchaser & {
+  company_id?: string | null;
+  company_name?: string | null;
+};
+
+const purchaserWithCompanySelect = {
+  id: purchasers.id,
+  name: purchasers.name,
+  number: purchasers.number,
+  cnic: purchasers.cnic,
+  city: purchasers.city,
+  status: purchasers.status,
+  created_at: purchasers.created_at,
+  updated_at: purchasers.updated_at,
+  company_id: companies.id,
+  company_name: companies.company_name,
+};
 
 export const purchasersService = {
   // Get all purchasers with filtering and pagination
@@ -12,7 +30,12 @@ export const purchasersService = {
     limit?: number;
   }) {
     try {
-      let query = db.select().from(purchasers).orderBy(desc(purchasers.created_at)).$dynamic();
+      let query = db
+        .select(purchaserWithCompanySelect)
+        .from(purchasers)
+        .leftJoin(companies, eq(companies.purchaser_id, purchasers.id))
+        .orderBy(desc(purchasers.created_at))
+        .$dynamic();
 
       // Apply filters
       if (filters?.search) {
@@ -49,9 +72,13 @@ export const purchasersService = {
   },
 
   // Get purchaser by ID
-  async getPurchaserById(id: string): Promise<Purchaser | null> {
+  async getPurchaserById(id: string): Promise<PurchaserWithCompany | null> {
     try {
-      const [purchaser] = await db.select().from(purchasers).where(eq(purchasers.id, id));
+      const [purchaser] = await db
+        .select(purchaserWithCompanySelect)
+        .from(purchasers)
+        .leftJoin(companies, eq(companies.purchaser_id, purchasers.id))
+        .where(eq(purchasers.id, id));
       return purchaser || null;
     } catch (error) {
       console.error('Error in getPurchaserById service:', error);
