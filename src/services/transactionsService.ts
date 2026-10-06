@@ -1,0 +1,3516 @@
+import { 
+  transactions, 
+  accounts, 
+  accountPayables, 
+  accountReceivables, 
+  purchasers,
+  productsInventory,
+  transactionProductJunction,
+  transactionProductSaleJunction, // NEW
+  batchSaleJunction,
+  batchInventory,
+  type Transaction, 
+  type InsertTransaction,
+  type InsertBatchSaleJunction,
+  type InsertTransactionProductSaleJunction // NEW
+} from '../shared/schema';
+import { batchInventoryService } from './batchInventoryService';
+
+// Create aliases for accounts table using Drizzle's alias function
+import { alias } from 'drizzle-orm/pg-core';
+
+const sourceAccounts = alias(accounts, 'sourceAccounts');
+const destAccounts = alias(accounts, 'destAccounts');
+import { db, insertWithDefaults } from '../db';
+import { eq, desc, sql, count, and, or, like, gte, lte, inArray, isNotNull } from 'drizzle-orm';
+// payablesService and receivablesService removed - functionality moved to transactionsService
+
+const toNumber = (value: string | number | null | undefined): number => {
+  if (value === null || value === undefined) return 0;
+  const parsed = parseFloat(value.toString());
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const calculateOutstandingWithFreight = (params: {
+  totalAmount: string | number | null | undefined;
+  paidAmount: string | number | null | undefined;
+  freightAmount: string | number | null | undefined;
+  freightPaid: boolean | null | undefined;
+}): number => {
+  const totalAmount = toNumber(params.totalAmount);
+  const paidAmount = toNumber(params.paidAmount);
+  const freightAmount = toNumber(params.freightAmount);
+  const includeFreightInOutstanding = params.freightPaid !== true;
+  return (totalAmount - paidAmount) + (includeFreightInOutstanding ? freightAmount : 0);
+};
+
+export const transactionsService = {
+  // Get all transactions with optional filtering and pagination
+  async getAllTransactions(filters?: {
+    search?: string;
+    type?: string;
+    account_payable_id?: string;
+    account_receivable_id?: string;
+    agency_id?: string;
+    product_id?: string;
+    site_purchases?: string;
+    purchaser_id?: string;
+    source_account_id?: string;
+    destination_account_id?: string;
+    mode_of_payment?: string;
+    stock_destination?: string;
+    date_from?: string;
+    date_to?: string;
+    page?: number;
+    limit?: number;
+  }) {
+    try {
+      // Build conditions array
+      const conditions = [];
+
+      if (filters?.type) {
+        // Support multiple types separated by comma, or single type
+        const types = filters.type.split(',').map(t => t.trim()).filter(t => t);
+        if (types.length === 1) {
+          conditions.push(eq(transactions.type, types[0] as any));
+        } else if (types.length > 1) {
+          conditions.push(inArray(transactions.type, types as any[]));
+        }
+      }
+
+      if (filters?.account_payable_id) {
+        conditions.push(eq(transactions.account_payable_id, filters.account_payable_id));
+      }
+
+      if (filters?.account_receivable_id) {
+        conditions.push(eq(transactions.account_receivable_id, filters.account_receivable_id));
+      }
+
+      if (filters?.agency_id) {
+        conditions.push(
+          sql`${transactions.account_receivable_id} IN (
+            SELECT ${accountReceivables.id} FROM ${accountReceivables}
+            WHERE ${accountReceivables.agency_id} = ${filters.agency_id}
+          )`
+        );
+      }
+
+      if (filters?.product_id) {
+        conditions.push(
+          sql`EXISTS (
+            SELECT 1 FROM ${transactionProductJunction}
+            WHERE ${transactionProductJunction.transaction_id} = ${transactions.id}
+              AND ${transactionProductJunction.product_id} = ${filters.product_id}
+          )`
+        );
+      }
+
+      if (filters?.site_purchases === 'true') {
+        conditions.push(isNotNull(transactions.account_receivable_id));
+        conditions.push(eq(transactions.type, 'purchase'));
+      }
+
+      if (filters?.stock_destination) {
+        conditions.push(eq(transactions.stock_destination, filters.stock_destination as 'warehouse' | 'client'));
+      }
+
+      if (filters?.purchaser_id) {
+        conditions.push(eq(transactions.purchaser_id, filters.purchaser_id));
+      }
+
+      if (filters?.source_account_id) {
+        conditions.push(eq(transactions.source_account_id, filters.source_account_id));
+      }
+
+      if (filters?.destination_account_id) {
+        conditions.push(eq(transactions.destination_account_id, filters.destination_account_id));
+      }
+
+      if (filters?.mode_of_payment) {
+        conditions.push(eq(transactions.mode_of_payment, filters.mode_of_payment as any));
+      }
+
+      if (filters?.date_from) {
+        conditions.push(gte(transactions.date, new Date(filters.date_from)));
+      }
+
+      if (filters?.date_to) {
+        conditions.push(lte(transactions.date, new Date(filters.date_to)));
+      }
+
+      // Build query with conditions
+      const baseQuery = db
+        .select({
+          id: transactions.id,
+          type: transactions.type,
+          source_account_id: transactions.source_account_id,
+          destination_account_id: transactions.destination_account_id,
+          total_amount: transactions.total_amount,
+          opening_balance: transactions.opening_balance,
+          closing_balance: transactions.closing_balance,
+          description: transactions.description,
+          mode_of_payment: transactions.mode_of_payment,
+          paid_amount: transactions.paid_amount,
+          remaining_payment: transactions.remaining_payment,
+          freight_amount: transactions.freight_amount,
+          freight_paid: transactions.freight_paid,
+          profit_loss: transactions.profit_loss, // NEW
+          user_id: transactions.user_id, // NEW
+          date: transactions.date,
+          account_payable_id: transactions.account_payable_id,
+          account_receivable_id: transactions.account_receivable_id,
+          purchaser_id: transactions.purchaser_id,
+          stock_destination: transactions.stock_destination,
+          purchase_invoice_number: transactions.purchase_invoice_number,
+          payment_invoice_number: transactions.payment_invoice_number,
+          receipt_invoice_number: transactions.receipt_invoice_number,
+          sale_invoice_number: transactions.sale_invoice_number,
+          created_at: transactions.created_at,
+          updated_at: transactions.updated_at,
+          // Related data
+          source_account_name: sourceAccounts.name,
+          source_account_number: sourceAccounts.account_number,
+          source_account_type: sourceAccounts.account_type,
+          destination_account_name: destAccounts.name,
+          destination_account_number: destAccounts.account_number,
+          destination_account_type: destAccounts.account_type,
+          account_payable_name: accountPayables.name,
+          account_receivable_name: accountReceivables.name,
+          purchaser_name: purchasers.name,
+        })
+        .from(transactions)
+        .leftJoin(sourceAccounts, eq(transactions.source_account_id, sourceAccounts.id))
+        .leftJoin(destAccounts, eq(transactions.destination_account_id, destAccounts.id))
+        .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
+        .leftJoin(accountReceivables, eq(transactions.account_receivable_id, accountReceivables.id))
+        .leftJoin(purchasers, eq(transactions.purchaser_id, purchasers.id))
+        .orderBy(desc(transactions.created_at));
+
+      let transactionsList;
+      if (conditions.length > 0) {
+        transactionsList = await baseQuery.where(and(...conditions));
+      } else {
+        transactionsList = await baseQuery;
+      }
+
+      // Apply search filter (comprehensive search across all fields)
+      if (filters?.search) {
+        const searchTerm = filters.search.toLowerCase();
+        transactionsList = transactionsList.filter(transaction => {
+          // Search in text fields
+          const textMatches = 
+            transaction.id?.toLowerCase().includes(searchTerm) ||
+            transaction.description?.toLowerCase().includes(searchTerm) ||
+            transaction.account_payable_name?.toLowerCase().includes(searchTerm) ||
+            transaction.account_receivable_name?.toLowerCase().includes(searchTerm) ||
+            transaction.purchaser_name?.toLowerCase().includes(searchTerm) ||
+            transaction.source_account_name?.toLowerCase().includes(searchTerm) ||
+            transaction.destination_account_name?.toLowerCase().includes(searchTerm) ||
+            transaction.source_account_number?.toLowerCase().includes(searchTerm) ||
+            transaction.destination_account_number?.toLowerCase().includes(searchTerm) ||
+            transaction.purchase_invoice_number?.toLowerCase().includes(searchTerm) ||
+            transaction.payment_invoice_number?.toLowerCase().includes(searchTerm) ||
+            transaction.receipt_invoice_number?.toLowerCase().includes(searchTerm) ||
+            transaction.sale_invoice_number?.toLowerCase().includes(searchTerm) ||
+            transaction.mode_of_payment?.toLowerCase().includes(searchTerm) ||
+            transaction.type?.toLowerCase().includes(searchTerm);
+          
+          // Search in numeric fields (convert to string for searching, handle decimals)
+          const formatNumberForSearch = (num: string | number | null | undefined): string => {
+            if (num === null || num === undefined) return '';
+            const numStr = String(num);
+            // Remove trailing zeros and decimal point if not needed for better matching
+            return numStr.replace(/\.?0+$/, '');
+          };
+          
+          const numericMatches = 
+            formatNumberForSearch(transaction.total_amount).includes(searchTerm) ||
+            formatNumberForSearch(transaction.paid_amount).includes(searchTerm) ||
+            formatNumberForSearch(transaction.remaining_payment).includes(searchTerm) ||
+            formatNumberForSearch(transaction.opening_balance).includes(searchTerm) ||
+            formatNumberForSearch(transaction.closing_balance).includes(searchTerm) ||
+            String(transaction.total_amount || '').includes(searchTerm) ||
+            String(transaction.paid_amount || '').includes(searchTerm) ||
+            String(transaction.remaining_payment || '').includes(searchTerm);
+          
+          // Search in date fields (multiple formats: ISO, formatted, and raw)
+          const formatDateForSearch = (dateValue: string | Date | null | undefined): string[] => {
+            if (!dateValue) return [];
+            try {
+              // Convert to Date object if it's not already
+              const date = dateValue instanceof Date ? dateValue : new Date(dateValue);
+              // Check if date is valid
+              if (isNaN(date.getTime())) return [];
+              
+              // Convert to string for searching
+              const dateStr = dateValue instanceof Date ? dateValue.toISOString() : String(dateValue);
+              
+              return [
+                dateStr.toLowerCase(), // Raw ISO string
+                date.toLocaleDateString('en-US').toLowerCase(), // US format
+                date.toLocaleDateString('en-GB').toLowerCase(), // UK format
+                date.toISOString().split('T')[0].toLowerCase(), // YYYY-MM-DD
+              ];
+            } catch {
+              // If conversion fails, try to convert to string safely
+              try {
+                const dateStr = dateValue instanceof Date ? dateValue.toISOString() : String(dateValue);
+                return [dateStr.toLowerCase()];
+              } catch {
+                return [];
+              }
+            }
+          };
+          
+          const dateMatches = 
+            formatDateForSearch(transaction.date).some(formatted => formatted.includes(searchTerm)) ||
+            formatDateForSearch(transaction.created_at).some(formatted => formatted.includes(searchTerm)) ||
+            formatDateForSearch(transaction.updated_at).some(formatted => formatted.includes(searchTerm));
+          
+          return textMatches || numericMatches || dateMatches;
+        });
+      }
+
+      // Apply pagination if needed
+      if (filters?.page && filters?.limit) {
+        const offset = (filters.page - 1) * filters.limit;
+        const startIndex = offset;
+        const endIndex = offset + filters.limit;
+        transactionsList = transactionsList.slice(startIndex, endIndex);
+      }
+
+      // If filtering by purchase or sale-type transactions, fetch their product junctions
+      const shouldFetchProductJunctions =
+        filters?.type === 'purchase' ||
+        filters?.type === 'sale' ||
+        filters?.type === 'advance_purchase_inventory' ||
+        filters?.type === 'advance_sale_inventory' ||
+        (!filters?.type &&
+          (transactionsList.some(t => t.type === 'purchase') ||
+           transactionsList.some(t => t.type === 'sale') ||
+           transactionsList.some(t => t.type === 'advance_purchase_inventory') ||
+           transactionsList.some(t => t.type === 'advance_sale_inventory')));
+
+      if (shouldFetchProductJunctions) {
+        const transactionIds = transactionsList
+          .filter(t =>
+            t.type === 'purchase' ||
+            t.type === 'sale' ||
+            t.type === 'purchase_return' ||
+            t.type === 'sale_return' ||
+            t.type === 'advance_purchase_inventory' ||
+            t.type === 'advance_sale_inventory'
+          )
+          .map(t => t.id);
+
+        if (transactionIds.length > 0) {
+          const productJunctionsMap = new Map<string, any[]>();
+
+          // Fetch all product junctions for these transactions in one query
+          const allProductJunctions = await db
+            .select({
+              transaction_id: transactionProductJunction.transaction_id,
+              id: transactionProductJunction.id,
+              product_id: transactionProductJunction.product_id,
+              quantity: transactionProductJunction.quantity,
+              unit: transactionProductJunction.unit,
+              per_unit_rate: transactionProductJunction.per_unit_rate,
+              unit_price: transactionProductJunction.unit_price,
+              total_amount: transactionProductJunction.total_amount,
+              discount: transactionProductJunction.discount,
+              discount_per_unit: transactionProductJunction.discount_per_unit,
+              product_name: productsInventory.name,
+              product_brand: productsInventory.brand,
+              product_unit: productsInventory.unit,
+              product_current_price: productsInventory.current_price,
+              product_company_name: productsInventory.company_name,
+            })
+            .from(transactionProductJunction)
+            .leftJoin(productsInventory, eq(transactionProductJunction.product_id, productsInventory.id))
+            .where(inArray(transactionProductJunction.transaction_id, transactionIds));
+
+          // Group product junctions by transaction_id
+          for (const junction of allProductJunctions) {
+            if (!productJunctionsMap.has(junction.transaction_id)) {
+              productJunctionsMap.set(junction.transaction_id, []);
+            }
+            productJunctionsMap.get(junction.transaction_id)!.push(junction);
+          }
+
+          // Attach product junctions to transactions
+          transactionsList = transactionsList.map(transaction => {
+            if (
+              transaction.type === 'purchase' ||
+              transaction.type === 'sale' ||
+              transaction.type === 'purchase_return' ||
+              transaction.type === 'sale_return' ||
+              transaction.type === 'advance_purchase_inventory' ||
+              transaction.type === 'advance_sale_inventory'
+            ) {
+              return {
+                ...transaction,
+                productJunctions: productJunctionsMap.get(transaction.id) || [],
+              };
+            }
+            return transaction;
+          });
+        }
+      }
+
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in getAllTransactions service:', error);
+      throw error;
+    }
+  },
+
+  // Get transaction statistics
+
+  // Get transaction by ID
+  async getTransactionById(id: string): Promise<Transaction | null> {
+    try {
+      const [transaction] = await db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.id, id));
+      return transaction || null;
+    } catch (error) {
+      console.error('Error in getTransactionById service:', error);
+      throw error;
+    }
+  },
+
+  // Get transaction with relations by ID
+  async getTransactionWithRelations(id: string) {
+    try {
+      const [transaction] = await db
+        .select({
+          id: transactions.id,
+          type: transactions.type,
+          source_account_id: transactions.source_account_id,
+          destination_account_id: transactions.destination_account_id,
+          total_amount: transactions.total_amount,
+          opening_balance: transactions.opening_balance,
+          closing_balance: transactions.closing_balance,
+          description: transactions.description,
+          mode_of_payment: transactions.mode_of_payment,
+          paid_amount: transactions.paid_amount,
+          remaining_payment: transactions.remaining_payment,
+          freight_amount: transactions.freight_amount,
+          freight_paid: transactions.freight_paid,
+          profit_loss: transactions.profit_loss, // NEW
+          user_id: transactions.user_id, // NEW
+          date: transactions.date,
+          account_payable_id: transactions.account_payable_id,
+          account_receivable_id: transactions.account_receivable_id,
+          purchaser_id: transactions.purchaser_id,
+          stock_destination: transactions.stock_destination,
+          payment_invoice_number: transactions.payment_invoice_number,
+          purchase_invoice_number: transactions.purchase_invoice_number,
+          created_at: transactions.created_at,
+          updated_at: transactions.updated_at,
+          // Related data
+          source_account: {
+            id: sourceAccounts.id,
+            name: sourceAccounts.name,
+            account_number: sourceAccounts.account_number,
+            account_type: sourceAccounts.account_type,
+            balance: sourceAccounts.balance,
+          },
+          destination_account: {
+            id: destAccounts.id,
+            name: destAccounts.name,
+            account_number: destAccounts.account_number,
+            account_type: destAccounts.account_type,
+            balance: destAccounts.balance,
+          },
+          accountPayable: {
+            id: accountPayables.id,
+            name: accountPayables.name,
+            number: accountPayables.number,
+            city: accountPayables.city,
+            address: accountPayables.address,
+          },
+          accountReceivable: {
+            id: accountReceivables.id,
+            name: accountReceivables.name,
+            number: accountReceivables.number,
+            city: accountReceivables.city,
+          },
+          purchaser: {
+            id: purchasers.id,
+            name: purchasers.name,
+            number: purchasers.number,
+            city: purchasers.city,
+          },
+        })
+        .from(transactions)
+        .leftJoin(sourceAccounts, eq(transactions.source_account_id, sourceAccounts.id))
+        .leftJoin(destAccounts, eq(transactions.destination_account_id, destAccounts.id))
+        .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
+        .leftJoin(accountReceivables, eq(transactions.account_receivable_id, accountReceivables.id))
+        .leftJoin(purchasers, eq(transactions.purchaser_id, purchasers.id))
+        .where(eq(transactions.id, id));
+
+      if (!transaction) {
+        return null;
+      }
+
+      // If it's a purchase or sale-like transaction, get the product junctions
+      if (
+        transaction.type === 'purchase' ||
+        transaction.type === 'sale' ||
+        transaction.type === 'purchase_return' ||
+        transaction.type === 'sale_return' ||
+        transaction.type === 'advance_purchase_inventory' ||
+        transaction.type === 'advance_sale_inventory'
+      ) {
+        const productJunctions = await db
+          .select({
+            id: transactionProductJunction.id,
+            product_id: transactionProductJunction.product_id,
+            quantity: transactionProductJunction.quantity,
+            unit: transactionProductJunction.unit,
+            per_unit_rate: transactionProductJunction.per_unit_rate,
+            unit_price: transactionProductJunction.unit_price,
+            total_amount: transactionProductJunction.total_amount,
+            discount: transactionProductJunction.discount,
+            discount_per_unit: transactionProductJunction.discount_per_unit,
+            product_name: productsInventory.name,
+            product_brand: productsInventory.brand,
+            product_unit: productsInventory.unit,
+            product_current_price: productsInventory.current_price,
+            product_company_name: productsInventory.company_name,
+          })
+          .from(transactionProductJunction)
+          .leftJoin(productsInventory, eq(transactionProductJunction.product_id, productsInventory.id))
+          .where(eq(transactionProductJunction.transaction_id, id))
+          .orderBy(transactionProductJunction.created_at);
+
+        return {
+          ...transaction,
+          productJunctions,
+        };
+      }
+
+      return transaction;
+    } catch (error) {
+      console.error('Error in getTransactionWithRelations service:', error);
+      throw error;
+    }
+  },
+
+  // Create new transaction
+  async createTransaction(transactionData: InsertTransaction): Promise<Transaction> {
+    try {
+      const processedTransaction = await insertWithDefaults('transactions', transactionData);
+      
+      // Auto-calculate remaining_payment if total_amount and paid_amount are provided
+      if (processedTransaction.total_amount && processedTransaction.paid_amount !== null && processedTransaction.paid_amount !== undefined) {
+        const remaining = calculateOutstandingWithFreight({
+          totalAmount: processedTransaction.total_amount,
+          paidAmount: processedTransaction.paid_amount,
+          freightAmount: processedTransaction.freight_amount,
+          freightPaid: processedTransaction.freight_paid,
+        });
+        processedTransaction.remaining_payment = remaining.toFixed(2);
+      } else if (processedTransaction.total_amount) {
+        // If only total_amount provided, outstanding is total (+ freight when freight is unpaid)
+        const remaining = calculateOutstandingWithFreight({
+          totalAmount: processedTransaction.total_amount,
+          paidAmount: 0,
+          freightAmount: processedTransaction.freight_amount,
+          freightPaid: processedTransaction.freight_paid,
+        });
+        processedTransaction.remaining_payment = remaining.toFixed(2);
+      } else if (processedTransaction.freight_amount && processedTransaction.freight_paid !== true) {
+        // Allow freight-only outstanding in edge cases where base total is zero/empty
+        processedTransaction.remaining_payment = toNumber(processedTransaction.freight_amount).toFixed(2);
+      }
+      
+      // Handle transfer transactions - create two separate transactions
+      if (processedTransaction.type === 'transfer' && processedTransaction.source_account_id && processedTransaction.destination_account_id && processedTransaction.paid_amount) {
+        const transferAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        // Check if source and destination accounts are the same
+        if (processedTransaction.source_account_id === processedTransaction.destination_account_id) {
+          throw new Error('Source and destination accounts must be different for transfer transactions');
+        }
+        
+        // Get source account balance
+        const [sourceAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+        
+        // Get destination account balance
+        const [destAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+        
+        if (sourceAccount && destAccount) {
+          const sourceBalance = parseFloat(sourceAccount.balance.toString());
+          const destBalance = parseFloat(destAccount.balance.toString());
+          
+          // Check if source account has sufficient balance
+          if (sourceBalance < transferAmount) {
+            throw new Error(`Insufficient balance. Available balance: ${sourceBalance.toFixed(2)} PKR, Transfer amount: ${transferAmount.toFixed(2)} PKR`);
+          }
+          
+          const newSourceBalance = sourceBalance - transferAmount;
+          const newDestBalance = destBalance + transferAmount;
+          
+          // Create Transfer Out transaction (debit source account)
+          const transferOutData = {
+            type: 'transfer_out' as const,
+            source_account_id: processedTransaction.source_account_id, // Account being debited
+            destination_account_id: processedTransaction.destination_account_id, // Account receiving the money
+            total_amount: processedTransaction.paid_amount, // Use paid_amount as total_amount for consistency
+            paid_amount: processedTransaction.paid_amount, // Store transfer amount in paid_amount
+            opening_balance: sourceBalance.toString(),
+            closing_balance: newSourceBalance.toString(),
+            description: `Transfer Out: ${processedTransaction.description || 'Transfer to another account'}`,
+            mode_of_payment: processedTransaction.mode_of_payment,
+            date: processedTransaction.date,
+            // Set all foreign key fields to null
+            account_payable_id: null,
+            account_receivable_id: null,
+            purchaser_id: null,
+            // Set other fields to defaults
+            remaining_payment: '0.00',
+          };
+          
+          // Create Transfer In transaction (credit destination account)
+          const transferInData = {
+            type: 'transfer_in' as const,
+            source_account_id: processedTransaction.source_account_id, // Account that sent the money
+            destination_account_id: processedTransaction.destination_account_id, // Account being credited
+            total_amount: processedTransaction.paid_amount, // Use paid_amount as total_amount for consistency
+            paid_amount: processedTransaction.paid_amount, // Store transfer amount in paid_amount
+            opening_balance: destBalance.toString(),
+            closing_balance: newDestBalance.toString(),
+            description: `Transfer In: ${processedTransaction.description || 'Transfer from another account'}`,
+            mode_of_payment: processedTransaction.mode_of_payment,
+            date: processedTransaction.date,
+            // Set all foreign key fields to null
+            account_payable_id: null,
+            account_receivable_id: null,
+            purchaser_id: null,
+            // Set other fields to defaults
+            remaining_payment: '0.00',
+          };
+          
+          // Update source account balance
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newSourceBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, processedTransaction.source_account_id));
+            
+          // Update destination account balance
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newDestBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, processedTransaction.destination_account_id));
+          
+          // Insert both transactions
+          const [transferOutTransaction] = await db
+            .insert(transactions)
+            .values(transferOutData)
+            .returning();
+            
+          const [transferInTransaction] = await db
+            .insert(transactions)
+            .values(transferInData)
+            .returning();
+          
+          // Return the transfer out transaction as the primary one
+          return transferOutTransaction;
+        }
+      }
+
+      // Handle pay_able transactions - update source account balance and create payment
+      if (processedTransaction.type === 'pay_able' && processedTransaction.source_account_id && processedTransaction.account_payable_id && processedTransaction.paid_amount) {
+        // For pay_able transactions:
+        // total_amount = account payable balance at time of payment
+        // paid_amount = payment amount entered by user
+        // remaining_payment = remaining balance after payment
+        const paymentAmount = parseFloat(processedTransaction.paid_amount.toString());
+        const accountPayableBalance = parseFloat(processedTransaction.total_amount?.toString() || '0');
+        const remainingAfterPayment = parseFloat(processedTransaction.remaining_payment?.toString() || '0');
+        
+        // Get source account balance
+        const [sourceAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+        
+        if (!sourceAccount) {
+          throw new Error('Source account not found');
+        }
+
+        const sourceBalance = parseFloat(sourceAccount.balance.toString());
+        
+        // Check if source account has sufficient balance
+        if (sourceBalance < paymentAmount) {
+          throw new Error(`Insufficient balance. Available balance: ${sourceBalance.toFixed(2)} PKR, Payment amount: ${paymentAmount.toFixed(2)} PKR`);
+        }
+
+        const newSourceBalance = sourceBalance - paymentAmount;
+        
+        // Set opening and closing balances in processedTransaction
+        processedTransaction.opening_balance = sourceBalance.toString();
+        processedTransaction.closing_balance = newSourceBalance.toString();
+        
+        // Update source account balance (debit)
+        await db
+          .update(accounts)
+          .set({ 
+            balance: newSourceBalance,
+            updated_at: sql`now()`
+          })
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+
+        // Ensure transaction has correct field values:
+        // total_amount = account payable balance at time of payment
+        // paid_amount = payment amount
+        // remaining_payment = remaining balance after payment
+        // remaining = remaining balance after payment (NEW)
+        const transactionData = {
+          ...processedTransaction,
+          total_amount: accountPayableBalance.toFixed(2),
+          paid_amount: paymentAmount.toFixed(2),
+          remaining_payment: remainingAfterPayment.toFixed(2),
+          opening_balance: sourceBalance.toString(),
+          closing_balance: newSourceBalance.toString(),
+        };
+
+        // Insert transaction first to get the transaction ID
+        const [newTransaction] = await db
+          .insert(transactions)
+          .values(transactionData)
+          .returning();
+
+        // Auto-generate payment invoice number (PY-0000001, PY-0000002, ...)
+        const paymentInvoiceNumber = processedTransaction.payment_invoice_number?.trim();
+        let finalPaymentInvoiceNumber = paymentInvoiceNumber;
+
+        if (!paymentInvoiceNumber || paymentInvoiceNumber === '') {
+          // Get all payment transactions with invoice numbers to find the maximum
+          const allPayments = await db
+            .select({ payment_invoice_number: transactions.payment_invoice_number })
+            .from(transactions)
+            .where(
+              and(
+                eq(transactions.type, 'pay_able'),
+                sql`${transactions.payment_invoice_number} IS NOT NULL`,
+                sql`${transactions.payment_invoice_number} != ''`
+              )
+            );
+
+          let maxNumber = 0;
+          for (const payment of allPayments) {
+            if (payment.payment_invoice_number) {
+              // Match PY- followed by digits (with any padding)
+              const match = payment.payment_invoice_number.match(/^PY-0*(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) {
+                  maxNumber = num;
+                }
+              }
+            }
+          }
+
+          const nextNumber = maxNumber + 1;
+          finalPaymentInvoiceNumber = `PY-${nextNumber.toString().padStart(7, '0')}`;
+
+          await db
+            .update(transactions)
+            .set({
+              payment_invoice_number: finalPaymentInvoiceNumber,
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+
+        newTransaction.payment_invoice_number = finalPaymentInvoiceNumber || undefined;
+
+        // Update transaction to ensure all fields are set correctly
+        await db
+          .update(transactions)
+          .set({
+            total_amount: accountPayableBalance.toFixed(2),
+            paid_amount: paymentAmount.toFixed(2),
+            remaining_payment: remainingAfterPayment.toFixed(2),
+            opening_balance: sourceBalance.toString(),
+            closing_balance: newSourceBalance.toString(),
+            updated_at: sql`now()`
+          })
+          .where(eq(transactions.id, newTransaction.id));
+
+        // Update account payable balance directly (no payable record creation)
+        // Balance decreases by payment amount
+        const [accountPayable] = await db
+          .select({
+            id: accountPayables.id,
+            balance: accountPayables.balance,
+          })
+          .from(accountPayables)
+          .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+
+        const currentPayableBalance = accountPayable?.balance !== null && accountPayable?.balance !== undefined
+          ? parseFloat(accountPayable.balance.toString())
+          : 0;
+
+        // Update balance: subtract payment amount
+        const newPayableBalance = currentPayableBalance - paymentAmount;
+
+        await db
+          .update(accountPayables)
+          .set({
+            balance: newPayableBalance.toFixed(2),
+            updated_at: sql`now()`,
+          })
+          .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+
+        return newTransaction;
+      }
+
+      // Handle pay_able_client transactions - update source account balance and update account receivable balance
+      if (processedTransaction.type === 'pay_able_client' && processedTransaction.source_account_id && processedTransaction.account_receivable_id && processedTransaction.paid_amount) {
+        // For pay_able_client transactions:
+        // total_amount = account receivable balance at time of payment
+        // paid_amount = payment amount entered by user
+        // remaining_payment = remaining balance after payment
+        const paymentAmount = parseFloat(processedTransaction.paid_amount.toString());
+        const accountReceivableBalance = parseFloat(processedTransaction.total_amount?.toString() || '0');
+        const remainingAfterPayment = parseFloat(processedTransaction.remaining_payment?.toString() || '0');
+        
+        // Get source account balance
+        const [sourceAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+        
+        if (!sourceAccount) {
+          throw new Error('Source account not found');
+        }
+
+        const sourceBalance = parseFloat(sourceAccount.balance.toString());
+        
+        // Check if source account has sufficient balance
+        if (sourceBalance < paymentAmount) {
+          throw new Error(`Insufficient balance. Available balance: ${sourceBalance.toFixed(2)} PKR, Payment amount: ${paymentAmount.toFixed(2)} PKR`);
+        }
+
+        const newSourceBalance = sourceBalance - paymentAmount;
+        
+        // Set opening and closing balances in processedTransaction
+        processedTransaction.opening_balance = sourceBalance.toString();
+        processedTransaction.closing_balance = newSourceBalance.toString();
+        
+        // Update source account balance (debit)
+        await db
+          .update(accounts)
+          .set({ 
+            balance: newSourceBalance,
+            updated_at: sql`now()`
+          })
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+
+        // Ensure transaction has correct field values:
+        // total_amount = account receivable balance at time of payment (stored as positive)
+        // paid_amount = payment amount
+        // remaining_payment = remaining balance after payment
+        const transactionData = {
+          ...processedTransaction,
+          total_amount: Math.abs(accountReceivableBalance).toFixed(2), // Store as positive
+          paid_amount: paymentAmount.toFixed(2),
+          remaining_payment: remainingAfterPayment.toFixed(2),
+          opening_balance: sourceBalance.toString(),
+          closing_balance: newSourceBalance.toString(),
+        };
+
+        // Insert transaction first to get the transaction ID
+        const [newTransaction] = await db
+          .insert(transactions)
+          .values(transactionData)
+          .returning();
+
+        // Auto-generate payment invoice number (PY-0000001, PY-0000002, ...)
+        // Share the same invoice number sequence with pay_able transactions
+        const paymentInvoiceNumber = processedTransaction.payment_invoice_number?.trim();
+        let finalPaymentInvoiceNumber = paymentInvoiceNumber;
+
+        if (!paymentInvoiceNumber || paymentInvoiceNumber === '') {
+          // Get all payment transactions (both pay_able and pay_able_client) with invoice numbers to find the maximum
+          const allPayments = await db
+            .select({ payment_invoice_number: transactions.payment_invoice_number })
+            .from(transactions)
+            .where(
+              and(
+                or(
+                  eq(transactions.type, 'pay_able'),
+                  eq(transactions.type, 'pay_able_client')
+                ),
+                sql`${transactions.payment_invoice_number} IS NOT NULL`,
+                sql`${transactions.payment_invoice_number} != ''`
+              )
+            );
+
+          let maxNumber = 0;
+          for (const payment of allPayments) {
+            if (payment.payment_invoice_number) {
+              // Match PY- followed by digits (with any padding)
+              const match = payment.payment_invoice_number.match(/^PY-0*(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) {
+                  maxNumber = num;
+                }
+              }
+            }
+          }
+
+          const nextNumber = maxNumber + 1;
+          finalPaymentInvoiceNumber = `PY-${nextNumber.toString().padStart(7, '0')}`;
+
+          await db
+            .update(transactions)
+            .set({
+              payment_invoice_number: finalPaymentInvoiceNumber,
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+
+        newTransaction.payment_invoice_number = finalPaymentInvoiceNumber || undefined;
+
+        // Update transaction to ensure all fields are set correctly
+        await db
+          .update(transactions)
+          .set({
+            total_amount: Math.abs(accountReceivableBalance).toFixed(2), // Store as positive
+            paid_amount: paymentAmount.toFixed(2),
+            remaining_payment: remainingAfterPayment.toFixed(2),
+            opening_balance: sourceBalance.toString(),
+            closing_balance: newSourceBalance.toString(),
+            updated_at: sql`now()`
+          })
+          .where(eq(transactions.id, newTransaction.id));
+
+        // Update account receivable balance directly
+        // Balance increases by payment amount (becomes less negative)
+        const [accountReceivable] = await db
+          .select({
+            id: accountReceivables.id,
+            balance: accountReceivables.balance,
+          })
+          .from(accountReceivables)
+          .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+        const currentReceivableBalance = accountReceivable?.balance !== null && accountReceivable?.balance !== undefined
+          ? parseFloat(accountReceivable.balance.toString())
+          : 0;
+
+        // Update balance: add payment amount (balance becomes less negative)
+        // Example: balance = -500, paid 400, new balance = -500 + 400 = -100
+        const newReceivableBalance = currentReceivableBalance + paymentAmount;
+
+        await db
+          .update(accountReceivables)
+          .set({
+            balance: newReceivableBalance.toFixed(2),
+            updated_at: sql`now()`,
+          })
+          .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+        return newTransaction;
+      }
+
+      // Handle receive_able transactions - update destination account balance and update receivable balance
+      if (processedTransaction.type === 'receive_able' && processedTransaction.destination_account_id && processedTransaction.account_receivable_id && processedTransaction.paid_amount) {
+        const receiptAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        // Get destination account balance
+        const [destAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+        
+        if (!destAccount) {
+          throw new Error('Destination account not found');
+        }
+
+        const destBalance = parseFloat(destAccount.balance.toString());
+        const newDestBalance = destBalance + receiptAmount; // Credit account (money coming in)
+        
+        // Get current account receivable balance
+        const [accountReceivable] = await db
+          .select({
+            id: accountReceivables.id,
+            balance: accountReceivables.balance,
+          })
+          .from(accountReceivables)
+          .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+        const currentReceivableBalance = accountReceivable?.balance !== null && accountReceivable?.balance !== undefined
+          ? parseFloat(accountReceivable.balance.toString())
+          : 0;
+
+        // Calculate remaining after receipt
+        const remainingAfterReceipt = currentReceivableBalance - receiptAmount;
+        
+        // Set transaction fields
+        processedTransaction.total_amount = currentReceivableBalance.toFixed(2); // Balance before receipt
+        processedTransaction.paid_amount = receiptAmount.toFixed(2); // Receipt amount
+        processedTransaction.remaining_payment = remainingAfterReceipt.toFixed(2); // Balance after receipt
+        processedTransaction.opening_balance = destBalance.toString();
+        processedTransaction.closing_balance = newDestBalance.toString();
+        
+        // Update destination account balance (credit)
+        await db
+          .update(accounts)
+          .set({ 
+            balance: newDestBalance,
+            updated_at: sql`now()`
+          })
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+
+        // Insert transaction first to get the transaction ID
+        const [newTransaction] = await db
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+
+        // Auto-generate receipt invoice number (RC-0000001, RC-0000002, ...)
+        const receiptInvoiceNumber = processedTransaction.receipt_invoice_number?.trim();
+        let finalReceiptInvoiceNumber = receiptInvoiceNumber;
+
+        if (!receiptInvoiceNumber || receiptInvoiceNumber === '') {
+          const [lastReceipt] = await db
+            .select({ receipt_invoice_number: transactions.receipt_invoice_number })
+            .from(transactions)
+            .where(eq(transactions.type, 'receive_able'))
+            .orderBy(desc(transactions.created_at), desc(transactions.id))
+            .limit(1);
+
+          let nextNumber = 1;
+          if (lastReceipt?.receipt_invoice_number) {
+            const match = lastReceipt.receipt_invoice_number.match(/^RC-(\d+)$/);
+            if (match) {
+              nextNumber = parseInt(match[1], 10) + 1;
+            }
+          }
+
+          finalReceiptInvoiceNumber = `RC-${nextNumber.toString().padStart(7, '0')}`;
+
+          await db
+            .update(transactions)
+            .set({
+              receipt_invoice_number: finalReceiptInvoiceNumber,
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+
+        newTransaction.receipt_invoice_number = finalReceiptInvoiceNumber || undefined;
+
+        // Update transaction to ensure all fields are set correctly
+        await db
+          .update(transactions)
+          .set({
+            total_amount: currentReceivableBalance.toFixed(2),
+            paid_amount: receiptAmount.toFixed(2),
+            remaining_payment: remainingAfterReceipt.toFixed(2),
+            opening_balance: destBalance.toString(),
+            closing_balance: newDestBalance.toString(),
+            updated_at: sql`now()`
+          })
+          .where(eq(transactions.id, newTransaction.id));
+
+        // Update account receivable balance directly (no receivable record creation)
+        // Balance decreases by receipt amount
+        await db
+          .update(accountReceivables)
+          .set({
+            balance: remainingAfterReceipt.toFixed(2),
+            updated_at: sql`now()`,
+          })
+          .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+        return newTransaction;
+      }
+
+      // Handle receive_able_vendor transactions - update destination account balance and update account payable balance
+      if (processedTransaction.type === 'receive_able_vendor' && processedTransaction.destination_account_id && processedTransaction.account_payable_id && processedTransaction.paid_amount) {
+        const receiptAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        // Get destination account balance
+        const [destAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+        
+        if (!destAccount) {
+          throw new Error('Destination account not found');
+        }
+
+        const destBalance = parseFloat(destAccount.balance.toString());
+        const newDestBalance = destBalance + receiptAmount; // Credit account (money coming in)
+        
+        // Get current account payable balance
+        const [accountPayable] = await db
+          .select({
+            id: accountPayables.id,
+            balance: accountPayables.balance,
+          })
+          .from(accountPayables)
+          .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+
+        const currentPayableBalance = accountPayable?.balance !== null && accountPayable?.balance !== undefined
+          ? parseFloat(accountPayable.balance.toString())
+          : 0;
+
+        // Calculate remaining after receipt
+        // For vendors with negative balance, balance increases (becomes less negative)
+        // Example: balance = -500, received 400, new balance = -500 + 400 = -100
+        const remainingAfterReceipt = currentPayableBalance + receiptAmount;
+        
+        // Set transaction fields
+        // Save total_amount as positive (absolute value) for display, but keep balance calculations unchanged
+        processedTransaction.total_amount = Math.abs(currentPayableBalance).toFixed(2); // Balance before receipt (stored as positive)
+        processedTransaction.paid_amount = receiptAmount.toFixed(2); // Receipt amount
+        processedTransaction.remaining_payment = remainingAfterReceipt.toFixed(2); // Balance after receipt
+        processedTransaction.opening_balance = destBalance.toString();
+        processedTransaction.closing_balance = newDestBalance.toString();
+        
+        // Update destination account balance (credit)
+        await db
+          .update(accounts)
+          .set({ 
+            balance: newDestBalance,
+            updated_at: sql`now()`
+          })
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+
+        // Insert transaction first to get the transaction ID
+        const [newTransaction] = await db
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+
+        // Auto-generate receipt invoice number (RC-0000001, RC-0000002, ...)
+        // Share the same invoice number sequence with receive_able transactions
+        const receiptInvoiceNumber = processedTransaction.receipt_invoice_number?.trim();
+        let finalReceiptInvoiceNumber = receiptInvoiceNumber;
+
+        if (!receiptInvoiceNumber || receiptInvoiceNumber === '') {
+          // Get all receipt transactions (both receive_able and receive_able_vendor) with invoice numbers to find the maximum
+          const allReceipts = await db
+            .select({ receipt_invoice_number: transactions.receipt_invoice_number })
+            .from(transactions)
+            .where(
+              and(
+                or(
+                  eq(transactions.type, 'receive_able'),
+                  eq(transactions.type, 'receive_able_vendor')
+                ),
+                sql`${transactions.receipt_invoice_number} IS NOT NULL`,
+                sql`${transactions.receipt_invoice_number} != ''`
+              )
+            );
+
+          let maxNumber = 0;
+          for (const receipt of allReceipts) {
+            if (receipt.receipt_invoice_number) {
+              // Match RC- followed by digits (with any padding)
+              const match = receipt.receipt_invoice_number.match(/^RC-0*(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) {
+                  maxNumber = num;
+                }
+              }
+            }
+          }
+
+          const nextNumber = maxNumber + 1;
+          finalReceiptInvoiceNumber = `RC-${nextNumber.toString().padStart(7, '0')}`;
+
+          await db
+            .update(transactions)
+            .set({
+              receipt_invoice_number: finalReceiptInvoiceNumber,
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+
+        newTransaction.receipt_invoice_number = finalReceiptInvoiceNumber || undefined;
+
+        // Update transaction to ensure all fields are set correctly
+        await db
+          .update(transactions)
+          .set({
+            total_amount: Math.abs(currentPayableBalance).toFixed(2), // Store as positive
+            paid_amount: receiptAmount.toFixed(2),
+            remaining_payment: remainingAfterReceipt.toFixed(2),
+            opening_balance: destBalance.toString(),
+            closing_balance: newDestBalance.toString(),
+            updated_at: sql`now()`
+          })
+          .where(eq(transactions.id, newTransaction.id));
+
+        // Update account payable balance directly
+        // Balance increases by receipt amount (becomes less negative)
+        await db
+          .update(accountPayables)
+          .set({
+            balance: remainingAfterReceipt.toFixed(2),
+            updated_at: sql`now()`,
+          })
+          .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+
+        return newTransaction;
+      }
+
+      // Handle advance_purchase_payment transactions - pay vendor in advance
+      if (processedTransaction.type === 'advance_purchase_payment' && processedTransaction.source_account_id && processedTransaction.account_payable_id && processedTransaction.paid_amount) {
+        const paymentAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        // Get source account balance
+        const [sourceAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+        
+        if (!sourceAccount) {
+          throw new Error('Source account not found');
+        }
+
+        const sourceBalance = parseFloat(sourceAccount.balance.toString());
+        
+        // Check if source account has sufficient balance
+        if (sourceBalance < paymentAmount) {
+          throw new Error(`Insufficient balance. Available balance: ${sourceBalance.toFixed(2)} PKR, Payment amount: ${paymentAmount.toFixed(2)} PKR`);
+        }
+
+        const newSourceBalance = sourceBalance - paymentAmount;
+        
+        // Set opening and closing balances
+        processedTransaction.opening_balance = sourceBalance.toString();
+        processedTransaction.closing_balance = newSourceBalance.toString();
+        processedTransaction.total_amount = paymentAmount.toFixed(2);
+        processedTransaction.paid_amount = paymentAmount.toFixed(2);
+        processedTransaction.remaining_payment = "0.00";
+        
+        // Update source account balance (debit)
+        await db
+          .update(accounts)
+          .set({ 
+            balance: newSourceBalance,
+            updated_at: sql`now()`
+          })
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+
+        // Insert transaction first to get the transaction ID
+        const [newTransaction] = await db
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+
+        // Update account payable balance (increase - vendor owes us less / we have credit)
+        const [accountPayable] = await db
+          .select({
+            id: accountPayables.id,
+            balance: accountPayables.balance,
+          })
+          .from(accountPayables)
+          .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+
+        const currentPayableBalance = accountPayable?.balance !== null && accountPayable?.balance !== undefined
+          ? parseFloat(accountPayable.balance.toString())
+          : 0;
+
+        // Update balance: subtract payment amount (vendor balance decreases = we owe less)
+        const newPayableBalance = currentPayableBalance - paymentAmount;
+
+        await db
+          .update(accountPayables)
+          .set({
+            balance: newPayableBalance.toFixed(2),
+            updated_at: sql`now()`,
+          })
+          .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+
+        return newTransaction;
+      }
+
+      // Handle advance_sale_payment transactions - receive payment from client in advance
+      if (processedTransaction.type === 'advance_sale_payment' && processedTransaction.destination_account_id && processedTransaction.account_receivable_id && processedTransaction.paid_amount) {
+        const receiptAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        // Get destination account balance
+        const [destAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+        
+        if (!destAccount) {
+          throw new Error('Destination account not found');
+        }
+
+        const destBalance = parseFloat(destAccount.balance.toString());
+        const newDestBalance = destBalance + receiptAmount; // Credit account (money coming in)
+        
+        // Get current account receivable balance
+        const [accountReceivable] = await db
+          .select({
+            id: accountReceivables.id,
+            balance: accountReceivables.balance,
+          })
+          .from(accountReceivables)
+          .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+        const currentReceivableBalance = accountReceivable?.balance !== null && accountReceivable?.balance !== undefined
+          ? parseFloat(accountReceivable.balance.toString())
+          : 0;
+
+        // Calculate remaining after receipt
+        const remainingAfterReceipt = currentReceivableBalance - receiptAmount;
+        
+        // Set transaction fields
+        processedTransaction.total_amount = receiptAmount.toFixed(2);
+        processedTransaction.paid_amount = receiptAmount.toFixed(2);
+        processedTransaction.remaining_payment = "0.00";
+        processedTransaction.opening_balance = destBalance.toString();
+        processedTransaction.closing_balance = newDestBalance.toString();
+        
+        // Update destination account balance (credit)
+        await db
+          .update(accounts)
+          .set({ 
+            balance: newDestBalance,
+            updated_at: sql`now()`
+          })
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+
+        // Insert transaction first to get the transaction ID
+        const [newTransaction] = await db
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+
+        // Auto-generate receipt invoice number if not provided
+        const receiptInvoiceNumber = processedTransaction.receipt_invoice_number?.trim();
+        let finalReceiptInvoiceNumber = receiptInvoiceNumber;
+
+        if (!receiptInvoiceNumber || receiptInvoiceNumber === '') {
+          // Find all advance_sale_payment transactions with receipt_invoice_number to get the maximum number
+          const allReceipts = await db
+            .select({ receipt_invoice_number: transactions.receipt_invoice_number })
+            .from(transactions)
+            .where(
+              and(
+                eq(transactions.type, 'advance_sale_payment'),
+                sql`${transactions.receipt_invoice_number} IS NOT NULL`
+              )
+            );
+
+          let maxNumber = 0;
+          for (const receipt of allReceipts) {
+            if (receipt.receipt_invoice_number) {
+              // Match pattern RCP_ followed by digits (e.g., RCP_0000001)
+              const match = receipt.receipt_invoice_number.match(/^RCP_(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) {
+                  maxNumber = num;
+                }
+              }
+            }
+          }
+
+          const nextNumber = maxNumber + 1;
+          finalReceiptInvoiceNumber = `RCP_${nextNumber.toString().padStart(7, '0')}`;
+
+          // Update transaction with generated receipt invoice number
+          await db
+            .update(transactions)
+            .set({
+              receipt_invoice_number: finalReceiptInvoiceNumber,
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+          
+          newTransaction.receipt_invoice_number = finalReceiptInvoiceNumber;
+        }
+
+        // Update account receivable balance (decrease - client has credit/advance)
+        await db
+          .update(accountReceivables)
+          .set({
+            balance: remainingAfterReceipt.toFixed(2),
+            updated_at: sql`now()`,
+          })
+          .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+        return newTransaction;
+      }
+
+      // Handle expense transaction types (payroll, fixed_utility, fixed_expense, miscellaneous)
+      // These types debit the source account (decrease balance)
+      const expenseTypes = ['payroll', 'fixed_utility', 'fixed_expense', 'miscellaneous'];
+      if (expenseTypes.includes(processedTransaction.type) && processedTransaction.source_account_id && processedTransaction.paid_amount) {
+        const expenseAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        // Get source account balance
+        const [sourceAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+        
+        if (!sourceAccount) {
+          throw new Error('Source account not found');
+        }
+
+        const sourceBalance = parseFloat(sourceAccount.balance.toString());
+        
+        // Check if source account has sufficient balance
+        if (sourceBalance < expenseAmount) {
+          throw new Error(`Insufficient balance. Available balance: ${sourceBalance.toFixed(2)} PKR, Transaction amount: ${expenseAmount.toFixed(2)} PKR`);
+        }
+
+        const newSourceBalance = sourceBalance - expenseAmount;
+        
+        // Set opening and closing balances
+        processedTransaction.opening_balance = sourceBalance.toString();
+        processedTransaction.closing_balance = newSourceBalance.toString();
+        processedTransaction.total_amount = processedTransaction.paid_amount; // Use paid_amount as total_amount
+        
+        // Update source account balance (debit - decrease balance)
+        await db
+          .update(accounts)
+          .set({ 
+            balance: newSourceBalance,
+            updated_at: sql`now()`
+          })
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+
+        // Insert transaction
+        const [newTransaction] = await db
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+        
+        return newTransaction;
+      }
+
+      // Handle deposit transactions - credit destination account (increase balance)
+      // For deposits, destination_account_id is the account receiving the deposit
+      if (processedTransaction.type === 'deposit' && processedTransaction.destination_account_id && processedTransaction.paid_amount) {
+        const depositAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        // Get destination account balance (account receiving the deposit)
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const newBalance = currentBalance + depositAmount;
+          
+          // Set opening and closing balances
+          processedTransaction.opening_balance = currentBalance.toString();
+          processedTransaction.closing_balance = newBalance.toString();
+          processedTransaction.total_amount = processedTransaction.paid_amount; // Use paid_amount as total_amount
+          
+          // Update account balance (credit - increase balance)
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, processedTransaction.destination_account_id));
+        }
+      }
+      
+      const [newTransaction] = await db
+        .insert(transactions)
+        .values(processedTransaction)
+        .returning();
+      return newTransaction;
+    } catch (error) {
+      console.error('Error in createTransaction service:', error);
+      throw error;
+    }
+  },
+
+  // Update transaction
+  async updateTransaction(id: string, transactionData: Partial<InsertTransaction>): Promise<Transaction | null> {
+    try {
+      // Get the existing transaction to reverse previous balance changes
+      const [existingTransaction] = await db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.id, id));
+      
+      if (!existingTransaction) {
+        return null;
+      }
+      
+      // Check if this is a transfer transaction (transfer_out or transfer_in)
+      if (existingTransaction.type === 'transfer_out' || existingTransaction.type === 'transfer_in') {
+        throw new Error('Transfer transactions cannot be updated. Please delete and recreate the transfer.');
+      }
+      
+      // Reverse previous balance changes
+      await this.reverseTransactionBalance(existingTransaction);
+      
+      // Process new transaction data
+      const processedTransaction = await insertWithDefaults('transactions', transactionData);
+      
+      // Auto-calculate remaining when base/paid/freight inputs change
+      if (
+        transactionData.total_amount !== undefined ||
+        transactionData.paid_amount !== undefined ||
+        transactionData.freight_amount !== undefined ||
+        transactionData.freight_paid !== undefined
+      ) {
+        const remaining = calculateOutstandingWithFreight({
+          totalAmount: transactionData.total_amount ?? processedTransaction.total_amount ?? existingTransaction.total_amount,
+          paidAmount: transactionData.paid_amount ?? processedTransaction.paid_amount ?? existingTransaction.paid_amount,
+          freightAmount: transactionData.freight_amount ?? processedTransaction.freight_amount ?? existingTransaction.freight_amount,
+          freightPaid: transactionData.freight_paid ?? processedTransaction.freight_paid ?? existingTransaction.freight_paid,
+        });
+        processedTransaction.remaining_payment = remaining.toFixed(2);
+      }
+      
+      // Handle balance calculations for the updated transaction
+      // Handle deposit - use destination_account_id (account receiving deposit)
+      if (processedTransaction.type === 'deposit' && processedTransaction.destination_account_id && processedTransaction.paid_amount) {
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const depositAmount = parseFloat(processedTransaction.paid_amount.toString());
+          const newBalance = currentBalance + depositAmount;
+          
+          processedTransaction.opening_balance = currentBalance.toString();
+          processedTransaction.closing_balance = newBalance.toString();
+          processedTransaction.total_amount = processedTransaction.paid_amount;
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, processedTransaction.destination_account_id));
+        }
+      }
+      
+      // Handle expense transaction types (payroll, fixed_utility, fixed_expense, miscellaneous)
+      const expenseTypes = ['payroll', 'fixed_utility', 'fixed_expense', 'miscellaneous'];
+      if (expenseTypes.includes(processedTransaction.type) && processedTransaction.source_account_id && processedTransaction.paid_amount) {
+        const expenseAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        const [sourceAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance, name: accounts.name })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+        
+        if (!sourceAccount) {
+          throw new Error('Source account not found');
+        }
+
+        const sourceBalance = parseFloat(sourceAccount.balance.toString());
+        
+        // Check if source account has sufficient balance
+        if (sourceBalance < expenseAmount) {
+          throw new Error(`Insufficient balance. Available balance: ${sourceBalance.toFixed(2)} PKR, Transaction amount: ${expenseAmount.toFixed(2)} PKR`);
+        }
+
+        const newSourceBalance = sourceBalance - expenseAmount;
+        
+        processedTransaction.opening_balance = sourceBalance.toString();
+        processedTransaction.closing_balance = newSourceBalance.toString();
+        processedTransaction.total_amount = processedTransaction.paid_amount;
+        
+        await db
+          .update(accounts)
+          .set({ 
+            balance: newSourceBalance,
+            updated_at: sql`now()`
+          })
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+      }
+      
+      if (processedTransaction.type === 'transfer' && processedTransaction.source_account_id && processedTransaction.destination_account_id && processedTransaction.paid_amount) {
+        const transferAmount = parseFloat(processedTransaction.paid_amount.toString());
+        
+        const [sourceAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.source_account_id));
+        
+        const [destAccount] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, processedTransaction.destination_account_id));
+        
+        if (sourceAccount && destAccount) {
+          const sourceBalance = parseFloat(sourceAccount.balance.toString());
+          const destBalance = parseFloat(destAccount.balance.toString());
+          
+          const newSourceBalance = sourceBalance - transferAmount;
+          const newDestBalance = destBalance + transferAmount;
+          
+          processedTransaction.opening_balance = sourceBalance.toString();
+          processedTransaction.closing_balance = newSourceBalance.toString();
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newSourceBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, processedTransaction.source_account_id));
+            
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newDestBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, processedTransaction.destination_account_id));
+        }
+      }
+      
+      const [updatedTransaction] = await db
+        .update(transactions)
+        .set({
+          ...processedTransaction,
+          updated_at: sql`now()`,
+        })
+        .where(eq(transactions.id, id))
+        .returning();
+      return updatedTransaction || null;
+    } catch (error) {
+      console.error('Error in updateTransaction service:', error);
+      throw error;
+    }
+  },
+
+  // Delete transaction
+  async deleteTransaction(id: string): Promise<{ success: boolean; message: string }> {
+    try {
+      // Get the transaction to reverse balance changes
+      const [existingTransaction] = await db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.id, id));
+      
+      if (!existingTransaction) {
+        return {
+          success: false,
+          message: 'Transaction not found'
+        };
+      }
+      
+      // Handle transfer transactions - find and delete both transfer_out and transfer_in
+      if (existingTransaction.type === 'transfer_out' || existingTransaction.type === 'transfer_in') {
+        // Find the related transfer transaction
+        const relatedTransactionType = existingTransaction.type === 'transfer_out' ? 'transfer_in' : 'transfer_out';
+        
+        // Find the related transaction by matching amount, description, and date
+        const whereConditions = [eq(transactions.type, relatedTransactionType)];
+        
+        if (existingTransaction.total_amount) {
+          whereConditions.push(eq(transactions.total_amount, existingTransaction.total_amount));
+        }
+        
+        if (existingTransaction.date) {
+          whereConditions.push(eq(transactions.date, existingTransaction.date));
+        }
+        
+        const [relatedTransaction] = whereConditions.length > 1 
+          ? await db
+              .select()
+              .from(transactions)
+              .where(and(...whereConditions))
+          : await db
+              .select()
+              .from(transactions)
+              .where(whereConditions[0]);
+        
+        if (relatedTransaction) {
+          // Reverse balance changes for both transactions
+          await this.reverseTransactionBalance(existingTransaction);
+          await this.reverseTransactionBalance(relatedTransaction);
+          
+          // Delete both transactions
+          await db.delete(transactions).where(eq(transactions.id, id));
+          await db.delete(transactions).where(eq(transactions.id, relatedTransaction.id));
+          
+          return {
+            success: true,
+            message: 'Transfer transaction deleted successfully (both transfer out and transfer in)'
+          };
+        } else {
+          // If we can't find the related transaction, just delete the current one
+          await this.reverseTransactionBalance(existingTransaction);
+          const result = await db.delete(transactions).where(eq(transactions.id, id));
+          const deleted = (result.rowCount ?? 0) > 0;
+          
+          return {
+            success: deleted,
+            message: deleted ? 'Transfer transaction deleted successfully' : 'Transaction not found'
+          };
+        }
+      }
+      
+      // For non-transfer transactions, proceed normally
+      // Reverse balance changes before deleting
+      await this.reverseTransactionBalance(existingTransaction);
+      
+      const result = await db.delete(transactions).where(eq(transactions.id, id));
+      const deleted = (result.rowCount ?? 0) > 0;
+      
+      return {
+        success: deleted,
+        message: deleted ? 'Transaction deleted successfully' : 'Transaction not found'
+      };
+    } catch (error) {
+      console.error('Error in deleteTransaction service:', error);
+      throw error;
+    }
+  },
+
+  // Helper method to reverse transaction balance changes
+  async reverseTransactionBalance(transaction: Transaction) {
+    try {
+      // Handle deposit reversal - use destination_account_id (account receiving deposit)
+      // Primary logic: use destination_account_id with paid_amount
+      if (transaction.type === 'deposit' && transaction.destination_account_id && transaction.paid_amount) {
+        // Reverse deposit: subtract the amount from destination account
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, transaction.destination_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const depositAmount = parseFloat(transaction.paid_amount.toString());
+          const newBalance = currentBalance - depositAmount;
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, transaction.destination_account_id));
+        }
+      }
+      
+      // Backward compatibility: handle old deposit format with source_account_id
+      if (transaction.type === 'deposit' && transaction.source_account_id && transaction.paid_amount && !transaction.destination_account_id) {
+        // Reverse deposit: subtract the amount from source account (old format)
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, transaction.source_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const depositAmount = parseFloat(transaction.paid_amount.toString());
+          const newBalance = currentBalance - depositAmount;
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, transaction.source_account_id));
+        }
+      }
+      
+      // Backward compatibility: handle old deposit format with destination_account_id and total_amount
+      if (transaction.type === 'deposit' && transaction.destination_account_id && transaction.total_amount && !transaction.paid_amount) {
+        // Reverse deposit: subtract the amount from destination account
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, transaction.destination_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const depositAmount = parseFloat(transaction.total_amount.toString());
+          const newBalance = currentBalance - depositAmount;
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, transaction.destination_account_id));
+        }
+      }
+      
+      if (transaction.type === 'transfer_out' && transaction.source_account_id && transaction.paid_amount) {
+        // Reverse transfer out: add back to source account
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, transaction.source_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const transferAmount = parseFloat(transaction.paid_amount.toString());
+          const newBalance = currentBalance + transferAmount;
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, transaction.source_account_id));
+        }
+      }
+      
+      if (transaction.type === 'transfer_in' && transaction.destination_account_id && transaction.paid_amount) {
+        // Reverse transfer in: subtract from destination account
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, transaction.destination_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const transferAmount = parseFloat(transaction.paid_amount.toString());
+          const newBalance = currentBalance - transferAmount;
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, transaction.destination_account_id));
+        }
+      }
+
+      // Handle advance_purchase_payment reversal
+      if (transaction.type === 'advance_purchase_payment' && transaction.source_account_id && transaction.paid_amount) {
+        // Reverse: Add back to source account, increase vendor balance
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, transaction.source_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const paymentAmount = parseFloat(transaction.paid_amount.toString());
+          const newBalance = currentBalance + paymentAmount;
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, transaction.source_account_id));
+        }
+        
+        // Reverse vendor balance
+        if (transaction.account_payable_id) {
+          const [accountPayable] = await db
+            .select({ id: accountPayables.id, balance: accountPayables.balance })
+            .from(accountPayables)
+            .where(eq(accountPayables.id, transaction.account_payable_id));
+          
+          if (accountPayable) {
+            const currentPayableBalance = parseFloat(accountPayable.balance.toString());
+            const paymentAmount = parseFloat(transaction.paid_amount.toString());
+            const newPayableBalance = currentPayableBalance + paymentAmount; // Reverse: add back
+            
+            await db
+              .update(accountPayables)
+              .set({
+                balance: newPayableBalance.toFixed(2),
+                updated_at: sql`now()`,
+              })
+              .where(eq(accountPayables.id, transaction.account_payable_id));
+          }
+        }
+      }
+
+      // Handle advance_sale_payment reversal
+      if (transaction.type === 'advance_sale_payment' && transaction.destination_account_id && transaction.paid_amount) {
+        // Reverse: Subtract from destination account, increase client balance
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, transaction.destination_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const receiptAmount = parseFloat(transaction.paid_amount.toString());
+          const newBalance = currentBalance - receiptAmount;
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, transaction.destination_account_id));
+        }
+        
+        // Reverse client balance
+        if (transaction.account_receivable_id) {
+          const [accountReceivable] = await db
+            .select({ id: accountReceivables.id, balance: accountReceivables.balance })
+            .from(accountReceivables)
+            .where(eq(accountReceivables.id, transaction.account_receivable_id));
+          
+          if (accountReceivable) {
+            const currentReceivableBalance = parseFloat(accountReceivable.balance.toString());
+            const receiptAmount = parseFloat(transaction.paid_amount.toString());
+            const newReceivableBalance = currentReceivableBalance + receiptAmount; // Reverse: add back
+            
+            await db
+              .update(accountReceivables)
+              .set({
+                balance: newReceivableBalance.toFixed(2),
+                updated_at: sql`now()`,
+              })
+              .where(eq(accountReceivables.id, transaction.account_receivable_id));
+          }
+        }
+      }
+
+      // Handle expense transaction types reversal (payroll, fixed_utility, fixed_expense, miscellaneous)
+      // Reverse: Add back to source account (increase balance)
+      const expenseTypes = ['payroll', 'fixed_utility', 'fixed_expense', 'miscellaneous'];
+      if (expenseTypes.includes(transaction.type) && transaction.source_account_id && transaction.paid_amount) {
+        const [account] = await db
+          .select({ id: accounts.id, balance: accounts.balance })
+          .from(accounts)
+          .where(eq(accounts.id, transaction.source_account_id));
+        
+        if (account) {
+          const currentBalance = parseFloat(account.balance.toString());
+          const expenseAmount = parseFloat(transaction.paid_amount.toString());
+          const newBalance = currentBalance + expenseAmount; // Reverse: add back
+          
+          await db
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, transaction.source_account_id));
+        }
+      }
+    } catch (error) {
+      console.error('Error reversing transaction balance:', error);
+      throw error;
+    }
+  },
+
+  // Get transactions by type
+  async getTransactionsByType(type: string) {
+    try {
+      const transactionsList = await db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.type, type as any))
+        .orderBy(desc(transactions.created_at));
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in getTransactionsByType service:', error);
+      throw error;
+    }
+  },
+
+  // Get transactions by account
+  async getTransactionsByAccount(accountId: string) {
+    try {
+      const transactionsList = await db
+        .select()
+        .from(transactions)
+        .where(
+          or(
+            eq(transactions.source_account_id, accountId),
+            eq(transactions.destination_account_id, accountId)
+          )
+        )
+        .orderBy(desc(transactions.created_at));
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in getTransactionsByAccount service:', error);
+      throw error;
+    }
+  },
+
+  // Get transactions by account payable
+  async getTransactionsByAccountPayable(accountPayableId: string, transactionType?: string) {
+    try {
+      // Reuse the generic getAllTransactions logic so this endpoint
+      // returns the same data as /api/transactions?account_payable_id=...
+      const filters: any = {
+        account_payable_id: accountPayableId,
+      };
+      if (transactionType) {
+        filters.type = transactionType;
+      }
+
+      const transactionsList = await this.getAllTransactions(filters);
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in getTransactionsByAccountPayable service:', error);
+      throw error;
+    }
+  },
+
+  // Get all payment transactions (pay_able) with vendor info and filtering
+  async getPaymentTransactions(filters?: {
+    account_payable_id?: string;
+    date_from?: string;
+    date_to?: string;
+    page?: number;
+    limit?: number;
+  }) {
+    try {
+      const conditions = [eq(transactions.type, 'pay_able' as any)];
+
+      // Apply account payable filter
+      if (filters?.account_payable_id) {
+        conditions.push(eq(transactions.account_payable_id, filters.account_payable_id));
+      }
+
+      // Apply date range filter
+      if (filters?.date_from) {
+        conditions.push(gte(transactions.date, new Date(filters.date_from)));
+      }
+      if (filters?.date_to) {
+        const dateTo = new Date(filters.date_to);
+        dateTo.setHours(23, 59, 59, 999);
+        conditions.push(lte(transactions.date, dateTo));
+      }
+
+      let query = db
+        .select({
+          id: transactions.id,
+          type: transactions.type,
+          account_payable_id: transactions.account_payable_id,
+          source_account_id: transactions.source_account_id,
+          total_amount: transactions.total_amount,
+          paid_amount: transactions.paid_amount,
+          remaining_payment: transactions.remaining_payment,
+          freight_amount: transactions.freight_amount,
+          freight_paid: transactions.freight_paid,
+          description: transactions.description,
+          mode_of_payment: transactions.mode_of_payment,
+          date: transactions.date,
+          payment_invoice_number: transactions.payment_invoice_number,
+          created_at: transactions.created_at,
+          updated_at: transactions.updated_at,
+          accountPayable: {
+            id: accountPayables.id,
+            name: accountPayables.name,
+            number: accountPayables.number,
+            city: accountPayables.city,
+            address: accountPayables.address,
+          },
+          // payables table removed - use transactions.remaining instead
+        })
+        .from(transactions)
+        .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
+        // payables table removed - use transactions.remaining instead
+        .where(and(...conditions))
+        .orderBy(desc(transactions.date), desc(transactions.created_at));
+
+      // Apply pagination
+      let transactionsList;
+      if (filters?.page && filters?.limit) {
+        const offset = (filters.page - 1) * filters.limit;
+        transactionsList = await query.limit(filters.limit).offset(offset);
+      } else {
+        transactionsList = await query;
+      }
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in getPaymentTransactions service:', error);
+      throw error;
+    }
+  },
+
+  // Get transactions by account receivable
+  async getTransactionsByAccountReceivable(accountReceivableId: string) {
+    try {
+      const transactionsList = await db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.account_receivable_id, accountReceivableId))
+        .orderBy(desc(transactions.created_at));
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in getTransactionsByAccountReceivable service:', error);
+      throw error;
+    }
+  },
+
+  // Get transactions by purchaser
+  async getTransactionsByPurchaser(purchaserId: string) {
+    try {
+      const transactionsList = await db
+        .select()
+        .from(transactions)
+        .where(eq(transactions.purchaser_id, purchaserId))
+        .orderBy(desc(transactions.created_at));
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in getTransactionsByPurchaser service:', error);
+      throw error;
+    }
+  },
+
+
+  // Search transactions
+  async searchTransactions(searchTerm: string) {
+    try {
+      const transactionsList = await db
+        .select()
+        .from(transactions)
+        .where(
+          or(
+            like(transactions.description, `%${searchTerm}%`)
+          )
+        )
+        .orderBy(desc(transactions.created_at));
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in searchTransactions service:', error);
+      throw error;
+    }
+  },
+
+  // Get recent transactions
+  async getRecentTransactions(limit: number = 10) {
+    try {
+      const transactionsList = await db
+        .select()
+        .from(transactions)
+        .orderBy(desc(transactions.created_at))
+        .limit(limit);
+      return transactionsList;
+    } catch (error) {
+      console.error('Error in getRecentTransactions service:', error);
+      throw error;
+    }
+  },
+
+  // Create sale transaction with multiple products
+  async createSaleTransactionWithProducts(transactionData: InsertTransaction, products: Array<{
+    product_id: string;
+    sale_price_per_unit: string;  // Sale price per unit (user enters this once, applies to all batches)
+    total_quantity: string;        // Total quantity being sold (sum of all batches)
+    total_amount: string;          // Total sale amount
+    unit?: string;
+    discount?: string;             // NEW: Total discount amount
+    discount_per_unit?: string;    // NEW: Discount per unit
+    batchAllocations: Array<{      // User-selected batch allocations
+      batch_id: string;
+      quantity: string;            // Quantity to sell from this batch
+    }>;
+  }>, options?: { tx?: any }): Promise<{ transaction: Transaction; productJunctions: any[] }> {
+    try {
+      const execute = async (tx: any) => {
+        // Calculate total sale amount from products FIRST
+        const totalSaleAmount = products.reduce((sum, product) => {
+          return sum + parseFloat(product.total_amount);
+        }, 0);
+        
+        // Get advance payment (received amount) from transaction data - ensure it's properly set
+        const advancePayment = parseFloat(transactionData.paid_amount?.toString() || '0');
+        const freightAmount = toNumber(transactionData.freight_amount);
+        const freightPaid = transactionData.freight_paid === true;
+        
+        // Get total bill amount from transaction data or use calculated total
+        const totalBillAmount = parseFloat(transactionData.total_amount?.toString() || totalSaleAmount.toString());
+        
+        // Outstanding = (base bill - paid) + unpaid freight
+        const remainingPayment = calculateOutstandingWithFreight({
+          totalAmount: totalBillAmount,
+          paidAmount: advancePayment,
+          freightAmount,
+          freightPaid,
+        });
+        
+        // CRITICAL: Preserve destination_account_id before insertWithDefaults (it might convert empty strings to null)
+        const destinationAccountId = transactionData.destination_account_id || null;
+        
+        // Set correct semantic fields BEFORE insertWithDefaults
+        // Accept transaction type from input (sale or advance_sale_inventory), default to 'sale'
+        const transactionType = (transactionData.type === 'advance_sale_inventory' || transactionData.type === 'sale') 
+          ? transactionData.type 
+          : 'sale';
+        
+        const processedTransaction = await insertWithDefaults('transactions', {
+          ...transactionData,
+          type: transactionType as 'sale' | 'advance_sale_inventory',
+          total_amount: totalBillAmount.toString(),
+          paid_amount: advancePayment.toString(), // CRITICAL: Set paid_amount correctly
+          remaining_payment: remainingPayment.toFixed(2),
+          destination_account_id: destinationAccountId, // CRITICAL: Preserve destination_account_id
+        });
+        
+        // Only fetch and update account if advance payment > 0 AND destination_account_id is provided
+        let currentBalance = 0;
+        let newBalance = 0;
+        
+        // Use the preserved destination_account_id for account update
+        if (advancePayment > 0 && destinationAccountId) {
+          // Get the destination account to update balance
+          const [account] = await tx
+            .select({ id: accounts.id, balance: accounts.balance })
+            .from(accounts)
+            .where(eq(accounts.id, destinationAccountId));
+          
+          if (!account) {
+            throw new Error('Destination account not found');
+          }
+
+          currentBalance = parseFloat(account.balance.toString());
+          newBalance = currentBalance + advancePayment;
+        }
+
+        // Update transaction with opening and closing balances
+        processedTransaction.opening_balance = currentBalance.toString();
+        processedTransaction.closing_balance = newBalance.toString();
+        
+        // Create the transaction first
+        const [newTransaction] = await tx
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+
+        // Auto-generate sale invoice number if not provided or empty
+        const saleInvoiceNumber = processedTransaction.sale_invoice_number?.trim();
+        let finalSaleInvoiceNumber = saleInvoiceNumber;
+
+        if (!saleInvoiceNumber || saleInvoiceNumber === '') {
+          // Find all sale and advance_sale_inventory transactions with sale_invoice_number to get the maximum number
+          const allSales = await tx
+            .select({ sale_invoice_number: transactions.sale_invoice_number })
+            .from(transactions)
+            .where(
+              and(
+                or(
+                  eq(transactions.type, 'sale'),
+                  eq(transactions.type, 'advance_sale_inventory')
+                ),
+                sql`${transactions.sale_invoice_number} IS NOT NULL`
+              )
+            );
+
+          let maxNumber = 0;
+          for (const sale of allSales) {
+            if (sale.sale_invoice_number) {
+              // Match pattern SL_ followed by digits (e.g., SL_0000001)
+              const match = sale.sale_invoice_number.match(/^SL_(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) {
+                  maxNumber = num;
+                }
+              }
+            }
+          }
+
+          const nextNumber = maxNumber + 1;
+          finalSaleInvoiceNumber = `SL_${nextNumber.toString().padStart(7, '0')}`;
+
+          // Update transaction with generated sale invoice number
+          await tx
+            .update(transactions)
+            .set({
+              sale_invoice_number: finalSaleInvoiceNumber,
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+
+        // Update the returned transaction object with the final sale invoice number
+        newTransaction.sale_invoice_number = finalSaleInvoiceNumber || undefined;
+
+      // Process each product for batch-based sale
+      const productJunctions = [];
+      let totalProfitLoss = 0; // Track total profit/loss for transaction (declared early for use in update)
+
+      for (const product of products) {
+        // Validate batch allocations
+        if (!product.batchAllocations || product.batchAllocations.length === 0) {
+          throw new Error(`No batches selected for product ${product.product_id}. Please select at least one batch.`);
+        }
+
+        // Validate total quantity matches sum of batch quantities
+        const sumOfBatchQuantities = product.batchAllocations.reduce((sum, alloc) => {
+          return sum + parseFloat(alloc.quantity);
+        }, 0);
+        const totalQuantity = parseFloat(product.total_quantity);
+        
+        if (Math.abs(sumOfBatchQuantities - totalQuantity) > 0.01) {
+          throw new Error(`Total quantity (${totalQuantity}) does not match sum of batch quantities (${sumOfBatchQuantities}) for product ${product.product_id}`);
+        }
+
+        // Get current product inventory - use tx for consistency
+        const [currentProduct] = await tx
+          .select()
+          .from(productsInventory)
+          .where(eq(productsInventory.id, product.product_id));
+
+        if (!currentProduct) {
+          throw new Error(`Product with ID ${product.product_id} not found`);
+        }
+
+        const currentQuantity = parseFloat(currentProduct.quantity.toString());
+        const saleQuantity = totalQuantity;
+        const salePricePerUnit = parseFloat(product.sale_price_per_unit);
+        
+        // Calculate discounted unit price (original price - discount per unit)
+        const discountPerUnit = product.discount_per_unit ? parseFloat(product.discount_per_unit) : 0;
+        const discountedUnitPrice = salePricePerUnit - discountPerUnit;
+        
+        // Validate each batch allocation (product.quantity is warehouse-only; at_client stock is validated per batch)
+        let warehouseQtySold = 0;
+        for (const allocation of product.batchAllocations) {
+          const [batch] = await tx
+            .select()
+            .from(batchInventory)
+            .where(eq(batchInventory.id, allocation.batch_id));
+
+          if (!batch) {
+            throw new Error(`Batch with ID ${allocation.batch_id} not found`);
+          }
+
+          if (batch.product_id !== product.product_id) {
+            throw new Error(`Batch ${allocation.batch_id} does not belong to product ${product.product_id}`);
+          }
+
+          const batchLocation = (batch as any).location || 'warehouse';
+          if (batchLocation === 'at_client') {
+            if (!processedTransaction.account_receivable_id) {
+              throw new Error(`Cannot sell at-client batch ${allocation.batch_id} without account receivable on the sale`);
+            }
+            if (batch.location_account_receivable_id !== processedTransaction.account_receivable_id) {
+              throw new Error(`Batch ${allocation.batch_id} is at another client and cannot be sold to this account receivable`);
+            }
+          } else {
+            warehouseQtySold += parseFloat(allocation.quantity);
+          }
+
+          const batchAvailableQty = parseFloat(batch.available_quantity.toString());
+          const requestedQty = parseFloat(allocation.quantity);
+
+          if (requestedQty <= 0) {
+            throw new Error(`Sale quantity must be greater than 0 for batch ${allocation.batch_id}`);
+          }
+
+          if (batchAvailableQty < requestedQty) {
+            throw new Error(`Insufficient quantity in batch ${allocation.batch_id}. Available: ${batchAvailableQty}, Requested: ${requestedQty}`);
+          }
+        }
+
+        if (warehouseQtySold > currentQuantity + 0.01) {
+          throw new Error(`Insufficient warehouse inventory for product ${currentProduct.name}. Available: ${currentQuantity}, Required: ${warehouseQtySold}`);
+        }
+
+        // Calculate expected warehouse quantity after sale (at_client sales do not change warehouse qty)
+        const newQuantity = currentQuantity - warehouseQtySold;
+        
+        // Note: Product quantity will be updated automatically by updateBatchQuantity
+        // No need to update it manually here to avoid double-update lock conflicts
+
+          // Create product junction with new fields (no inventory_history)
+        // Include company info for sale and advance_sale_inventory transactions
+        const junctionData = {
+          transaction_id: newTransaction.id,
+          product_id: product.product_id,
+          quantity: product.total_quantity,
+          quantity_before: currentQuantity.toString(),
+          quantity_after: newQuantity.toString(),
+          unit: product.unit || '',
+          per_unit_rate: discountedUnitPrice.toFixed(2), // Store discounted price
+          unit_price: discountedUnitPrice.toFixed(2), // Store discounted price
+          total_amount: product.total_amount,
+          type: transactionType, // Use the transaction type (sale or advance_sale_inventory)
+          notes: `${transactionType === 'advance_sale_inventory' ? 'Advance sale inventory' : 'Sale'} transaction - ${newTransaction.id}`,
+          discount: product.discount || null, // NEW: Total discount amount
+          discount_per_unit: product.discount_per_unit || null, // NEW: Discount per unit
+          company_id: currentProduct.company_id || null,
+          company_name: currentProduct.company_name || null,
+        };
+
+        const processedJunction = await insertWithDefaults('transaction_product_junction', junctionData);
+        const [productJunction] = await tx
+          .insert(transactionProductJunction)
+          .values(processedJunction)
+          .returning();
+
+        productJunctions.push(productJunction);
+
+        // Process each user-selected batch allocation
+        let productProfitLoss = 0; // Track profit/loss for this product
+        for (const allocation of product.batchAllocations) {
+          // Get batch details (re-fetch to ensure we have latest data) - use tx for consistency
+          const [batch] = await tx
+            .select()
+            .from(batchInventory)
+            .where(eq(batchInventory.id, allocation.batch_id));
+
+          if (!batch) {
+            throw new Error(`Batch with ID ${allocation.batch_id} not found`);
+          }
+
+          const quantitySold = parseFloat(allocation.quantity);
+          const purchasePrice = parseFloat(batch.purchase_price_per_unit.toString());
+          const batchQBefore = parseFloat(batch.available_quantity.toString());
+          const batchQAfter = batchQBefore - quantitySold;
+          
+          // Calculate profit/loss using discounted price (can be negative)
+          const profitLoss = (discountedUnitPrice - purchasePrice) * quantitySold;
+          productProfitLoss += profitLoss;
+
+          // Update batch quantity - pass transaction context to avoid lock conflicts
+          await batchInventoryService.updateBatchQuantity(batch.id, -quantitySold, tx);
+
+          // Create transaction_product_sale_junction record
+          const saleJunctionData: InsertTransactionProductSaleJunction = {
+            transaction_id: newTransaction.id,
+            product_id: product.product_id,
+            batch_id: batch.id,
+            quantity: quantitySold.toFixed(2),
+            q_before: batchQBefore.toFixed(2),
+            q_after: batchQAfter.toFixed(2),
+            purchase_price: purchasePrice.toFixed(2),
+            sale_price: discountedUnitPrice.toFixed(2), // Store discounted price
+            profit_loss: profitLoss.toFixed(2), // Can be negative
+            type: transactionType, // Use the transaction type (sale or advance_sale_inventory)
+            transaction_product_id: productJunction.id,
+          };
+
+          const processedSaleJunction = await insertWithDefaults('transaction_product_sale_junction', saleJunctionData);
+          await tx
+            .insert(transactionProductSaleJunction)
+            .values(processedSaleJunction);
+        }
+        
+        totalProfitLoss += productProfitLoss; // Add to total profit/loss
+      }
+
+        // Update transaction with total profit/loss after processing all products
+        if (totalProfitLoss !== 0) {
+          await tx
+            .update(transactions)
+            .set({
+              profit_loss: totalProfitLoss.toFixed(2),
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+          newTransaction.profit_loss = totalProfitLoss.toFixed(2);
+        }
+
+        // Update destination account balance if payment received AND destination_account_id is provided
+        // Use the preserved destinationAccountId to ensure consistency
+        if (advancePayment > 0 && destinationAccountId && newBalance > 0) {
+          await tx
+            .update(accounts)
+            .set({ 
+              balance: newBalance, // balance is a number/real type, not string
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, destinationAccountId));
+        }
+
+        // Update account receivable balance based on remaining payment
+        // Handles: partial payment (remaining > 0), full payment (remaining = 0), overpayment (remaining < 0)
+        if (!processedTransaction.account_receivable_id) {
+          throw new Error('Account Receivable ID is required for sale transactions');
+        }
+
+        // CRITICAL: Use the calculated remainingPayment directly, not from processedTransaction
+        // This ensures we use the correct value (420) instead of potentially wrong value from DB
+        const remainingAmount = remainingPayment; // Use the calculated value (number), not from processedTransaction
+        
+        // Update account receivable balance for all cases:
+        // - remainingAmount > 0: Client owes us (increase AR)
+        // - remainingAmount = 0: Fully paid (no change)
+        // - remainingAmount < 0: Overpayment, client has credit (decrease AR)
+        if (remainingAmount !== 0) {
+          // Get current account receivable balance
+          const [accountReceivable] = await tx
+            .select({
+              id: accountReceivables.id,
+              balance: accountReceivables.balance,
+            })
+            .from(accountReceivables)
+            .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+          const currentReceivableBalance = accountReceivable?.balance !== null && accountReceivable?.balance !== undefined
+            ? parseFloat(accountReceivable.balance.toString())
+            : 0;
+
+          // Update balance: add remaining amount (can be positive or negative)
+          // Positive = client owes us, Negative = overpayment (client has credit)
+          const newReceivableBalance = currentReceivableBalance + remainingAmount;
+
+          await tx
+            .update(accountReceivables)
+            .set({
+              balance: newReceivableBalance.toFixed(2),
+              updated_at: sql`now()`,
+            })
+            .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+        }
+
+        return {
+          transaction: newTransaction,
+          productJunctions,
+          // inventoryHistory removed - no longer created
+        };
+      };
+
+      if (options?.tx) {
+        return await execute(options.tx);
+      }
+      return await db.transaction(execute);
+    } catch (error) {
+      console.error('Error in createSaleTransactionWithProducts service:', error);
+      throw error;
+    }
+  },
+
+      // Create purchase transaction with multiple products
+  async createPurchaseTransactionWithProducts(transactionData: InsertTransaction, products: Array<{
+    product_id: string;
+    quantity: string;
+    unit?: string;
+    per_unit_rate: string;
+    total_amount: string;
+    discount?: string; // NEW: Total discount amount
+    discount_per_unit?: string; // NEW: Discount per unit
+    inventory_history_id?: string; // TODO: Remove after migration
+  }>, options?: { tx?: any }): Promise<{ transaction: Transaction; productJunctions: any[]; batches: any[] }> {
+    try {
+      const execute = async (tx: any) => {
+        // Pre-calculate discounted totals for all products to get accurate transaction total
+        let totalDiscountedAmount = 0;
+        const productDiscountCalculations = products.map(product => {
+          const originalPerUnitRate = parseFloat(product.per_unit_rate);
+          const originalTotalAmount = parseFloat(product.total_amount);
+          const purchaseQuantity = parseFloat(product.quantity);
+          const discountAmount = product.discount ? parseFloat(product.discount) : 0;
+          const discountPerUnit = product.discount_per_unit ? parseFloat(product.discount_per_unit) : 0;
+
+          let discountedPerUnitRate = originalPerUnitRate;
+          let discountedTotalAmount = originalTotalAmount;
+
+          // If discount_per_unit is provided, calculate discounted per unit rate
+          if (discountPerUnit > 0) {
+            discountedPerUnitRate = originalPerUnitRate - discountPerUnit;
+            discountedTotalAmount = discountedPerUnitRate * purchaseQuantity;
+          }
+          // If discount (total) is provided, calculate discounted total
+          else if (discountAmount > 0) {
+            discountedTotalAmount = originalTotalAmount - discountAmount;
+            discountedPerUnitRate = purchaseQuantity > 0 ? discountedTotalAmount / purchaseQuantity : originalPerUnitRate;
+          }
+
+          // Ensure discounted values are not negative
+          discountedPerUnitRate = Math.max(0, discountedPerUnitRate);
+          discountedTotalAmount = Math.max(0, discountedTotalAmount);
+
+          totalDiscountedAmount += discountedTotalAmount;
+
+          return {
+            ...product,
+            discountedPerUnitRate,
+            discountedTotalAmount
+          };
+        });
+
+        const processedTransaction = await insertWithDefaults('transactions', transactionData);
+
+        // Normalize stock destination for purchase logistics
+        const stockDestination =
+          (processedTransaction as any).stock_destination === 'client' ? 'client' : 'warehouse';
+        if (stockDestination === 'client') {
+          if (!processedTransaction.account_receivable_id) {
+            throw new Error('Account receivable is required when stock destination is client');
+          }
+        } else {
+          processedTransaction.account_receivable_id = null;
+        }
+        (processedTransaction as any).stock_destination = stockDestination;
+        
+        // Use calculated discounted total for transaction (discounted amounts are always used)
+        const totalBillAmount = totalDiscountedAmount;
+        // Get advance payment (paid amount) from transaction data
+        const advancePayment = parseFloat(processedTransaction.paid_amount?.toString() || '0');
+        const freightAmount = toNumber(processedTransaction.freight_amount);
+        const freightPaid = processedTransaction.freight_paid === true;
+        
+        // Outstanding = (base bill - paid) + unpaid freight
+        const remainingPayment = calculateOutstandingWithFreight({
+          totalAmount: totalBillAmount,
+          paidAmount: advancePayment,
+          freightAmount,
+          freightPaid,
+        });
+        
+        // Enforce transaction type based on paid amount (ignore any type from frontend)
+        if (!advancePayment || advancePayment === 0) {
+          processedTransaction.type = 'advance_purchase_inventory';
+        } else {
+          processedTransaction.type = 'purchase';
+        }
+        
+        // Set correct semantic fields: total_amount = bill, paid_amount = paid amount
+        processedTransaction.total_amount = totalBillAmount.toString();
+        processedTransaction.paid_amount = advancePayment.toString();
+        processedTransaction.remaining_payment = remainingPayment.toFixed(2);
+        processedTransaction.remaining = remainingPayment.toFixed(2); // NEW: Auto-calculate remaining
+        
+        // Only fetch and update account if advance payment > 0 AND source_account_id is provided
+        let currentBalance = 0;
+        let newBalance = 0;
+        
+        if (advancePayment > 0 && processedTransaction.source_account_id) {
+          // Get the source account to update balance
+          const [account] = await tx
+            .select({ id: accounts.id, balance: accounts.balance })
+            .from(accounts)
+            .where(eq(accounts.id, processedTransaction.source_account_id));
+          
+          if (!account) {
+            throw new Error('Source account not found');
+          }
+
+          currentBalance = parseFloat(account.balance.toString());
+          newBalance = currentBalance - advancePayment;
+
+          // Check if sufficient balance
+          if (newBalance < 0) {
+            throw new Error('Insufficient balance in the selected account');
+          }
+        }
+
+        // Update transaction with opening and closing balances
+        processedTransaction.opening_balance = currentBalance.toString();
+        processedTransaction.closing_balance = newBalance.toString();
+        
+        // Create the transaction first
+        const [newTransaction] = await tx
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+
+        // Auto-generate purchase invoice number if not provided or empty
+        const purchaseInvoiceNumber = processedTransaction.purchase_invoice_number?.trim();
+        let finalPurchaseInvoiceNumber = purchaseInvoiceNumber;
+        
+        if ((!purchaseInvoiceNumber || purchaseInvoiceNumber === '') && newTransaction.id) {
+          // Get last 7 characters of transaction ID (or pad with zeros if shorter)
+          const transactionId = newTransaction.id.replace(/-/g, ''); // Remove hyphens from UUID
+          const last7Digits = transactionId.slice(-7).padStart(7).padStart(7, '0');
+          finalPurchaseInvoiceNumber = `PI_${last7Digits}`;
+          
+          // Update transaction with generated purchase invoice number
+          await tx
+            .update(transactions)
+            .set({
+              purchase_invoice_number: finalPurchaseInvoiceNumber,
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+        
+        // Update the returned transaction object with the final purchase invoice number
+        newTransaction.purchase_invoice_number = finalPurchaseInvoiceNumber || undefined;
+
+        // Update account balance only if advance payment > 0 AND source_account_id is provided
+        if (advancePayment > 0 && processedTransaction.source_account_id) {
+          await tx
+            .update(accounts)
+            .set({ 
+              balance: newBalance,
+              updated_at: sql`now()`
+            })
+            .where(eq(accounts.id, processedTransaction.source_account_id));
+        }
+
+        // Process each product for batch creation
+        const productJunctions = [];
+        const createdBatches = [];
+
+        for (const productCalc of productDiscountCalculations) {
+          // Get current product inventory (warehouse on-hand)
+          const [currentProduct] = await tx
+            .select()
+            .from(productsInventory)
+            .where(eq(productsInventory.id, productCalc.product_id));
+
+          if (!currentProduct) {
+            throw new Error(`Product with ID ${productCalc.product_id} not found`);
+          }
+
+          const currentQuantity = parseFloat(currentProduct.quantity.toString());
+          const purchaseQuantity = parseFloat(productCalc.quantity);
+          const discountedPerUnitRate = productCalc.discountedPerUnitRate;
+          const discountedTotalAmount = productCalc.discountedTotalAmount;
+          // Warehouse qty only increases when destination is warehouse
+          const newQuantity =
+            stockDestination === 'warehouse'
+              ? currentQuantity + purchaseQuantity
+              : currentQuantity;
+
+          // Generate batch number
+          const batchNumber = await batchInventoryService.generateBatchNumber(productCalc.product_id);
+
+          // Create batch record with discounted values and location
+          const batchData = {
+            product_id: productCalc.product_id,
+            batch_number: batchNumber,
+            original_quantity: purchaseQuantity.toString(),
+            available_quantity: purchaseQuantity.toString(),
+            purchase_price_per_unit: discountedPerUnitRate.toFixed(2),
+            purchase_total_price: discountedTotalAmount.toFixed(2),
+            transaction_id: newTransaction.id,
+            purchaser_id: processedTransaction.purchaser_id || null,
+            purchase_date: processedTransaction.date || new Date().toISOString(),
+            status: 'active' as const,
+            location: stockDestination === 'client' ? ('at_client' as const) : ('warehouse' as const),
+            location_account_receivable_id:
+              stockDestination === 'client' ? processedTransaction.account_receivable_id : null,
+            unit: currentProduct.unit || undefined,
+          };
+
+          const newBatch = await batchInventoryService.createBatch(batchData, tx);
+          createdBatches.push(newBatch);
+
+          // Create product junction with discounted values
+          // Include company info for any type of purchase that involves a product
+          const junctionData = {
+            transaction_id: newTransaction.id,
+            product_id: productCalc.product_id,
+            quantity: productCalc.quantity,
+            quantity_before: currentQuantity.toString(), // NEW
+            quantity_after: newQuantity.toString(), // NEW
+            unit: productCalc.unit || '',
+            per_unit_rate: discountedPerUnitRate.toFixed(2),
+            unit_price: discountedPerUnitRate.toFixed(2), // NEW: Store discounted per unit rate
+            total_amount: discountedTotalAmount.toFixed(2), // NEW: Store discounted total amount
+            batch_id: newBatch.id, // NEW
+            notes: `Purchase transaction - ${newTransaction.id} - Batch: ${batchNumber}${stockDestination === 'client' ? ' - Dispatched to client' : ''}`, // NEW
+            type: 'purchase', // NEW
+            discount: productCalc.discount || null, // NEW: Total discount amount
+            discount_per_unit: productCalc.discount_per_unit || null, // NEW: Discount per unit
+            company_id: currentProduct.company_id || null,
+            company_name: currentProduct.company_name || null,
+            // inventory_history_id removed - no longer needed
+          };
+
+          const processedJunction = await insertWithDefaults('transaction_product_junction', junctionData);
+          const [productJunction] = await tx
+            .insert(transactionProductJunction)
+            .values(processedJunction)
+            .returning();
+
+          productJunctions.push(productJunction);
+        }
+
+        // Update account payable balance directly (no payable record creation)
+        // Handles: partial payment (remaining > 0), full payment (remaining = 0), overpayment (remaining < 0)
+        if (processedTransaction.account_payable_id) {
+          const remainingAmount = parseFloat(processedTransaction.remaining_payment?.toString() || '0');
+          
+          // Get current account payable balance
+          const [accountPayable] = await tx
+            .select({
+              id: accountPayables.id,
+              balance: accountPayables.balance,
+            })
+            .from(accountPayables)
+            .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+
+          const currentBalance = accountPayable?.balance !== null && accountPayable?.balance !== undefined
+            ? parseFloat(accountPayable.balance.toString())
+            : 0;
+
+          // Update balance: add remaining amount (can be positive or negative)
+          // Positive = we owe vendor, Negative = overpayment (we have credit with vendor)
+          const newBalance = currentBalance + remainingAmount;
+
+          await tx
+            .update(accountPayables)
+            .set({
+              balance: newBalance.toFixed(2),
+              updated_at: sql`now()`,
+            })
+            .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+        }
+
+        return {
+          transaction: newTransaction,
+          productJunctions,
+          batches: createdBatches,
+        };
+      };
+
+      if (options?.tx) {
+        return await execute(options.tx);
+      }
+      return await db.transaction(execute);
+    } catch (error) {
+      console.error('Error in createPurchaseTransactionWithProducts service:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Purchase with optional same-moment sale (dispatch logistics).
+   * Runs in one DB transaction when saleProducts are provided.
+   */
+  async createPurchaseWithDispatchAndOptionalSale(
+    purchaseTransaction: InsertTransaction,
+    purchaseProducts: Array<{
+      product_id: string;
+      quantity: string;
+      unit?: string;
+      per_unit_rate: string;
+      total_amount: string;
+      discount?: string;
+      discount_per_unit?: string;
+    }>,
+    salePayload?: {
+      transaction: InsertTransaction;
+      products: Array<{
+        product_id: string;
+        sale_price_per_unit: string;
+        total_quantity: string;
+        total_amount: string;
+        unit?: string;
+        discount?: string;
+        discount_per_unit?: string;
+        batchAllocations?: Array<{ batch_id: string; quantity: string }>;
+      }>;
+    }
+  ): Promise<{
+    purchase: { transaction: Transaction; productJunctions: any[]; batches: any[] };
+    sale?: { transaction: Transaction; productJunctions: any[] };
+  }> {
+    return await db.transaction(async (tx) => {
+      const purchase = await this.createPurchaseTransactionWithProducts(
+        purchaseTransaction,
+        purchaseProducts,
+        { tx }
+      );
+
+      if (!salePayload) {
+        return { purchase };
+      }
+
+      const saleArId =
+        salePayload.transaction.account_receivable_id ||
+        purchaseTransaction.account_receivable_id;
+
+      if (!saleArId) {
+        throw new Error('Account receivable is required when recording sale with dispatch');
+      }
+
+      // Auto-allocate full purchased batches when batchAllocations omitted
+      const saleProducts = salePayload.products.map((product) => {
+        if (product.batchAllocations && product.batchAllocations.length > 0) {
+          return {
+            ...product,
+            batchAllocations: product.batchAllocations,
+          };
+        }
+        const matchingBatches = purchase.batches.filter(
+          (b: any) => b.product_id === product.product_id
+        );
+        if (matchingBatches.length === 0) {
+          throw new Error(`No purchase batch found for product ${product.product_id}`);
+        }
+        return {
+          ...product,
+          batchAllocations: matchingBatches.map((b: any) => ({
+            batch_id: b.id,
+            quantity: b.available_quantity?.toString?.() || String(b.available_quantity),
+          })),
+        };
+      });
+
+      const sale = await this.createSaleTransactionWithProducts(
+        {
+          ...salePayload.transaction,
+          account_receivable_id: saleArId,
+        },
+        saleProducts,
+        { tx }
+      );
+
+      return { purchase, sale };
+    });
+  },
+
+  // Get transaction statistics
+  async getTransactionStats() {
+    try {
+      // Get total transactions count
+      const [totalCountResult] = await db
+        .select({ count: count() })
+        .from(transactions);
+
+      // Get total amount
+      const [totalAmountResult] = await db
+        .select({ 
+          totalAmount: sql<number>`COALESCE(SUM(${transactions.total_amount}), 0)`,
+          averageAmount: sql<number>`COALESCE(AVG(${transactions.total_amount}), 0)`,
+          maxAmount: sql<number>`COALESCE(MAX(${transactions.total_amount}), 0)`,
+          minAmount: sql<number>`COALESCE(MIN(${transactions.total_amount}), 0)`
+        })
+        .from(transactions);
+
+      // Get statistics by transaction type
+      const typeStats = await db
+        .select({
+          type: transactions.type,
+          count: count(),
+          totalAmount: sql<number>`COALESCE(SUM(${transactions.total_amount}), 0)`
+        })
+        .from(transactions)
+        .groupBy(transactions.type)
+        .orderBy(desc(count()));
+
+      // Get statistics by payment mode
+      const modeStats = await db
+        .select({
+          mode_of_payment: transactions.mode_of_payment,
+          count: count(),
+          totalAmount: sql<number>`COALESCE(SUM(${transactions.total_amount}), 0)`
+        })
+        .from(transactions)
+        .where(sql`${transactions.mode_of_payment} IS NOT NULL`)
+        .groupBy(transactions.mode_of_payment)
+        .orderBy(desc(count()));
+
+      return {
+        totalTransactions: totalCountResult.count,
+        totalAmount: totalAmountResult.totalAmount,
+        averageAmount: totalAmountResult.averageAmount,
+        maxAmount: totalAmountResult.maxAmount,
+        minAmount: totalAmountResult.minAmount,
+        typeStats: typeStats.map(stat => ({
+          type: stat.type,
+          count: stat.count,
+          totalAmount: stat.totalAmount
+        })),
+        modeStats: modeStats.map(stat => ({
+          mode_of_payment: stat.mode_of_payment,
+          count: stat.count,
+          totalAmount: stat.totalAmount
+        }))
+      };
+    } catch (error) {
+      console.error('Error in getTransactionStats service:', error);
+      throw error;
+    }
+  },
+
+  // Create purchase return transaction
+  async createPurchaseReturnTransaction(
+    transactionData: InsertTransaction,
+    returns: Array<{
+      batch_id: string;
+      quantity: string;
+      price_per_unit: string;
+      total_amount: string;
+      discount?: string;
+      discount_per_unit?: string;
+    }>
+  ): Promise<Transaction> {
+    const { batchInventoryService } = await import('./batchInventoryService');
+    const { transactionProductJunctionService } = await import('./transactionProductJunctionService');
+    
+    return await db.transaction(async (tx) => {
+      try {
+        // Validate required fields
+        if (!transactionData.destination_account_id) {
+          throw new Error('Destination account is required for purchase return');
+        }
+
+        if (!returns || returns.length === 0) {
+          throw new Error('At least one product return is required');
+        }
+
+        // Get destination account
+        const [destinationAccount] = await tx
+          .select()
+          .from(accounts)
+          .where(eq(accounts.id, transactionData.destination_account_id));
+
+        if (!destinationAccount) {
+          throw new Error('Destination account not found');
+        }
+
+        // Process transaction data
+        const processedTransaction = await insertWithDefaults('transactions', {
+          ...transactionData,
+          type: 'purchase_return',
+          paid_amount: transactionData.paid_amount || '0.00',
+        });
+
+        // Auto-calculate remaining_payment (not remaining)
+        const totalAmount = parseFloat(processedTransaction.total_amount?.toString() || '0');
+        const paidAmount = parseFloat(processedTransaction.paid_amount?.toString() || '0');
+        processedTransaction.remaining_payment = (totalAmount - paidAmount).toFixed(2);
+
+        // Get current destination account balance for opening/closing balance
+        const currentDestBalance = parseFloat(destinationAccount.balance.toString());
+        // Use paid_amount for account balance update (money received)
+        const newDestBalance = currentDestBalance + paidAmount;
+
+        // Set opening and closing balances
+        processedTransaction.opening_balance = currentDestBalance.toString();
+        processedTransaction.closing_balance = newDestBalance.toString();
+
+        // Create the transaction
+        const [newTransaction] = await tx
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+
+        // Process each return item
+        let accountPayableId: string | null = null;
+        const productJunctions = [];
+        const notesParts: string[] = [];
+        let totalProfitLoss = 0; // Track total profit/loss for transaction
+
+        for (const returnItem of returns) {
+          // Get batch details
+          const [batch] = await tx
+            .select()
+            .from(batchInventory)
+            .where(eq(batchInventory.id, returnItem.batch_id));
+
+          if (!batch) {
+            throw new Error(`Batch with ID ${returnItem.batch_id} not found`);
+          }
+
+          // Validate return quantity
+          const availableQty = parseFloat(batch.available_quantity.toString());
+          const returnQty = parseFloat(returnItem.quantity);
+
+          if (returnQty > availableQty) {
+            throw new Error(`Return quantity (${returnQty}) cannot exceed available quantity (${availableQty}) for batch ${batch.batch_number}`);
+          }
+
+          // Calculate profit/loss for this return item
+          // profit_loss = (return_price_per_unit - purchase_price_per_unit) * quantity
+          // Negative value = loss, Positive value = profit
+          const returnPricePerUnit = parseFloat(returnItem.price_per_unit);
+          const purchasePricePerUnit = parseFloat(batch.purchase_price_per_unit.toString());
+          const itemProfitLoss = (returnPricePerUnit - purchasePricePerUnit) * returnQty;
+          totalProfitLoss += itemProfitLoss;
+
+          // Get original purchase transaction to get account_payable_id
+          const [purchaseTransaction] = await tx
+            .select({ account_payable_id: transactions.account_payable_id })
+            .from(transactions)
+            .where(eq(transactions.id, batch.transaction_id));
+
+          if (!purchaseTransaction) {
+            throw new Error(`Original purchase transaction not found for batch ${batch.batch_number}`);
+          }
+
+          // Use the first account_payable_id found (all batches should be from same vendor for a return)
+          if (!accountPayableId) {
+            accountPayableId = purchaseTransaction.account_payable_id;
+          } else if (accountPayableId !== purchaseTransaction.account_payable_id) {
+            throw new Error('All batches must be from the same vendor for a single return transaction');
+          }
+
+          // Get product details
+          const [product] = await tx
+            .select()
+            .from(productsInventory)
+            .where(eq(productsInventory.id, batch.product_id));
+
+          if (!product) {
+            throw new Error(`Product with ID ${batch.product_id} not found`);
+          }
+
+          // Get current product quantity
+          const currentProductQty = parseFloat(product.quantity.toString());
+          const newProductQty = currentProductQty - returnQty;
+
+          // Get current batch available quantity
+          const currentBatchQty = parseFloat(batch.available_quantity.toString());
+          const newBatchQty = currentBatchQty - returnQty;
+
+          // Reduce batch quantity
+          await batchInventoryService.reduceBatchQuantity(returnItem.batch_id, returnQty, tx);
+
+          // Update product quantity
+          await tx
+            .update(productsInventory)
+            .set({
+              quantity: newProductQty,
+              updated_at: sql`now()`,
+            })
+            .where(eq(productsInventory.id, batch.product_id));
+
+          // Create product junction
+          // Include company info for any type of purchase return that involves a product
+          const junctionData = {
+            transaction_id: newTransaction.id,
+            product_id: batch.product_id,
+            quantity: (-returnQty).toString(), // Negative for return
+            quantity_before: currentProductQty.toFixed(2),
+            quantity_after: newProductQty.toFixed(2),
+            unit: product.unit || null,
+            per_unit_rate: returnItem.price_per_unit,
+            unit_price: returnItem.price_per_unit,
+            total_amount: returnItem.total_amount,
+            batch_id: returnItem.batch_id,
+            notes: returnItem.discount || returnItem.discount_per_unit ? 
+              `Discount: ${returnItem.discount || '0'}, Per Unit: ${returnItem.discount_per_unit || '0'}` : null,
+            type: 'purchase_return',
+            discount: returnItem.discount || null,
+            discount_per_unit: returnItem.discount_per_unit || null,
+            company_id: product.company_id || null,
+            company_name: product.company_name || null,
+          };
+
+          const processedJunction = await insertWithDefaults('transaction_product_junction', junctionData);
+          const [newJunction] = await tx
+            .insert(transactionProductJunction)
+            .values(processedJunction)
+            .returning();
+
+          productJunctions.push(newJunction);
+
+          // Build notes part for this product
+          const productNote = `Purchase return of ${product.name} | ${returnQty} | ${returnItem.price_per_unit}/unit | ${returnItem.total_amount}`;
+          notesParts.push(productNote);
+        }
+
+        // Update transaction with account_payable_id and concatenated notes
+        const baseNote = notesParts.join('\n');
+        const finalNote = transactionData.description 
+          ? `${baseNote}\n${transactionData.description}`
+          : baseNote;
+
+        await tx
+          .update(transactions)
+          .set({
+            account_payable_id: accountPayableId,
+            description: finalNote,
+            updated_at: sql`now()`,
+          })
+          .where(eq(transactions.id, newTransaction.id));
+
+        // Update account payable balance (reduce what we owe)
+        if (accountPayableId) {
+          const [accountPayable] = await tx
+            .select()
+            .from(accountPayables)
+            .where(eq(accountPayables.id, accountPayableId));
+
+          if (accountPayable) {
+            const currentBalance = parseFloat(accountPayable.balance.toString());
+            const returnAmount = parseFloat(processedTransaction.remaining_payment?.toString() || '0');
+            const newBalance = currentBalance - returnAmount; // Reduce balance (we owe less)
+
+            await tx
+              .update(accountPayables)
+              .set({
+                balance: newBalance.toFixed(2),
+                updated_at: sql`now()`,
+              })
+              .where(eq(accountPayables.id, accountPayableId));
+          }
+        }
+
+        // Update destination account balance (money received = paid_amount)
+        await tx
+          .update(accounts)
+          .set({
+            balance: newDestBalance,
+            updated_at: sql`now()`,
+          })
+          .where(eq(accounts.id, transactionData.destination_account_id));
+
+        // Update transaction with profit_loss (can be negative for loss, positive for profit)
+        if (totalProfitLoss !== 0) {
+          await tx
+            .update(transactions)
+            .set({
+              profit_loss: totalProfitLoss.toFixed(2),
+              updated_at: sql`now()`,
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+
+        // Get updated transaction
+        const [updatedTransaction] = await tx
+          .select()
+          .from(transactions)
+          .where(eq(transactions.id, newTransaction.id));
+
+        return {
+          ...updatedTransaction,
+          productJunctions,
+        } as Transaction;
+      } catch (error) {
+        console.error('Error in createPurchaseReturnTransaction service:', error);
+        throw error;
+      }
+    });
+  },
+
+  // Create sale return transaction (inverse of purchase return)
+  async createSaleReturnTransaction(
+    transactionData: InsertTransaction,
+    returns: Array<{
+      batch_id: string;
+      quantity: string;
+      price_per_unit: string;
+      total_amount: string;
+      discount?: string;
+      discount_per_unit?: string;
+      transaction_id: string;
+    }>
+  ): Promise<Transaction> {
+    const { batchInventoryService } = await import('./batchInventoryService');
+    const { transactionProductJunctionService } = await import('./transactionProductJunctionService');
+    
+    return await db.transaction(async (tx) => {
+      try {
+        // Validate required fields
+        if (!transactionData.source_account_id) {
+          throw new Error('Source account is required for sale return');
+        }
+
+        if (!transactionData.account_receivable_id) {
+          throw new Error('Account receivable (customer) is required for sale return');
+        }
+
+        if (!returns || returns.length === 0) {
+          throw new Error('At least one product return is required');
+        }
+
+        // Get source account (where refund is paid from)
+        const [sourceAccount] = await tx
+          .select()
+          .from(accounts)
+          .where(eq(accounts.id, transactionData.source_account_id));
+
+        if (!sourceAccount) {
+          throw new Error('Source account not found');
+        }
+
+        // Process transaction data
+        const processedTransaction = await insertWithDefaults('transactions', {
+          ...transactionData,
+          type: 'sale_return',
+          paid_amount: transactionData.paid_amount || '0.00',
+        });
+
+        // Auto-calculate remaining_payment
+        const totalAmount = parseFloat(processedTransaction.total_amount?.toString() || '0');
+        const paidAmount = parseFloat(processedTransaction.paid_amount?.toString() || '0');
+        processedTransaction.remaining_payment = (totalAmount - paidAmount).toFixed(2);
+
+        // Get current source account balance for opening/closing balance
+        const currentSourceBalance = parseFloat(sourceAccount.balance.toString());
+        // Use paid_amount for account balance update (money paid out as refund)
+        const newSourceBalance = currentSourceBalance - paidAmount;
+
+        // Validate sufficient balance
+        if (newSourceBalance < 0) {
+          throw new Error(`Insufficient balance in source account. Available: ${currentSourceBalance}, Required: ${paidAmount}`);
+        }
+
+        // Set opening and closing balances
+        processedTransaction.opening_balance = currentSourceBalance.toString();
+        processedTransaction.closing_balance = newSourceBalance.toString();
+
+        // Create the transaction
+        const [newTransaction] = await tx
+          .insert(transactions)
+          .values(processedTransaction)
+          .returning();
+
+        // Auto-generate sale return invoice number if not provided
+        const saleReturnInvoiceNumber = processedTransaction.sale_invoice_number?.trim();
+        let finalSaleReturnInvoiceNumber = saleReturnInvoiceNumber;
+
+        if (!saleReturnInvoiceNumber || saleReturnInvoiceNumber === '') {
+          // Find all sale_return transactions with sale_invoice_number to get the maximum number
+          const allSaleReturns = await tx
+            .select({ sale_invoice_number: transactions.sale_invoice_number })
+            .from(transactions)
+            .where(
+              and(
+                eq(transactions.type, 'sale_return'),
+                sql`${transactions.sale_invoice_number} IS NOT NULL`
+              )
+            );
+
+          let maxNumber = 0;
+          for (const saleReturn of allSaleReturns) {
+            if (saleReturn.sale_invoice_number) {
+              // Match pattern SR_ followed by digits (e.g., SR_0000001)
+              const match = saleReturn.sale_invoice_number.match(/^SR_(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) {
+                  maxNumber = num;
+                }
+              }
+            }
+          }
+
+          const nextNumber = maxNumber + 1;
+          finalSaleReturnInvoiceNumber = `SR_${nextNumber.toString().padStart(7, '0')}`;
+
+          // Update transaction with generated sale return invoice number
+          await tx
+            .update(transactions)
+            .set({
+              sale_invoice_number: finalSaleReturnInvoiceNumber,
+              updated_at: sql`now()`
+            })
+            .where(eq(transactions.id, newTransaction.id));
+          
+          newTransaction.sale_invoice_number = finalSaleReturnInvoiceNumber;
+        }
+
+        // Process each return item
+        const productJunctions = [];
+        const notesParts: string[] = [];
+        let totalProfitLoss = 0; // Track total profit/loss for transaction
+
+        for (const returnItem of returns) {
+          // Get batch details
+          const [batch] = await tx
+            .select()
+            .from(batchInventory)
+            .where(eq(batchInventory.id, returnItem.batch_id));
+
+          if (!batch) {
+            throw new Error(`Batch with ID ${returnItem.batch_id} not found`);
+          }
+
+          // Validate return quantity - check against what was sold
+          const returnQty = parseFloat(returnItem.quantity);
+          
+          // Get the original sale transaction to validate quantity
+          const [saleJunction] = await tx
+            .select()
+            .from(transactionProductSaleJunction)
+            .where(
+              and(
+                eq(transactionProductSaleJunction.batch_id, returnItem.batch_id),
+                eq(transactionProductSaleJunction.transaction_id, returnItem.transaction_id)
+              )
+            );
+
+          if (!saleJunction) {
+            throw new Error(`Sale junction not found for batch ${batch.batch_number} in transaction ${returnItem.transaction_id}`);
+          }
+
+          const soldQty = parseFloat(saleJunction.quantity.toString());
+          
+          if (returnQty > soldQty) {
+            throw new Error(`Return quantity (${returnQty}) cannot exceed sold quantity (${soldQty}) for batch ${batch.batch_number}`);
+          }
+
+          // Calculate profit/loss for this return item
+          // profit_loss = (purchase_price_per_unit - return_price_per_unit) * quantity
+          // Negative value = loss, Positive value = profit
+          const returnPricePerUnit = parseFloat(returnItem.price_per_unit);
+          const purchasePricePerUnit = parseFloat(batch.purchase_price_per_unit.toString());
+          const itemProfitLoss = (purchasePricePerUnit - returnPricePerUnit) * returnQty;
+          totalProfitLoss += itemProfitLoss;
+
+          // Get product details
+          const [product] = await tx
+            .select()
+            .from(productsInventory)
+            .where(eq(productsInventory.id, batch.product_id));
+
+          if (!product) {
+            throw new Error(`Product with ID ${batch.product_id} not found`);
+          }
+
+          // Get current product quantity
+          const currentProductQty = parseFloat(product.quantity.toString());
+          const newProductQty = currentProductQty + returnQty; // INCREASE for sale return
+
+          // Get current batch available quantity
+          const currentBatchQty = parseFloat(batch.available_quantity.toString());
+          const newBatchQty = currentBatchQty + returnQty; // INCREASE for sale return
+
+          // Increase batch quantity (items coming back)
+          await batchInventoryService.increaseBatchQuantity(returnItem.batch_id, returnQty, tx);
+
+          // Create product junction with POSITIVE quantity (showing addition back to inventory)
+          const junctionData = {
+            transaction_id: newTransaction.id,
+            product_id: batch.product_id,
+            quantity: returnQty.toString(), // POSITIVE for sale return
+            quantity_before: currentProductQty.toFixed(2),
+            quantity_after: newProductQty.toFixed(2),
+            unit: product.unit || null,
+            per_unit_rate: returnItem.price_per_unit,
+            unit_price: returnItem.price_per_unit,
+            total_amount: returnItem.total_amount,
+            batch_id: returnItem.batch_id,
+            notes: returnItem.discount || returnItem.discount_per_unit ? 
+              `Discount: ${returnItem.discount || '0'}, Per Unit: ${returnItem.discount_per_unit || '0'}` : null,
+            type: 'sale_return',
+            discount: returnItem.discount || null,
+            discount_per_unit: returnItem.discount_per_unit || null,
+            company_id: product.company_id || null,
+            company_name: product.company_name || null,
+          };
+
+          const processedJunction = await insertWithDefaults('transaction_product_junction', junctionData);
+          const [newJunction] = await tx
+            .insert(transactionProductJunction)
+            .values(processedJunction)
+            .returning();
+
+          productJunctions.push(newJunction);
+
+          // Create transaction_product_sale_junction record for sale return
+          const saleReturnJunctionData: InsertTransactionProductSaleJunction = {
+            transaction_id: newTransaction.id,
+            product_id: batch.product_id,
+            batch_id: returnItem.batch_id,
+            quantity: returnQty.toFixed(2),
+            q_before: currentBatchQty.toFixed(2),
+            q_after: newBatchQty.toFixed(2),
+            purchase_price: purchasePricePerUnit.toFixed(2),
+            sale_price: returnPricePerUnit.toFixed(2), // Return price (what we're refunding)
+            profit_loss: itemProfitLoss.toFixed(2), // Can be negative
+            type: 'sale_return',
+            transaction_product_id: newJunction.id,
+          };
+
+          const processedSaleReturnJunction = await insertWithDefaults('transaction_product_sale_junction', saleReturnJunctionData);
+          await tx
+            .insert(transactionProductSaleJunction)
+            .values(processedSaleReturnJunction);
+
+          // Build notes part for this product
+          const productNote = `Sale return of ${product.name} | ${returnQty} | ${returnItem.price_per_unit}/unit | ${returnItem.total_amount}`;
+          notesParts.push(productNote);
+        }
+
+        // Update transaction with concatenated notes
+        const baseNote = notesParts.join('\n');
+        const finalNote = transactionData.description 
+          ? `${baseNote}\n${transactionData.description}`
+          : baseNote;
+
+        await tx
+          .update(transactions)
+          .set({
+            description: finalNote,
+            updated_at: sql`now()`,
+          })
+          .where(eq(transactions.id, newTransaction.id));
+
+        // Update account receivable balance (reduce what customer owes)
+        if (processedTransaction.account_receivable_id) {
+          const [accountReceivable] = await tx
+            .select()
+            .from(accountReceivables)
+            .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+          if (accountReceivable) {
+            const currentBalance = parseFloat(accountReceivable.balance.toString());
+            const returnAmount = parseFloat(processedTransaction.remaining_payment?.toString() || '0');
+            const newBalance = currentBalance - returnAmount; // Reduce balance (customer owes less)
+
+            await tx
+              .update(accountReceivables)
+              .set({
+                balance: newBalance.toFixed(2),
+                updated_at: sql`now()`,
+              })
+              .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+          }
+        }
+
+        // Update source account balance (money paid out as refund)
+        await tx
+          .update(accounts)
+          .set({
+            balance: newSourceBalance,
+            updated_at: sql`now()`,
+          })
+          .where(eq(accounts.id, transactionData.source_account_id));
+
+        // Update transaction with profit_loss (can be negative for loss, positive for profit)
+        if (totalProfitLoss !== 0) {
+          await tx
+            .update(transactions)
+            .set({
+              profit_loss: totalProfitLoss.toFixed(2),
+              updated_at: sql`now()`,
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+
+        // Get updated transaction
+        const [updatedTransaction] = await tx
+          .select()
+          .from(transactions)
+          .where(eq(transactions.id, newTransaction.id));
+
+        return {
+          ...updatedTransaction,
+          productJunctions,
+        } as Transaction;
+      } catch (error) {
+        console.error('Error in createSaleReturnTransaction service:', error);
+        throw error;
+      }
+    });
+  }
+};

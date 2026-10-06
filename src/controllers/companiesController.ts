@@ -1,0 +1,165 @@
+import { Request, Response } from 'express';
+import { companiesService } from '../services/companiesService';
+import { insertCompanySchema } from '../shared/schema';
+import { z } from 'zod';
+
+export const companiesController = {
+  async getAllCompanies(req: Request, res: Response) {
+    try {
+      const companiesList = await companiesService.getAllCompanies(req.query as any);
+      res.json({
+        success: true,
+        data: companiesList,
+        count: companiesList.length,
+      });
+    } catch (error) {
+      console.error('Error fetching companies:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch companies',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+
+  async getCompanyById(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const company = await companiesService.getCompanyById(id);
+
+      if (!company) {
+        return res.status(404).json({
+          success: false,
+          message: 'Company not found',
+        });
+      }
+
+      res.json({
+        success: true,
+        data: company,
+      });
+    } catch (error) {
+      console.error('Error fetching company:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch company',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+
+  async getCompanyStats(req: Request, res: Response) {
+    try {
+      const stats = await companiesService.getCompanyStats();
+      res.json({
+        success: true,
+        data: stats,
+      });
+    } catch (error) {
+      console.error('Error fetching company stats:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch company statistics',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+
+  async createCompany(req: Request, res: Response) {
+    try {
+      const validatedData = insertCompanySchema.parse(req.body);
+      const company = await companiesService.createCompany(validatedData);
+
+      res.status(201).json({
+        success: true,
+        message: 'Company created successfully',
+        data: company,
+      });
+    } catch (error) {
+      console.error('Error creating company:', error);
+
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          success: false,
+          message: 'Validation error',
+          errors: error.errors,
+        });
+      }
+
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      const status = message.includes('already linked') || message.includes('not found') ? 400 : 500;
+
+      res.status(status).json({
+        success: false,
+        message: status === 400 ? message : 'Failed to create company',
+        error: message,
+      });
+    }
+  },
+
+  async updateCompany(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const validatedData = insertCompanySchema.partial().parse(req.body);
+      const company = await companiesService.updateCompany(id, validatedData);
+
+      if (!company) {
+        return res.status(404).json({
+          success: false,
+          message: 'Company not found',
+        });
+      }
+
+      res.json({
+        success: true,
+        message: 'Company updated successfully',
+        data: company,
+      });
+    } catch (error) {
+      console.error('Error updating company:', error);
+
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          success: false,
+          message: 'Validation error',
+          errors: error.errors,
+        });
+      }
+
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      const status = message.includes('already linked') || message.includes('not found') ? 400 : 500;
+
+      res.status(status).json({
+        success: false,
+        message: status === 400 ? message : 'Failed to update company',
+        error: message,
+      });
+    }
+  },
+
+  async deleteCompany(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const result = await companiesService.deleteCompany(id);
+
+      if (!result.success) {
+        return res.status(result.message.includes('not found') ? 404 : 400).json({
+          success: false,
+          message: result.message,
+        });
+      }
+
+      res.json({
+        success: true,
+        message: result.message,
+      });
+    } catch (error) {
+      console.error('Error deleting company:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to delete company',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+};

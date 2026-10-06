@@ -1,0 +1,718 @@
+import { Request, Response } from 'express';
+import { transactionsService } from '../services/transactionsService';
+import { insertTransactionSchema, insertTransactionSchemaPartial } from '../shared/schema';
+import { z } from 'zod';
+
+export const transactionsController = {
+  // Get all transactions
+  async getAllTransactions(req: Request, res: Response) {
+    try {
+      const filters = {
+        search: req.query.search as string,
+        type: req.query.type as string,
+        account_payable_id: req.query.account_payable_id as string,
+        account_receivable_id: req.query.account_receivable_id as string,
+        agency_id: req.query.agency_id as string,
+        product_id: req.query.product_id as string,
+        site_purchases: req.query.site_purchases as string,
+        purchaser_id: req.query.purchaser_id as string,
+        source_account_id: req.query.source_account_id as string,
+        destination_account_id: req.query.destination_account_id as string,
+        mode_of_payment: req.query.mode_of_payment as string,
+        stock_destination: req.query.stock_destination as string,
+        date_from: req.query.date_from as string,
+        date_to: req.query.date_to as string,
+        page: req.query.page ? parseInt(req.query.page as string) : undefined,
+        limit: req.query.limit ? parseInt(req.query.limit as string) : undefined,
+      };
+
+      const transactions = await transactionsService.getAllTransactions(filters);
+      res.json({
+        success: true,
+        data: transactions,
+        count: transactions.length
+      });
+    } catch (error) {
+      console.error('Error fetching transactions:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transactions',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get transaction statistics
+  async getTransactionStats(req: Request, res: Response) {
+    try {
+      const stats = await transactionsService.getTransactionStats();
+      res.json({
+        success: true,
+        data: stats
+      });
+    } catch (error) {
+      console.error('Error fetching transaction stats:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transaction statistics',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get transaction by ID
+  async getTransactionById(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const transaction = await transactionsService.getTransactionById(id);
+      
+      if (!transaction) {
+        return res.status(404).json({
+          success: false,
+          message: 'Transaction not found'
+        });
+      }
+
+      res.json({
+        success: true,
+        data: transaction
+      });
+    } catch (error) {
+      console.error('Error fetching transaction:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transaction',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get transaction with relations by ID
+  async getTransactionWithRelations(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const transaction = await transactionsService.getTransactionWithRelations(id);
+      
+      if (!transaction) {
+        return res.status(404).json({
+          success: false,
+          message: 'Transaction not found'
+        });
+      }
+
+      res.json({
+        success: true,
+        data: transaction
+      });
+    } catch (error) {
+      console.error('Error fetching transaction with relations:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transaction',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Create new transaction
+  async createTransaction(req: Request, res: Response) {
+    try {
+      const validatedData = insertTransactionSchema.parse(req.body);
+      const transaction = await transactionsService.createTransaction(validatedData);
+      
+      res.status(201).json({
+        success: true,
+        message: 'Transaction created successfully',
+        data: transaction
+      });
+    } catch (error) {
+      console.error('Error creating transaction:', error);
+      
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          success: false,
+          message: 'Validation error',
+          errors: error.errors
+        });
+      }
+      
+      res.status(500).json({
+        success: false,
+        message: 'Failed to create transaction',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Update transaction
+  async updateTransaction(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const validatedData = insertTransactionSchemaPartial.parse(req.body);
+      
+      const transaction = await transactionsService.updateTransaction(id, validatedData);
+      
+      if (!transaction) {
+        return res.status(404).json({
+          success: false,
+          message: 'Transaction not found'
+        });
+      }
+
+      res.json({
+        success: true,
+        message: 'Transaction updated successfully',
+        data: transaction
+      });
+    } catch (error) {
+      console.error('Error updating transaction:', error);
+      
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          success: false,
+          message: 'Validation error',
+          errors: error.errors
+        });
+      }
+      
+      res.status(500).json({
+        success: false,
+        message: 'Failed to update transaction',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Delete transaction
+  async deleteTransaction(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const result = await transactionsService.deleteTransaction(id);
+      
+      if (!result.success) {
+        return res.status(404).json({
+          success: false,
+          message: result.message
+        });
+      }
+
+      res.json({
+        success: true,
+        message: result.message
+      });
+    } catch (error) {
+      console.error('Error deleting transaction:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to delete transaction',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get transactions by type
+  async getTransactionsByType(req: Request, res: Response) {
+    try {
+      const { type } = req.params;
+      const transactions = await transactionsService.getTransactionsByType(type);
+      
+      res.json({
+        success: true,
+        data: transactions,
+        count: transactions.length
+      });
+    } catch (error) {
+      console.error('Error fetching transactions by type:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transactions by type',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get transactions by account
+  async getTransactionsByAccount(req: Request, res: Response) {
+    try {
+      const { accountId } = req.params;
+      const transactions = await transactionsService.getTransactionsByAccount(accountId);
+      
+      res.json({
+        success: true,
+        data: transactions,
+        count: transactions.length
+      });
+    } catch (error) {
+      console.error('Error fetching transactions by account:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transactions by account',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get transactions by account payable
+  async getTransactionsByAccountPayable(req: Request, res: Response) {
+    try {
+      const { accountPayableId } = req.params;
+      const { type } = req.query; // Optional filter by transaction type
+      const transactions = await transactionsService.getTransactionsByAccountPayable(
+        accountPayableId,
+        type as string | undefined
+      );
+
+      res.json({
+        success: true,
+        data: transactions,
+        count: transactions.length
+      });
+    } catch (error) {
+      console.error('Error fetching transactions by account payable:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transactions by account payable',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get all payment transactions (pay_able)
+  async getPaymentTransactions(req: Request, res: Response) {
+    try {
+      const { account_payable_id, date_from, date_to, page, limit } = req.query;
+      
+      const filters: any = {};
+      if (account_payable_id) filters.account_payable_id = account_payable_id as string;
+      if (date_from) filters.date_from = date_from as string;
+      if (date_to) filters.date_to = date_to as string;
+      if (page) filters.page = parseInt(page as string, 10);
+      if (limit) filters.limit = parseInt(limit as string, 10);
+
+      const paymentTransactions = await transactionsService.getPaymentTransactions(filters);
+
+      res.json({
+        success: true,
+        data: paymentTransactions,
+        count: paymentTransactions.length
+      });
+    } catch (error) {
+      console.error('Error fetching payment transactions:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch payment transactions',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get transactions by account receivable
+  async getTransactionsByAccountReceivable(req: Request, res: Response) {
+    try {
+      const { accountReceivableId } = req.params;
+      const transactions = await transactionsService.getTransactionsByAccountReceivable(accountReceivableId);
+      
+      res.json({
+        success: true,
+        data: transactions,
+        count: transactions.length
+      });
+    } catch (error) {
+      console.error('Error fetching transactions by account receivable:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transactions by account receivable',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get transactions by purchaser
+  async getTransactionsByPurchaser(req: Request, res: Response) {
+    try {
+      const { purchaserId } = req.params;
+      const transactions = await transactionsService.getTransactionsByPurchaser(purchaserId);
+      
+      res.json({
+        success: true,
+        data: transactions,
+        count: transactions.length
+      });
+    } catch (error) {
+      console.error('Error fetching transactions by purchaser:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch transactions by purchaser',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+
+  // Search transactions
+  async searchTransactions(req: Request, res: Response) {
+    try {
+      const { q } = req.query;
+      if (!q) {
+        return res.status(400).json({
+          success: false,
+          message: 'Search query is required'
+        });
+      }
+
+      const transactions = await transactionsService.searchTransactions(q as string);
+      
+      res.json({
+        success: true,
+        data: transactions,
+        count: transactions.length
+      });
+    } catch (error) {
+      console.error('Error searching transactions:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to search transactions',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get recent transactions
+  async getRecentTransactions(req: Request, res: Response) {
+    try {
+      const limit = req.query.limit ? parseInt(req.query.limit as string) : 10;
+      const transactions = await transactionsService.getRecentTransactions(limit);
+      
+      res.json({
+        success: true,
+        data: transactions,
+        count: transactions.length
+      });
+    } catch (error) {
+      console.error('Error fetching recent transactions:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch recent transactions',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Create sale transaction with multiple products
+  async createSaleTransactionWithProducts(req: Request, res: Response) {
+    try {
+      const { transaction, products } = req.body;
+      
+      if (!transaction || !products || !Array.isArray(products) || products.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Transaction data and products array are required'
+        });
+      }
+
+      const validatedTransaction = insertTransactionSchema.parse(transaction);
+      const result = await transactionsService.createSaleTransactionWithProducts(validatedTransaction, products);
+      
+      res.status(201).json({
+        success: true,
+        message: 'Sale transaction with products created successfully',
+        data: result
+      });
+    } catch (error) {
+      console.error('Error creating sale transaction with products:', error);
+      
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          success: false,
+          message: 'Validation error',
+          errors: error.errors
+        });
+      }
+      
+      res.status(500).json({
+        success: false,
+        message: 'Failed to create sale transaction with products',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get batches with purchase details for a product (for purchase return)
+  async getBatchesWithPurchaseDetails(req: Request, res: Response) {
+    try {
+      const { product_id } = req.query;
+      
+      if (!product_id) {
+        return res.status(400).json({
+          success: false,
+          message: 'Product ID is required'
+        });
+      }
+
+      const { batchInventoryService } = await import('../services/batchInventoryService');
+      const batches = await batchInventoryService.getBatchesWithPurchaseDetails(product_id as string);
+
+      res.json({
+        success: true,
+        data: batches,
+        count: batches.length
+      });
+    } catch (error) {
+      console.error('Error fetching batches with purchase details:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch batches with purchase details',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Get batches with sale details for a product (for sale return)
+  async getBatchesWithSaleDetails(req: Request, res: Response) {
+    try {
+      const { product_id } = req.query;
+      
+      if (!product_id) {
+        return res.status(400).json({
+          success: false,
+          message: 'Product ID is required'
+        });
+      }
+
+      const { batchInventoryService } = await import('../services/batchInventoryService');
+      const batches = await batchInventoryService.getBatchesWithSaleDetails(product_id as string);
+
+      res.json({
+        success: true,
+        data: batches,
+        count: batches.length
+      });
+    } catch (error) {
+      console.error('Error fetching batches with sale details:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch batches with sale details',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  async getSaleByInvoiceNumber(req: Request, res: Response) {
+    try {
+      const { invoice_number } = req.query;
+      
+      if (!invoice_number) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invoice number is required'
+        });
+      }
+
+      const { batchInventoryService } = await import('../services/batchInventoryService');
+      const result = await batchInventoryService.getSaleByInvoiceNumber(invoice_number as string);
+
+      if (!result) {
+        return res.status(404).json({
+          success: false,
+          message: 'Sale transaction not found with the provided invoice number'
+        });
+      }
+
+      res.json({
+        success: true,
+        data: result
+      });
+    } catch (error) {
+      console.error('Error fetching sale by invoice number:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch sale by invoice number',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Create purchase return transaction
+  async createPurchaseReturnTransaction(req: Request, res: Response) {
+    try {
+      const returnsSchema = z.object({
+        returns: z.array(z.object({
+          batch_id: z.string().min(1, 'Batch ID is required'),
+          quantity: z.string().regex(/^\d+(\.\d{1,2})?$/, 'Invalid quantity format'),
+          price_per_unit: z.string().regex(/^\d+(\.\d{1,2})?$/, 'Invalid price per unit format'),
+          total_amount: z.string().regex(/^\d+(\.\d{1,2})?$/, 'Invalid total amount format'),
+          discount: z.union([z.string().regex(/^\d+(\.\d{1,2})?$/), z.null(), z.undefined()]).optional(),
+          discount_per_unit: z.union([z.string().regex(/^\d+(\.\d{1,2})?$/), z.null(), z.undefined()]).optional(),
+        })).min(1, 'At least one return item is required'),
+      });
+
+      // Set type to purchase_return automatically
+      const bodyWithType = {
+        ...req.body,
+        type: 'purchase_return',
+      };
+
+      // Validate transaction data
+      const validatedTransaction = insertTransactionSchema.parse(bodyWithType);
+      
+      // Validate returns data
+      const validatedReturns = returnsSchema.parse(bodyWithType);
+      
+      // Combine validated data
+      const validatedData = {
+        ...validatedTransaction,
+        returns: validatedReturns.returns,
+      };
+      
+      const { returns, ...transactionData } = validatedData;
+
+      const normalizedReturns = returns.map((r) => ({
+        ...r,
+        discount: r.discount ?? undefined,
+        discount_per_unit: r.discount_per_unit ?? undefined,
+      }));
+      const result = await transactionsService.createPurchaseReturnTransaction(transactionData, normalizedReturns);
+
+      res.status(201).json({
+        success: true,
+        data: result,
+        message: 'Purchase return transaction created successfully',
+      });
+    } catch (error) {
+      console.error('Error creating purchase return transaction:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to create purchase return transaction',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Create sale return transaction
+  async createSaleReturnTransaction(req: Request, res: Response) {
+    try {
+      const returnsSchema = z.object({
+        returns: z.array(z.object({
+          batch_id: z.string().min(1, 'Batch ID is required'),
+          quantity: z.string().regex(/^\d+(\.\d{1,2})?$/, 'Invalid quantity format'),
+          price_per_unit: z.string().regex(/^\d+(\.\d{1,2})?$/, 'Invalid price per unit format'),
+          total_amount: z.string().regex(/^\d+(\.\d{1,2})?$/, 'Invalid total amount format'),
+          discount: z.union([z.string().regex(/^\d+(\.\d{1,2})?$/), z.null(), z.undefined()]).optional(),
+          discount_per_unit: z.union([z.string().regex(/^\d+(\.\d{1,2})?$/), z.null(), z.undefined()]).optional(),
+          transaction_id: z.string().min(1, 'Transaction ID is required'),
+        })).min(1, 'At least one return item is required'),
+      });
+
+      // Set type to sale_return automatically
+      const bodyWithType = {
+        ...req.body,
+        type: 'sale_return',
+      };
+
+      // Validate transaction data
+      const validatedTransaction = insertTransactionSchema.parse(bodyWithType);
+      
+      // Validate returns data
+      const validatedReturns = returnsSchema.parse(bodyWithType);
+      
+      // Combine validated data
+      const validatedData = {
+        ...validatedTransaction,
+        returns: validatedReturns.returns,
+      };
+      
+      const { returns, ...transactionData } = validatedData;
+
+      const normalizedReturns = returns.map((r) => ({
+        ...r,
+        discount: r.discount ?? undefined,
+        discount_per_unit: r.discount_per_unit ?? undefined,
+      }));
+      const result = await transactionsService.createSaleReturnTransaction(transactionData, normalizedReturns);
+
+      res.status(201).json({
+        success: true,
+        data: result,
+        message: 'Sale return transaction created successfully',
+      });
+    } catch (error) {
+      console.error('Error creating sale return transaction:', error);
+      
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          success: false,
+          message: 'Validation error',
+          errors: error.errors
+        });
+      }
+      
+      res.status(500).json({
+        success: false,
+        message: 'Failed to create sale return transaction',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  },
+
+  // Create purchase transaction with multiple products
+  async createPurchaseTransactionWithProducts(req: Request, res: Response) {
+    try {
+      const { transaction, products, sale } = req.body;
+      
+      if (!transaction || !products || !Array.isArray(products) || products.length === 0) {
+        return res.status(400).json({
+          success: false,
+          message: 'Transaction data and products array are required'
+        });
+      }
+
+      const validatedTransaction = insertTransactionSchema.parse(transaction);
+
+      // Same-moment sale: atomic purchase + dispatch + sale
+      if (sale?.transaction && sale?.products) {
+        const validatedSaleTransaction = insertTransactionSchema.parse({
+          ...sale.transaction,
+          account_receivable_id:
+            sale.transaction.account_receivable_id || validatedTransaction.account_receivable_id,
+        });
+        const result = await transactionsService.createPurchaseWithDispatchAndOptionalSale(
+          validatedTransaction,
+          products,
+          { transaction: validatedSaleTransaction, products: sale.products }
+        );
+        return res.status(201).json({
+          success: true,
+          message: 'Purchase with dispatch and sale created successfully',
+          data: result
+        });
+      }
+
+      const result = await transactionsService.createPurchaseTransactionWithProducts(
+        validatedTransaction,
+        products
+      );
+      
+      res.status(201).json({
+        success: true,
+        message: 'Purchase transaction with products created successfully',
+        data: result
+      });
+    } catch (error) {
+      console.error('Error creating purchase transaction with products:', error);
+      
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          success: false,
+          message: 'Validation error',
+          errors: error.errors
+        });
+      }
+      
+      res.status(500).json({
+        success: false,
+        message: 'Failed to create purchase transaction with products',
+        error: error instanceof Error ? error.message : 'Unknown error'
+      });
+    }
+  }
+};

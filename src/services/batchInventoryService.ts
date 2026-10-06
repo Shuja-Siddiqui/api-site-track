@@ -1,0 +1,648 @@
+import { 
+  batchInventory, 
+  productsInventory,
+  transactions,
+  purchasers,
+  accountPayables,
+  accountReceivables,
+  transactionProductJunction,
+  transactionProductSaleJunction,
+  type BatchInventory, 
+  type InsertBatchInventory 
+} from '../shared/schema';
+import { db, insertWithDefaults } from '../db';
+import { eq, desc, sql, and, or, gte, gt, asc } from 'drizzle-orm';
+
+export const batchInventoryService = {
+  // Create a new batch
+  // Optional dbClient allows running inside an explicit transaction
+  async createBatch(batchData: InsertBatchInventory, dbClient: any = db): Promise<BatchInventory> {
+    try {
+      const processedBatch = await insertWithDefaults('batch_inventory', batchData);
+      
+      const [newBatch] = await dbClient
+        .insert(batchInventory)
+        .values(processedBatch)
+        .returning();
+      
+      // Update product quantity (sum of all batches)
+      await this.updateProductQuantityFromBatches(newBatch.product_id, dbClient);
+      
+      return newBatch;
+    } catch (error) {
+      console.error('Error in createBatch service:', error);
+      throw error;
+    }
+  },
+
+  // Generate batch number for a product
+  async generateBatchNumber(productId: string): Promise<string> {
+    try {
+      // Get product name to create short code
+      const [product] = await db
+        .select({ name: productsInventory.name })
+        .from(productsInventory)
+        .where(eq(productsInventory.id, productId));
+
+      if (!product) {
+        throw new Error('Product not found');
+      }
+
+      // Create short code from product name (first 3 letters, uppercase)
+      const productCode = product.name.substring(0, 3).toUpperCase().replace(/\s/g, '');
+
+      // Get existing batches for this product
+      const existingBatches = await db
+        .select({ batch_number: batchInventory.batch_number })
+        .from(batchInventory)
+        .where(eq(batchInventory.product_id, productId))
+        .orderBy(desc(batchInventory.created_at));
+
+      // Find the highest batch number
+      let maxNumber = 0;
+      for (const batch of existingBatches) {
+        const match = batch.batch_number.match(new RegExp(`^BATCH-${productCode}-(\\d+)$`));
+        if (match) {
+          const num = parseInt(match[1], 10);
+          if (num > maxNumber) {
+            maxNumber = num;
+          }
+        }
+      }
+
+      const nextNumber = maxNumber + 1;
+      return `BATCH-${productCode}-${nextNumber.toString().padStart(3, '0')}`;
+    } catch (error) {
+      console.error('Error in generateBatchNumber service:', error);
+      throw error;
+    }
+  },
+
+  // Get all batches for a product
+  async getBatchesByProduct(productId: string, includeExhausted: boolean = false) {
+    try {
+      const conditions = [eq(batchInventory.product_id, productId)];
+      
+      if (!includeExhausted) {
+        conditions.push(sql`${batchInventory.available_quantity} > 0`);
+      }
+
+      const batches = await db
+        .select({
+          id: batchInventory.id,
+          product_id: batchInventory.product_id,
+          batch_number: batchInventory.batch_number,
+          original_quantity: batchInventory.original_quantity,
+          available_quantity: batchInventory.available_quantity,
+          purchase_price_per_unit: batchInventory.purchase_price_per_unit,
+          purchase_total_price: batchInventory.purchase_total_price,
+          transaction_id: batchInventory.transaction_id,
+          purchaser_id: batchInventory.purchaser_id,
+          purchase_date: batchInventory.purchase_date,
+          status: batchInventory.status,
+          unit: batchInventory.unit,
+          created_at: batchInventory.created_at,
+          updated_at: batchInventory.updated_at,
+          product_name: productsInventory.name,
+        })
+        .from(batchInventory)
+        .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
+        .where(and(...conditions))
+        .orderBy(asc(batchInventory.purchase_price_per_unit), asc(batchInventory.purchase_date));
+
+      return batches;
+    } catch (error) {
+      console.error('Error in getBatchesByProduct service:', error);
+      throw error;
+    }
+  },
+
+  // Get batches for a product with purchase transaction details (for purchase return)
+  async getBatchesWithPurchaseDetails(productId: string) {
+    try {
+      const batches = await db
+        .select({
+          id: batchInventory.id,
+          product_id: batchInventory.product_id,
+          batch_number: batchInventory.batch_number,
+          original_quantity: batchInventory.original_quantity,
+          available_quantity: batchInventory.available_quantity,
+          purchase_price_per_unit: batchInventory.purchase_price_per_unit,
+          purchase_total_price: batchInventory.purchase_total_price,
+          transaction_id: batchInventory.transaction_id,
+          purchaser_id: batchInventory.purchaser_id,
+          purchase_date: batchInventory.purchase_date,
+          status: batchInventory.status,
+          unit: batchInventory.unit,
+          created_at: batchInventory.created_at,
+          updated_at: batchInventory.updated_at,
+          // Product details
+          product_name: productsInventory.name,
+          product_brand: productsInventory.brand,
+          product_unit: productsInventory.unit,
+          // Purchase transaction details
+          purchase_transaction_date: transactions.date,
+          purchase_invoice_number: transactions.purchase_invoice_number,
+          account_payable_id: transactions.account_payable_id,
+          // Account payable (vendor) details
+          vendor_id: accountPayables.id,
+          vendor_name: accountPayables.name,
+          vendor_number: accountPayables.number,
+          vendor_city: accountPayables.city,
+          vendor_address: accountPayables.address,
+          // Discount fields from transaction_product_junction
+          discount: transactionProductJunction.discount,
+          discount_per_unit: transactionProductJunction.discount_per_unit,
+        })
+        .from(batchInventory)
+        .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
+        .leftJoin(transactions, eq(batchInventory.transaction_id, transactions.id))
+        .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
+        .leftJoin(transactionProductJunction, eq(batchInventory.id, transactionProductJunction.batch_id))
+        .where(
+          and(
+            eq(batchInventory.product_id, productId),
+            sql`${batchInventory.available_quantity} > 0`,
+            eq(batchInventory.status, 'active')
+          )
+        )
+        .orderBy(desc(batchInventory.purchase_date));
+
+      return batches;
+    } catch (error) {
+      console.error('Error in getBatchesWithPurchaseDetails service:', error);
+      throw error;
+    }
+  },
+
+  // Get batches with sale details for a product (for sale return)
+  async getBatchesWithSaleDetails(productId: string) {
+    try {
+      const batches = await db
+        .select({
+          id: transactionProductSaleJunction.id,
+          batch_id: transactionProductSaleJunction.batch_id,
+          product_id: transactionProductSaleJunction.product_id,
+          transaction_id: transactionProductSaleJunction.transaction_id,
+          quantity_sold: transactionProductSaleJunction.quantity,
+          sale_price: transactionProductSaleJunction.sale_price,
+          purchase_price: transactionProductSaleJunction.purchase_price,
+          profit_loss: transactionProductSaleJunction.profit_loss,
+          // Batch details
+          batch_number: batchInventory.batch_number,
+          // Product details
+          product_name: productsInventory.name,
+          product_brand: productsInventory.brand,
+          product_unit: productsInventory.unit,
+          // Sale transaction details
+          sale_date: transactions.date,
+          sale_invoice_number: transactions.sale_invoice_number,
+          account_receivable_id: transactions.account_receivable_id,
+          // Account receivable (customer) details
+          customer_id: accountReceivables.id,
+          customer_name: accountReceivables.name,
+          customer_number: accountReceivables.number,
+          customer_city: accountReceivables.city,
+          customer_address: accountReceivables.address,
+          // Discount fields from transaction_product_junction
+          discount: transactionProductJunction.discount,
+          discount_per_unit: transactionProductJunction.discount_per_unit,
+        })
+        .from(transactionProductSaleJunction)
+        .innerJoin(transactions, eq(transactionProductSaleJunction.transaction_id, transactions.id))
+        .leftJoin(batchInventory, eq(transactionProductSaleJunction.batch_id, batchInventory.id))
+        .leftJoin(productsInventory, eq(transactionProductSaleJunction.product_id, productsInventory.id))
+        .leftJoin(accountReceivables, eq(transactions.account_receivable_id, accountReceivables.id))
+        .leftJoin(transactionProductJunction, eq(transactionProductSaleJunction.transaction_product_id, transactionProductJunction.id))
+        .where(
+          and(
+            eq(transactionProductSaleJunction.product_id, productId),
+            eq(transactions.type, 'sale')
+          )
+        )
+        .orderBy(desc(transactions.date));
+
+      return batches;
+    } catch (error) {
+      console.error('Error in getBatchesWithSaleDetails service:', error);
+      throw error;
+    }
+  },
+
+  // Get sale transaction by invoice number with all batches
+  async getSaleByInvoiceNumber(invoiceNumber: string) {
+    try {
+      // First, get the transaction by invoice number
+      // Check sale_invoice_number for sale and advance_sale_inventory
+      // Check receipt_invoice_number for advance_sale_payment
+      const [transaction] = await db
+        .select({
+          id: transactions.id,
+          type: transactions.type,
+          date: transactions.date,
+          sale_invoice_number: transactions.sale_invoice_number,
+          receipt_invoice_number: transactions.receipt_invoice_number,
+          account_receivable_id: transactions.account_receivable_id,
+          total_amount: transactions.total_amount,
+          paid_amount: transactions.paid_amount,
+          remaining_payment: transactions.remaining_payment,
+          mode_of_payment: transactions.mode_of_payment,
+          description: transactions.description,
+          // Customer details
+          customer_id: accountReceivables.id,
+          customer_name: accountReceivables.name,
+          customer_number: accountReceivables.number,
+          customer_city: accountReceivables.city,
+          customer_address: accountReceivables.address,
+        })
+        .from(transactions)
+        .leftJoin(accountReceivables, eq(transactions.account_receivable_id, accountReceivables.id))
+        .where(
+          and(
+            or(
+              eq(transactions.sale_invoice_number, invoiceNumber),
+              eq(transactions.receipt_invoice_number, invoiceNumber)
+            ),
+            or(
+              eq(transactions.type, 'sale'),
+              eq(transactions.type, 'advance_sale_inventory'),
+              eq(transactions.type, 'advance_sale_payment')
+            )
+          )
+        )
+        .limit(1);
+
+      if (!transaction) {
+        return null;
+      }
+
+      // Get all batches for this transaction
+      const batches = await db
+        .select({
+          id: transactionProductSaleJunction.id,
+          batch_id: transactionProductSaleJunction.batch_id,
+          product_id: transactionProductSaleJunction.product_id,
+          transaction_id: transactionProductSaleJunction.transaction_id,
+          quantity_sold: transactionProductSaleJunction.quantity,
+          sale_price: transactionProductSaleJunction.sale_price,
+          purchase_price: transactionProductSaleJunction.purchase_price,
+          profit_loss: transactionProductSaleJunction.profit_loss,
+          // Batch details
+          batch_number: batchInventory.batch_number,
+          // Product details
+          product_name: productsInventory.name,
+          product_brand: productsInventory.brand,
+          product_unit: productsInventory.unit,
+          // Discount fields from transaction_product_junction
+          discount: transactionProductJunction.discount,
+          discount_per_unit: transactionProductJunction.discount_per_unit,
+        })
+        .from(transactionProductSaleJunction)
+        .innerJoin(transactions, eq(transactionProductSaleJunction.transaction_id, transactions.id))
+        .leftJoin(batchInventory, eq(transactionProductSaleJunction.batch_id, batchInventory.id))
+        .leftJoin(productsInventory, eq(transactionProductSaleJunction.product_id, productsInventory.id))
+        .leftJoin(transactionProductJunction, eq(transactionProductSaleJunction.transaction_product_id, transactionProductJunction.id))
+        .where(eq(transactionProductSaleJunction.transaction_id, transaction.id))
+        .orderBy(asc(productsInventory.name));
+
+      return {
+        transaction,
+        batches,
+      };
+    } catch (error) {
+      console.error('Error in getSaleByInvoiceNumber service:', error);
+      throw error;
+    }
+  },
+
+  // Reduce batch quantity (for purchase return)
+  async reduceBatchQuantity(batchId: string, returnQuantity: number, dbClient: any = db): Promise<void> {
+    try {
+      const [batch] = await dbClient
+        .select()
+        .from(batchInventory)
+        .where(eq(batchInventory.id, batchId));
+
+      if (!batch) {
+        throw new Error(`Batch with ID ${batchId} not found`);
+      }
+
+      const currentAvailable = parseFloat(batch.available_quantity.toString());
+      const returnQty = parseFloat(returnQuantity.toString());
+
+      if (returnQty > currentAvailable) {
+        throw new Error(`Return quantity (${returnQty}) cannot exceed available quantity (${currentAvailable})`);
+      }
+
+      const newAvailableQuantity = currentAvailable - returnQty;
+      const newStatus = newAvailableQuantity <= 0 ? 'exhausted' : 'active';
+
+      await dbClient
+        .update(batchInventory)
+        .set({
+          available_quantity: newAvailableQuantity.toFixed(2),
+          status: newStatus as any,
+          updated_at: sql`now()`,
+        })
+        .where(eq(batchInventory.id, batchId));
+
+      // Update product quantity from batches
+      await this.updateProductQuantityFromBatches(batch.product_id, dbClient);
+    } catch (error) {
+      console.error('Error in reduceBatchQuantity service:', error);
+      throw error;
+    }
+  },
+
+  // Increase batch quantity (for sale return - items coming back)
+  async increaseBatchQuantity(batchId: string, returnQuantity: number, dbClient: any = db): Promise<void> {
+    try {
+      const [batch] = await dbClient
+        .select()
+        .from(batchInventory)
+        .where(eq(batchInventory.id, batchId));
+
+      if (!batch) {
+        throw new Error(`Batch with ID ${batchId} not found`);
+      }
+
+      const currentAvailable = parseFloat(batch.available_quantity.toString());
+      const returnQty = parseFloat(returnQuantity.toString());
+
+      const newAvailableQuantity = currentAvailable + returnQty;
+      const newStatus = newAvailableQuantity > 0 ? 'active' : 'exhausted';
+
+      await dbClient
+        .update(batchInventory)
+        .set({
+          available_quantity: newAvailableQuantity.toFixed(2),
+          status: newStatus as any,
+          updated_at: sql`now()`,
+        })
+        .where(eq(batchInventory.id, batchId));
+
+      // Update product quantity from batches
+      await this.updateProductQuantityFromBatches(batch.product_id, dbClient);
+    } catch (error) {
+      console.error('Error in increaseBatchQuantity service:', error);
+      throw error;
+    }
+  },
+
+  // Get available batches (quantity > 0) sorted by lowest price first
+  // location: 'warehouse' | 'at_client' | 'all' (default warehouse for backward-compatible auto-allocation)
+  async getAvailableBatches(
+    productId: string,
+    options?: {
+      location?: 'warehouse' | 'at_client' | 'all';
+      account_receivable_id?: string;
+    }
+  ) {
+    try {
+      const locationFilter = options?.location ?? 'warehouse';
+      const conditions = [
+        eq(batchInventory.product_id, productId),
+        gt(batchInventory.available_quantity, '0'),
+        eq(batchInventory.status, 'active'),
+      ];
+
+      if (locationFilter === 'warehouse') {
+        conditions.push(eq(batchInventory.location, 'warehouse'));
+      } else if (locationFilter === 'at_client') {
+        conditions.push(eq(batchInventory.location, 'at_client'));
+        if (options?.account_receivable_id) {
+          conditions.push(eq(batchInventory.location_account_receivable_id, options.account_receivable_id));
+        }
+      } else if (locationFilter === 'all') {
+        // Warehouse + at_client for the given AR only (warehouse-only if no AR yet)
+        if (options?.account_receivable_id) {
+          conditions.push(
+            or(
+              eq(batchInventory.location, 'warehouse'),
+              and(
+                eq(batchInventory.location, 'at_client'),
+                eq(batchInventory.location_account_receivable_id, options.account_receivable_id)
+              )
+            )!
+          );
+        } else {
+          conditions.push(eq(batchInventory.location, 'warehouse'));
+        }
+      }
+
+      const batches = await db
+        .select()
+        .from(batchInventory)
+        .where(and(...conditions))
+        .orderBy(
+          asc(batchInventory.purchase_price_per_unit),
+          asc(batchInventory.purchase_date)
+        );
+
+      return batches;
+    } catch (error) {
+      console.error('Error in getAvailableBatches service:', error);
+      throw error;
+    }
+  },
+
+  // Select batches for sale (lowest price first algorithm)
+  async selectBatchesForSale(productId: string, quantity: number): Promise<Array<{
+    batch: BatchInventory;
+    quantityToUse: number;
+  }>> {
+    try {
+      const availableBatches = await this.getAvailableBatches(productId);
+      
+      if (availableBatches.length === 0) {
+        throw new Error(`No available batches found for product ${productId}`);
+      }
+
+      // Calculate total available quantity
+      const totalAvailable = availableBatches.reduce((sum, batch) => {
+        return sum + parseFloat(batch.available_quantity.toString());
+      }, 0);
+
+      if (totalAvailable < quantity) {
+        throw new Error(`Insufficient inventory. Available: ${totalAvailable}, Required: ${quantity}`);
+      }
+
+      // Allocate quantity to batches (lowest price first)
+      const allocation: Array<{ batch: BatchInventory; quantityToUse: number }> = [];
+      let remainingQuantity = quantity;
+
+      for (const batch of availableBatches) {
+        if (remainingQuantity <= 0) break;
+
+        const batchQuantity = parseFloat(batch.available_quantity.toString());
+        const quantityToUse = Math.min(batchQuantity, remainingQuantity);
+
+        allocation.push({
+          batch,
+          quantityToUse
+        });
+
+        remainingQuantity -= quantityToUse;
+      }
+
+      return allocation;
+    } catch (error) {
+      console.error('Error in selectBatchesForSale service:', error);
+      throw error;
+    }
+  },
+
+  // Update batch quantity
+  // Optional dbClient allows running inside an explicit transaction
+  async updateBatchQuantity(batchId: string, quantityChange: number, dbClient: any = db): Promise<BatchInventory | null> {
+    try {
+      const [batch] = await dbClient
+        .select()
+        .from(batchInventory)
+        .where(eq(batchInventory.id, batchId));
+
+      if (!batch) {
+        throw new Error('Batch not found');
+      }
+
+      const currentQuantity = parseFloat(batch.available_quantity.toString());
+      const newQuantity = currentQuantity + quantityChange;
+
+      if (newQuantity < 0) {
+        throw new Error('Batch quantity cannot be negative');
+      }
+
+      const [updatedBatch] = await dbClient
+        .update(batchInventory)
+        .set({
+          available_quantity: newQuantity.toFixed(2),
+          status: newQuantity === 0 ? 'exhausted' : 'active',
+          updated_at: sql`now()`
+        })
+        .where(eq(batchInventory.id, batchId))
+        .returning();
+
+      // Update product quantity - pass dbClient to use same transaction
+      await this.updateProductQuantityFromBatches(batch.product_id, dbClient);
+
+      return updatedBatch || null;
+    } catch (error) {
+      console.error('Error in updateBatchQuantity service:', error);
+      throw error;
+    }
+  },
+
+  // Update product warehouse quantity from sum of warehouse batches only
+  // Optional dbClient allows running inside an explicit transaction
+  async updateProductQuantityFromBatches(productId: string, dbClient: any = db): Promise<void> {
+    try {
+      const [result] = await dbClient
+        .select({
+          totalQuantity: sql<number>`COALESCE(SUM(${batchInventory.available_quantity}), 0)`
+        })
+        .from(batchInventory)
+        .where(
+          and(
+            eq(batchInventory.product_id, productId),
+            eq(batchInventory.location, 'warehouse')
+          )
+        );
+
+      const totalQuantity = result?.totalQuantity || 0;
+
+      await dbClient
+        .update(productsInventory)
+        .set({
+          quantity: totalQuantity,
+          updated_at: sql`now()`
+        })
+        .where(eq(productsInventory.id, productId));
+    } catch (error) {
+      console.error('Error in updateProductQuantityFromBatches service:', error);
+      throw error;
+    }
+  },
+
+  // Calculate product value from batches
+  async calculateProductValue(productId: string): Promise<number> {
+    try {
+      const [result] = await db
+        .select({
+          totalValue: sql<number>`COALESCE(SUM(${batchInventory.available_quantity} * ${batchInventory.purchase_price_per_unit}), 0)`
+        })
+        .from(batchInventory)
+        .where(eq(batchInventory.product_id, productId));
+
+      return result?.totalValue || 0;
+    } catch (error) {
+      console.error('Error in calculateProductValue service:', error);
+      throw error;
+    }
+  },
+
+  // Get batch by ID
+  async getBatchById(batchId: string): Promise<BatchInventory | null> {
+    try {
+      const [batch] = await db
+        .select()
+        .from(batchInventory)
+        .where(eq(batchInventory.id, batchId));
+
+      return batch || null;
+    } catch (error) {
+      console.error('Error in getBatchById service:', error);
+      throw error;
+    }
+  },
+
+  // Get all batches with optional filtering
+  async getAllBatches(filters?: {
+    productId?: string;
+    transactionId?: string;
+    includeExhausted?: boolean;
+  }) {
+    try {
+      const conditions = [];
+
+      if (filters?.productId) {
+        conditions.push(eq(batchInventory.product_id, filters.productId));
+      }
+
+      if (filters?.transactionId) {
+        conditions.push(eq(batchInventory.transaction_id, filters.transactionId));
+      }
+
+      if (!filters?.includeExhausted) {
+        conditions.push(sql`${batchInventory.available_quantity} > 0`);
+      }
+
+      const batches = await db
+        .select({
+          id: batchInventory.id,
+          product_id: batchInventory.product_id,
+          batch_number: batchInventory.batch_number,
+          original_quantity: batchInventory.original_quantity,
+          available_quantity: batchInventory.available_quantity,
+          purchase_price_per_unit: batchInventory.purchase_price_per_unit,
+          purchase_total_price: batchInventory.purchase_total_price,
+          transaction_id: batchInventory.transaction_id,
+          purchaser_id: batchInventory.purchaser_id,
+          purchase_date: batchInventory.purchase_date,
+          created_at: batchInventory.created_at,
+          updated_at: batchInventory.updated_at,
+          product_name: productsInventory.name,
+          product_brand: productsInventory.brand,
+        })
+        .from(batchInventory)
+        .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
+        .where(conditions.length > 0 ? and(...conditions) : undefined)
+        .orderBy(desc(batchInventory.created_at));
+
+      return batches;
+    } catch (error) {
+      console.error('Error in getAllBatches service:', error);
+      throw error;
+    }
+  }
+};
+

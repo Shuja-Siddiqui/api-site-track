@@ -1,0 +1,4 @@
+ALTER TABLE "transactions" ALTER COLUMN "type" SET DATA TYPE text;--> statement-breakpoint
+DROP TYPE "public"."transaction_type";--> statement-breakpoint
+CREATE TYPE "public"."transaction_type" AS ENUM('deposit', 'transfer', 'transfer_out', 'transfer_in', 'purchase', 'purchase_return', 'sale', 'sale_return', 'advance_inventory', 'advance_client_payment', 'advance_vendor_payment', 'advance_client_inventory', 'asset_purchase', 'loan', 'loan_return', 'other_expense', 'lost_and_damage', 'pay_able', 'receive_able');--> statement-breakpoint
+ALTER TABLE "transactions" ALTER COLUMN "type" SET DATA TYPE "public"."transaction_type" USING "type"::"public"."transaction_type";

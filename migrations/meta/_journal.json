@@ -1,0 +1,90 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1758889815170,
+      "tag": "20250926123015_amused_abomination",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1759321049763,
+      "tag": "20251001121729_lame_captain_cross",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1759321886615,
+      "tag": "20251001123126_fast_meltdown",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1759404009413,
+      "tag": "20251002112009_premium_firedrake",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1759404501456,
+      "tag": "20251002112821_nervous_nightmare",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1759407443755,
+      "tag": "20251002121723_chemical_forge",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1763384783546,
+      "tag": "20251117130623_luxuriant_wolf_cub",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1763392422054,
+      "tag": "20251117151342_steep_micromax",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1763994421254,
+      "tag": "20251124142701_lethal_rictor",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1764076729028,
+      "tag": "20251125131849_powerful_ken_ellis",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "7",
+      "when": 1765300160394,
+      "tag": "20251209170920_outgoing_smasher",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1767003639801,
+      "tag": "20251229102039_oval_doctor_faustus",
+      "breakpoints": true
+    }
+  ]
+}
