@@ -106,8 +106,10 @@ export const transactionsService = {
       }
 
       if (filters?.site_purchases === 'true') {
+        // Client-dispatch purchases are usually stored as advance_purchase_inventory
+        // when unpaid; include both purchase types tagged to an AR site.
         conditions.push(isNotNull(transactions.account_receivable_id));
-        conditions.push(eq(transactions.type, 'purchase'));
+        conditions.push(inArray(transactions.type, ['purchase', 'advance_purchase_inventory'] as any[]));
       }
 
       if (filters?.stock_destination) {
