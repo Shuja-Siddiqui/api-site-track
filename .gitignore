@@ -15,7 +15,7 @@ package-lock.json
 # Build / compiled output
 dist/
 build/
-api/index.js
+
 
 # Logs
 npm-debug.log*
