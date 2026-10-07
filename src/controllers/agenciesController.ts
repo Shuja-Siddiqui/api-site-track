@@ -22,6 +22,32 @@ export const agenciesController = {
     }
   },
 
+  async getAgencyDetail(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const detail = await agenciesService.getAgencyDetail(id);
+
+      if (!detail) {
+        return res.status(404).json({
+          success: false,
+          message: 'Agency not found',
+        });
+      }
+
+      res.json({
+        success: true,
+        data: detail,
+      });
+    } catch (error) {
+      console.error('Error fetching agency detail:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch agency detail',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+
   async getAgencyById(req: Request, res: Response) {
     try {
       const { id } = req.params;

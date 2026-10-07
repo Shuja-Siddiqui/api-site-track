@@ -1,6 +1,6 @@
 import { productsInventory, type Product, type InsertProduct } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, count, and, or, like, ilike, gt } from 'drizzle-orm';
+import { eq, desc, sql, count, and, or, like, ilike, gt, inArray } from 'drizzle-orm';
 import { batchInventoryService } from './batchInventoryService';
 
 export const productsService = {
@@ -288,12 +288,79 @@ export const productsService = {
           // Transaction details
           transaction_type: transactions.type,
           transaction_date: transactions.date,
+          freight_amount: transactions.freight_amount,
+          freight_paid: transactions.freight_paid,
         })
         .from(transactionProductJunction)
         .leftJoin(transactions, eq(transactionProductJunction.transaction_id, transactions.id))
         .where(eq(transactionProductJunction.product_id, productId))
         .orderBy(desc(transactionProductJunction.created_at));
-      return history;
+
+      // For purchase freight allocation: freight is on the transaction; split by
+      // total purchase qty on that transaction so multi-line purchases share freight.
+      const purchaseTxnIds = [
+        ...new Set(
+          history
+            .filter((row) => row.type === 'purchase' && row.transaction_id)
+            .map((row) => row.transaction_id as string)
+        ),
+      ];
+
+      const purchaseQtyByTxn = new Map<string, number>();
+      if (purchaseTxnIds.length > 0) {
+        const qtyRows = await db
+          .select({
+            transaction_id: transactionProductJunction.transaction_id,
+            total_qty: sql<number>`coalesce(sum(abs(${transactionProductJunction.quantity}::numeric)), 0)`,
+          })
+          .from(transactionProductJunction)
+          .where(
+            and(
+              inArray(transactionProductJunction.transaction_id, purchaseTxnIds),
+              eq(transactionProductJunction.type, 'purchase')
+            )
+          )
+          .groupBy(transactionProductJunction.transaction_id);
+
+        for (const row of qtyRows) {
+          if (row.transaction_id) {
+            purchaseQtyByTxn.set(row.transaction_id, Number(row.total_qty) || 0);
+          }
+        }
+      }
+
+      return history.map((row) => {
+        const unitPrice = parseFloat(String(row.unit_price ?? row.per_unit_rate ?? 0)) || 0;
+        const lineQty = Math.abs(parseFloat(String(row.quantity ?? 0)) || 0);
+        const lineTotal = parseFloat(String(row.total_amount ?? 0)) || unitPrice * lineQty;
+        const freightAmount = parseFloat(String(row.freight_amount ?? 0)) || 0;
+
+        let freightPerUnit = 0;
+        let freightForLine = 0;
+        if (row.type === 'purchase' && freightAmount > 0 && row.transaction_id) {
+          const txnPurchaseQty = purchaseQtyByTxn.get(row.transaction_id) || 0;
+          if (txnPurchaseQty > 0) {
+            freightPerUnit = freightAmount / txnPurchaseQty;
+            freightForLine = freightPerUnit * lineQty;
+          } else if (lineQty > 0) {
+            freightPerUnit = freightAmount / lineQty;
+            freightForLine = freightAmount;
+          }
+        }
+
+        const unitWithFreight = unitPrice + freightPerUnit;
+        const totalWithFreight = lineTotal + freightForLine;
+
+        const round2 = (n: number) => Math.round(n * 100) / 100;
+
+        return {
+          ...row,
+          freight_per_unit: round2(freightPerUnit).toFixed(2),
+          unit_with_freight: round2(unitWithFreight).toFixed(2),
+          freight_for_line: round2(freightForLine).toFixed(2),
+          total_with_freight: round2(totalWithFreight).toFixed(2),
+        };
+      });
     } catch (error) {
       console.error('Error in getProductInventoryHistory service:', error);
       throw error;

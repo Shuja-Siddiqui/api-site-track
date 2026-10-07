@@ -8,6 +8,7 @@ const router = Router();
 
 router.get('/', agenciesController.getAllAgencies);
 router.get('/stats', agenciesController.getAgencyStats);
+router.get('/:id/detail', agenciesController.getAgencyDetail);
 router.get('/:id', agenciesController.getAgencyById);
 router.post('/', authenticateToken, requireResource('masters'), createValidationMiddleware(insertAgencySchema), agenciesController.createAgency);
 router.put('/:id', authenticateToken, requireResource('masters'), createValidationMiddleware(insertAgencySchema.partial()), agenciesController.updateAgency);

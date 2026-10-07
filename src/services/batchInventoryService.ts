@@ -104,9 +104,16 @@ export const batchInventoryService = {
           created_at: batchInventory.created_at,
           updated_at: batchInventory.updated_at,
           product_name: productsInventory.name,
+          // From purchase line — batch price is after discount
+          discount: transactionProductJunction.discount,
+          discount_per_unit: transactionProductJunction.discount_per_unit,
         })
         .from(batchInventory)
         .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
+        .leftJoin(
+          transactionProductJunction,
+          eq(batchInventory.id, transactionProductJunction.batch_id)
+        )
         .where(and(...conditions))
         .orderBy(asc(batchInventory.purchase_price_per_unit), asc(batchInventory.purchase_date));
 

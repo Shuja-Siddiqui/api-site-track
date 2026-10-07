@@ -6,6 +6,7 @@ import { alias } from 'drizzle-orm/pg-core';
 // Create aliases for accounts table
 const sourceAccounts = alias(accounts, 'sourceAccounts');
 const destAccounts = alias(accounts, 'destAccounts');
+const freightSourceAccounts = alias(accounts, 'freightSourceAccounts');
 
 export const accountsService = {
   // Get all accounts with optional filtering and pagination
@@ -142,7 +143,8 @@ export const accountsService = {
         .where(
           or(
             eq(transactions.source_account_id, accountId),
-            eq(transactions.destination_account_id, accountId)
+            eq(transactions.destination_account_id, accountId),
+            eq(transactions.freight_source_account_id, accountId)
           )
         );
       return (result?.count ?? 0) > 0;
@@ -231,11 +233,12 @@ export const accountsService = {
   // Get account transactions
   async getAccountTransactions(accountId: string) {
     try {
-      // Build conditions for filtering
+      // Include freight cash-outs from this account (freight_source_account_id)
       const conditions = [
         or(
           eq(transactions.source_account_id, accountId),
-          eq(transactions.destination_account_id, accountId)
+          eq(transactions.destination_account_id, accountId),
+          eq(transactions.freight_source_account_id, accountId)
         )
       ];
 
@@ -246,6 +249,9 @@ export const accountsService = {
           type: transactions.type,
           source_account_id: transactions.source_account_id,
           destination_account_id: transactions.destination_account_id,
+          freight_source_account_id: transactions.freight_source_account_id,
+          freight_amount: transactions.freight_amount,
+          freight_paid: transactions.freight_paid,
           total_amount: transactions.total_amount,
           opening_balance: transactions.opening_balance,
           closing_balance: transactions.closing_balance,
@@ -272,30 +278,102 @@ export const accountsService = {
           destination_account_name: destAccounts.name,
           destination_account_number: destAccounts.account_number,
           destination_account_type: destAccounts.account_type,
+          freight_source_account_name: freightSourceAccounts.name,
+          freight_source_account_number: freightSourceAccounts.account_number,
+          freight_source_account_type: freightSourceAccounts.account_type,
         })
         .from(transactions)
         .leftJoin(sourceAccounts, eq(transactions.source_account_id, sourceAccounts.id))
         .leftJoin(destAccounts, eq(transactions.destination_account_id, destAccounts.id))
+        .leftJoin(
+          freightSourceAccounts,
+          eq(transactions.freight_source_account_id, freightSourceAccounts.id)
+        )
         .where(and(...conditions))
         .orderBy(desc(transactions.created_at));
 
       // Filter based on transaction type and account role
       const filteredTransactions = allTransactions.filter(transaction => {
+        const isFreightSource =
+          transaction.freight_paid === true &&
+          Number(transaction.freight_amount || 0) > 0 &&
+          transaction.freight_source_account_id === accountId;
+
         // For transfer_in, only show if account is the destination (receiving money)
         if (transaction.type === 'transfer_in') {
-          return transaction.destination_account_id === accountId;
+          return transaction.destination_account_id === accountId || isFreightSource;
         }
         
         // For transfer_out, only show if account is the source (sending money)
         if (transaction.type === 'transfer_out') {
-          return transaction.source_account_id === accountId;
+          return transaction.source_account_id === accountId || isFreightSource;
         }
         
-        // For all other transaction types, show if account is source OR destination
+        // Source, destination, or freight payer
         return true;
       });
 
-      return filteredTransactions;
+      // Expand freight cash-outs into their own history rows so the cash book is clear.
+      // Goods payment / receipt stays as the primary row when this account is source/dest.
+      const expanded: any[] = [];
+      for (const tx of filteredTransactions) {
+        const isPrimaryRole =
+          tx.source_account_id === accountId || tx.destination_account_id === accountId;
+        const freightAmt = Number(tx.freight_amount || 0) || 0;
+        const isFreightRole =
+          tx.freight_paid === true &&
+          freightAmt > 0 &&
+          tx.freight_source_account_id === accountId;
+
+        if (isPrimaryRole) {
+          expanded.push({
+            ...tx,
+            row_kind: 'primary',
+            row_key: tx.id,
+          });
+        }
+
+        if (isFreightRole) {
+          const invoice =
+            tx.purchase_invoice_number ||
+            tx.sale_invoice_number ||
+            tx.payment_invoice_number ||
+            tx.receipt_invoice_number ||
+            null;
+          const parentLabel = String(tx.type || 'transaction').replace(/_/g, ' ');
+          // When this account only paid freight (not goods), open/close on the parent txn
+          // already reflect the freight cash move — surface them on the freight row.
+          const freightOnly = !isPrimaryRole;
+
+          expanded.push({
+            ...tx,
+            row_kind: 'freight',
+            row_key: `${tx.id}-freight`,
+            parent_transaction_id: tx.id,
+            type: 'freight_paid',
+            paid_amount: freightAmt.toFixed(2),
+            total_amount: freightAmt.toFixed(2),
+            remaining_payment: '0.00',
+            description: invoice
+              ? `Freight paid (${parentLabel} · ${invoice})`
+              : `Freight paid (${parentLabel})`,
+            // Present as money leaving this account
+            source_account_id: accountId,
+            source_account_name: (tx as any).freight_source_account_name || null,
+            source_account_number: (tx as any).freight_source_account_number || null,
+            source_account_type: (tx as any).freight_source_account_type || null,
+            destination_account_id: null,
+            destination_account_name: null,
+            destination_account_number: null,
+            destination_account_type: null,
+            opening_balance: freightOnly ? tx.opening_balance : null,
+            closing_balance: freightOnly ? tx.closing_balance : null,
+          });
+        }
+      }
+
+      // Keep newest first (freight row shares created_at with parent — keep freight after primary)
+      return expanded;
     } catch (error) {
       console.error('Error in getAccountTransactions service:', error);
       throw error;

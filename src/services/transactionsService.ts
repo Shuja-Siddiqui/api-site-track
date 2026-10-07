@@ -2177,6 +2177,14 @@ export const transactionsService = {
         const advancePayment = parseFloat(transactionData.paid_amount?.toString() || '0');
         const freightAmount = toNumber(transactionData.freight_amount);
         const freightPaid = transactionData.freight_paid === true;
+        let freightSourceAccountId = (transactionData as any).freight_source_account_id || null;
+
+        if (freightPaid && freightAmount > 0 && !freightSourceAccountId) {
+          throw new Error('Freight source account is required when freight is marked as paid');
+        }
+        if (!freightPaid || freightAmount <= 0) {
+          freightSourceAccountId = null;
+        }
         
         // Get total bill amount from transaction data or use calculated total
         const totalBillAmount = parseFloat(transactionData.total_amount?.toString() || totalSaleAmount.toString());
@@ -2205,11 +2213,14 @@ export const transactionsService = {
           paid_amount: advancePayment.toString(), // CRITICAL: Set paid_amount correctly
           remaining_payment: remainingPayment.toFixed(2),
           destination_account_id: destinationAccountId, // CRITICAL: Preserve destination_account_id
+          freight_source_account_id: freightSourceAccountId,
         });
         
         // Only fetch and update account if advance payment > 0 AND destination_account_id is provided
         let currentBalance = 0;
         let newBalance = 0;
+        let freightAccountOpening = 0;
+        let freightAccountClosing = 0;
         
         // Use the preserved destination_account_id for account update
         if (advancePayment > 0 && destinationAccountId) {
@@ -2224,12 +2235,55 @@ export const transactionsService = {
           }
 
           currentBalance = parseFloat(account.balance.toString());
-          newBalance = currentBalance + advancePayment;
+          // If freight is paid from the same account that receives the sale payment
+          const sameAccountFreight =
+            freightPaid &&
+            freightAmount > 0 &&
+            freightSourceAccountId === destinationAccountId
+              ? freightAmount
+              : 0;
+          newBalance = currentBalance + advancePayment - sameAccountFreight;
+          if (newBalance < 0) {
+            throw new Error('Insufficient balance in the selected account after freight');
+          }
         }
 
-        // Update transaction with opening and closing balances
-        processedTransaction.opening_balance = currentBalance.toString();
-        processedTransaction.closing_balance = newBalance.toString();
+        if (freightPaid && freightAmount > 0 && freightSourceAccountId) {
+          const [freightAccount] = await tx
+            .select({ id: accounts.id, balance: accounts.balance })
+            .from(accounts)
+            .where(eq(accounts.id, freightSourceAccountId));
+
+          if (!freightAccount) {
+            throw new Error('Freight source account not found');
+          }
+
+          freightAccountOpening = parseFloat(freightAccount.balance.toString());
+
+          if (freightSourceAccountId === destinationAccountId && advancePayment > 0) {
+            freightAccountClosing = newBalance;
+          } else {
+            freightAccountClosing = freightAccountOpening - freightAmount;
+            if (freightAccountClosing < 0) {
+              throw new Error('Insufficient balance in the freight payment account');
+            }
+          }
+        }
+
+        // Opening/closing: prefer money-in account; if only freight moved cash, use freight account
+        const goodsCashMoved = advancePayment > 0 && !!destinationAccountId;
+        const freightCashMoved = freightPaid && freightAmount > 0 && !!freightSourceAccountId;
+
+        if (goodsCashMoved) {
+          processedTransaction.opening_balance = currentBalance.toString();
+          processedTransaction.closing_balance = newBalance.toString();
+        } else if (freightCashMoved) {
+          processedTransaction.opening_balance = freightAccountOpening.toString();
+          processedTransaction.closing_balance = freightAccountClosing.toString();
+        } else {
+          processedTransaction.opening_balance = currentBalance.toString();
+          processedTransaction.closing_balance = newBalance.toString();
+        }
         
         // Create the transaction first
         const [newTransaction] = await tx
@@ -2464,7 +2518,7 @@ export const transactionsService = {
 
         // Update destination account balance if payment received AND destination_account_id is provided
         // Use the preserved destinationAccountId to ensure consistency
-        if (advancePayment > 0 && destinationAccountId && newBalance > 0) {
+        if (advancePayment > 0 && destinationAccountId) {
           await tx
             .update(accounts)
             .set({ 
@@ -2472,6 +2526,25 @@ export const transactionsService = {
               updated_at: sql`now()`
             })
             .where(eq(accounts.id, destinationAccountId));
+        }
+
+        // Deduct freight from freight source account when paid (skip if already applied with sale receipt)
+        if (
+          freightPaid &&
+          freightAmount > 0 &&
+          freightSourceAccountId &&
+          !(
+            freightSourceAccountId === destinationAccountId &&
+            advancePayment > 0
+          )
+        ) {
+          await tx
+            .update(accounts)
+            .set({
+              balance: freightAccountClosing,
+              updated_at: sql`now()`,
+            })
+            .where(eq(accounts.id, freightSourceAccountId));
         }
 
         // Update account receivable balance based on remaining payment
@@ -3018,6 +3091,20 @@ export const transactionsService = {
         .groupBy(transactions.mode_of_payment)
         .orderBy(desc(count()));
 
+      // Freight that was paid from cash/bank (freight_paid = true)
+      const [freightPaidResult] = await db
+        .select({
+          count: count(),
+          totalAmount: sql<number>`COALESCE(SUM(${transactions.freight_amount}), 0)`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.freight_paid, true),
+            sql`COALESCE(${transactions.freight_amount}, 0) > 0`
+          )
+        );
+
       return {
         totalTransactions: totalCountResult.count,
         totalAmount: totalAmountResult.totalAmount,
@@ -3033,7 +3120,9 @@ export const transactionsService = {
           mode_of_payment: stat.mode_of_payment,
           count: stat.count,
           totalAmount: stat.totalAmount
-        }))
+        })),
+        freightPaidCount: freightPaidResult?.count || 0,
+        freightPaidTotal: Number(freightPaidResult?.totalAmount) || 0,
       };
     } catch (error) {
       console.error('Error in getTransactionStats service:', error);
