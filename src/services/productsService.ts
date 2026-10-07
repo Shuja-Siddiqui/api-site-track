@@ -290,6 +290,7 @@ export const productsService = {
           transaction_date: transactions.date,
           freight_amount: transactions.freight_amount,
           freight_paid: transactions.freight_paid,
+          stock_destination: transactions.stock_destination,
         })
         .from(transactionProductJunction)
         .leftJoin(transactions, eq(transactionProductJunction.transaction_id, transactions.id))

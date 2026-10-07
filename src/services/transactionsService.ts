@@ -2179,8 +2179,9 @@ export const transactionsService = {
         const freightPaid = transactionData.freight_paid === true;
         let freightSourceAccountId = (transactionData as any).freight_source_account_id || null;
 
+        // Company freight requires a cash/bank source; client-paid freight is paid=true with no source.
         if (freightPaid && freightAmount > 0 && !freightSourceAccountId) {
-          throw new Error('Freight source account is required when freight is marked as paid');
+          freightSourceAccountId = null;
         }
         if (!freightPaid || freightAmount <= 0) {
           freightSourceAccountId = null;
@@ -2676,19 +2677,28 @@ export const transactionsService = {
         const freightPaid = processedTransaction.freight_paid === true;
         const freightSourceAccountId = (processedTransaction as any).freight_source_account_id || null;
 
-        if (freightPaid && freightAmount > 0 && !freightSourceAccountId) {
-          throw new Error('Freight source account is required when freight is marked as paid');
-        }
-        if ((!freightPaid || freightAmount <= 0) && freightSourceAccountId) {
+        // Freight payer encoding (no extra column):
+        // - vendor:  freight_paid=false (+ amount) → AP outstanding includes freight
+        // - company: freight_paid=true + freight_source_account_id → cash out; not on AP
+        // - client:  freight_paid=true + no source account → no cash / no AP freight
+        if (freightAmount > 0 && freightPaid && freightSourceAccountId) {
+          // company paid — ok
+        } else if (freightAmount > 0 && freightPaid && !freightSourceAccountId) {
+          // client paid — ok, ensure source stays null
+          (processedTransaction as any).freight_source_account_id = null;
+        } else if (freightAmount > 0 && !freightPaid) {
+          // vendor paid / we owe vendor — ok
+          (processedTransaction as any).freight_source_account_id = null;
+        } else if (freightSourceAccountId) {
           (processedTransaction as any).freight_source_account_id = null;
         }
-        
-        // Outstanding = (base bill - paid) + unpaid freight
+
+        // Outstanding = (base bill - paid) + unpaid freight (vendor payer only)
         const remainingPayment = calculateOutstandingWithFreight({
           totalAmount: totalBillAmount,
           paidAmount: advancePayment,
           freightAmount,
-          freightPaid,
+          freightPaid, // true for company/client → freight not added to AP remaining
         });
         
         // Enforce transaction type based on paid amount (ignore any type from frontend)
@@ -3037,11 +3047,39 @@ export const transactionsService = {
         };
       });
 
+      // Freight payer rules for dispatch + sale:
+      // - vendor paid: AP includes freight (owe vendor) + client owes same freight on AR
+      // - company paid: cash out + client owes freight on AR
+      // - client paid: no freight on AR
+      const purchaseFreight = toNumber(purchase.transaction.freight_amount);
+      const purchaseFreightPaid = purchase.transaction.freight_paid === true;
+      const purchaseFreightSource =
+        (purchase.transaction as any).freight_source_account_id || null;
+      const clientPaidFreight =
+        purchaseFreight > 0 && purchaseFreightPaid && !purchaseFreightSource;
+      const billFreightToClient = purchaseFreight > 0 && !clientPaidFreight;
+
+      const salePaid = toNumber(salePayload.transaction.paid_amount);
+      const saleTotal = toNumber(salePayload.transaction.total_amount);
+      const freightAmount = billFreightToClient
+        ? purchaseFreight
+        : toNumber(salePayload.transaction.freight_amount);
+      const saleRemaining = calculateOutstandingWithFreight({
+        totalAmount: saleTotal,
+        paidAmount: salePaid,
+        freightAmount: billFreightToClient ? freightAmount : 0,
+        freightPaid: false,
+      });
+
       const sale = await this.createSaleTransactionWithProducts(
         {
           ...salePayload.transaction,
           account_receivable_id: saleArId,
-        },
+          freight_amount: (billFreightToClient ? freightAmount : 0).toFixed(2),
+          freight_paid: false,
+          freight_source_account_id: null,
+          remaining_payment: saleRemaining.toFixed(2),
+        } as InsertTransaction,
         saleProducts,
         { tx }
       );
