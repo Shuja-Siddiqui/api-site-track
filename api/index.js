@@ -1039,7 +1039,7 @@ var batchInventoryService_exports = {};
 __export(batchInventoryService_exports, {
   batchInventoryService: () => batchInventoryService
 });
-import { eq as eq2, desc as desc2, sql as sql3, and as and2, or as or2, gt as gt2, asc } from "drizzle-orm";
+import { eq as eq2, desc as desc2, sql as sql3, and as and2, or as or2, gt as gt2, asc, inArray as inArray2 } from "drizzle-orm";
 import { alias as alias2 } from "drizzle-orm/pg-core";
 var batchInventoryService;
 var init_batchInventoryService = __esm({
@@ -1407,10 +1407,11 @@ var init_batchInventoryService = __esm({
             kind: sql3`'sold'`.as("kind")
           }).from(transactionProductSaleJunction).innerJoin(transactions, eq2(transactionProductSaleJunction.transaction_id, transactions.id)).innerJoin(batchInventory, eq2(transactionProductSaleJunction.batch_id, batchInventory.id)).leftJoin(productsInventory, eq2(transactionProductSaleJunction.product_id, productsInventory.id)).leftJoin(purchaseTx, eq2(batchInventory.transaction_id, purchaseTx.id)).leftJoin(accountPayables, eq2(purchaseTx.account_payable_id, accountPayables.id)).where(
             and2(
-              eq2(transactions.type, "sale"),
+              // Client-dispatch "record sale now" often creates advance_sale_inventory when purchase is unpaid
+              inArray2(transactions.type, ["sale", "advance_sale_inventory"]),
               eq2(transactions.account_receivable_id, accountReceivableId),
               or2(
-                eq2(transactionProductSaleJunction.type, "sale"),
+                inArray2(transactionProductSaleJunction.type, ["sale", "advance_sale_inventory"]),
                 sql3`${transactionProductSaleJunction.type} IS NULL`
               ),
               or2(
@@ -2625,7 +2626,7 @@ import { Router as Router2 } from "express";
 init_schema();
 init_db();
 init_batchInventoryService();
-import { eq as eq3, desc as desc3, sql as sql4, count as count2, and as and3, or as or3, like as like2, ilike, gt as gt3, inArray as inArray2 } from "drizzle-orm";
+import { eq as eq3, desc as desc3, sql as sql4, count as count2, and as and3, or as or3, like as like2, ilike, gt as gt3, inArray as inArray3 } from "drizzle-orm";
 var productsService = {
   // Get all products with optional filtering and pagination
   async getAllProducts(filters) {
@@ -2852,7 +2853,7 @@ var productsService = {
           total_qty: sql4`coalesce(sum(abs(${transactionProductJunction2.quantity}::numeric)), 0)`
         }).from(transactionProductJunction2).where(
           and3(
-            inArray2(transactionProductJunction2.transaction_id, purchaseTxnIds),
+            inArray3(transactionProductJunction2.transaction_id, purchaseTxnIds),
             eq3(transactionProductJunction2.type, "purchase")
           )
         ).groupBy(transactionProductJunction2.transaction_id);
@@ -4837,7 +4838,7 @@ import { Router as Router8 } from "express";
 // src/services/purchaserProductsService.ts
 init_schema();
 init_db();
-import { eq as eq9, desc as desc9, count as count8, and as and8, inArray as inArray3 } from "drizzle-orm";
+import { eq as eq9, desc as desc9, count as count8, and as and8, inArray as inArray4 } from "drizzle-orm";
 var purchaserProductsService = {
   // Get all purchaser-product relationships with purchaser and product details
   async getAllPurchaserProducts(filters) {
@@ -4933,7 +4934,7 @@ var purchaserProductsService = {
         status: purchasers.status,
         created_at: purchasers.created_at,
         updated_at: purchasers.updated_at
-      }).from(purchasersProductJunction).leftJoin(purchasers, eq9(purchasersProductJunction.purchaser_id, purchasers.id)).where(inArray3(purchasersProductJunction.product_id, productIds)).orderBy(purchasers.name);
+      }).from(purchasersProductJunction).leftJoin(purchasers, eq9(purchasersProductJunction.purchaser_id, purchasers.id)).where(inArray4(purchasersProductJunction.product_id, productIds)).orderBy(purchasers.name);
       const uniquePurchasers = purchasersList.reduce((acc, purchaser) => {
         if (purchaser.id && !acc.find((p) => p.id === purchaser.id)) {
           acc.push(purchaser);
@@ -6078,7 +6079,7 @@ init_schema();
 init_batchInventoryService();
 init_db();
 import { alias as alias3 } from "drizzle-orm/pg-core";
-import { eq as eq12, desc as desc12, sql as sql13, count as count11, and as and11, or as or12, like as like7, gte as gte2, lte, inArray as inArray4, isNotNull } from "drizzle-orm";
+import { eq as eq12, desc as desc12, sql as sql13, count as count11, and as and11, or as or12, like as like7, gte as gte2, lte, inArray as inArray5, isNotNull } from "drizzle-orm";
 var sourceAccounts2 = alias3(accounts, "sourceAccounts");
 var destAccounts2 = alias3(accounts, "destAccounts");
 var freightSourceAccounts2 = alias3(accounts, "freightSourceAccounts");
@@ -6104,7 +6105,7 @@ var transactionsService = {
         if (types.length === 1) {
           conditions.push(eq12(transactions.type, types[0]));
         } else if (types.length > 1) {
-          conditions.push(inArray4(transactions.type, types));
+          conditions.push(inArray5(transactions.type, types));
         }
       }
       if (filters?.account_payable_id) {
@@ -6132,7 +6133,7 @@ var transactionsService = {
       }
       if (filters?.site_purchases === "true") {
         conditions.push(isNotNull(transactions.account_receivable_id));
-        conditions.push(inArray4(transactions.type, ["purchase", "advance_purchase_inventory"]));
+        conditions.push(inArray5(transactions.type, ["purchase", "advance_purchase_inventory"]));
       }
       if (filters?.stock_destination) {
         conditions.push(eq12(transactions.stock_destination, filters.stock_destination));
@@ -6273,7 +6274,7 @@ var transactionsService = {
             product_unit: productsInventory.unit,
             product_current_price: productsInventory.current_price,
             product_company_name: companies.company_name
-          }).from(transactionProductJunction).leftJoin(productsInventory, eq12(transactionProductJunction.product_id, productsInventory.id)).leftJoin(companies, eq12(transactionProductJunction.company_id, companies.id)).where(inArray4(transactionProductJunction.transaction_id, transactionIds));
+          }).from(transactionProductJunction).leftJoin(productsInventory, eq12(transactionProductJunction.product_id, productsInventory.id)).leftJoin(companies, eq12(transactionProductJunction.company_id, companies.id)).where(inArray5(transactionProductJunction.transaction_id, transactionIds));
           for (const junction of allProductJunctions) {
             if (!productJunctionsMap.has(junction.transaction_id)) {
               productJunctionsMap.set(junction.transaction_id, []);

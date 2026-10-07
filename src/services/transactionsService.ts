@@ -3180,12 +3180,12 @@ export const transactionsService = {
       total_amount: string;
       discount?: string;
       discount_per_unit?: string;
-    }>
+    }>,
+    existingTx?: any
   ): Promise<Transaction> {
     const { batchInventoryService } = await import('./batchInventoryService');
-    const { transactionProductJunctionService } = await import('./transactionProductJunctionService');
-    
-    return await db.transaction(async (tx) => {
+
+    const execute = async (tx: any) => {
       try {
         // Validate required fields
         if (!transactionData.destination_account_id) {
@@ -3293,25 +3293,17 @@ export const transactionsService = {
             throw new Error(`Product with ID ${batch.product_id} not found`);
           }
 
-          // Get current product quantity
+          // Warehouse product qty before reduce (for junction audit only)
           const currentProductQty = parseFloat(product.quantity.toString());
-          const newProductQty = currentProductQty - returnQty;
 
-          // Get current batch available quantity
-          const currentBatchQty = parseFloat(batch.available_quantity.toString());
-          const newBatchQty = currentBatchQty - returnQty;
-
-          // Reduce batch quantity
+          // Reduce batch quantity (also recalculates warehouse product qty safely)
           await batchInventoryService.reduceBatchQuantity(returnItem.batch_id, returnQty, tx);
 
-          // Update product quantity
-          await tx
-            .update(productsInventory)
-            .set({
-              quantity: newProductQty,
-              updated_at: sql`now()`,
-            })
+          const [productAfter] = await tx
+            .select({ quantity: productsInventory.quantity })
+            .from(productsInventory)
             .where(eq(productsInventory.id, batch.product_id));
+          const newProductQty = parseFloat(productAfter?.quantity?.toString() || '0');
 
           // Create product junction
           // Include company info for any type of purchase return that involves a product
@@ -3418,7 +3410,12 @@ export const transactionsService = {
         console.error('Error in createPurchaseReturnTransaction service:', error);
         throw error;
       }
-    });
+    };
+
+    if (existingTx) {
+      return execute(existingTx);
+    }
+    return await db.transaction(execute);
   },
 
   // Create sale return transaction (inverse of purchase return)
@@ -3432,12 +3429,12 @@ export const transactionsService = {
       discount?: string;
       discount_per_unit?: string;
       transaction_id: string;
-    }>
+    }>,
+    existingTx?: any
   ): Promise<Transaction> {
     const { batchInventoryService } = await import('./batchInventoryService');
-    const { transactionProductJunctionService } = await import('./transactionProductJunctionService');
-    
-    return await db.transaction(async (tx) => {
+
+    const execute = async (tx: any) => {
       try {
         // Validate required fields
         if (!transactionData.source_account_id) {
@@ -3731,6 +3728,178 @@ export const transactionsService = {
         console.error('Error in createSaleReturnTransaction service:', error);
         throw error;
       }
+    };
+
+    if (existingTx) {
+      return execute(existingTx);
+    }
+    return await db.transaction(execute);
+  },
+
+  /**
+   * Client-dispatch return orchestrator:
+   * optional sale reverse → move batches to warehouse → optional purchase return.
+   */
+  async createClientDispatchReturn(payload: {
+    account_receivable_id: string;
+    date: string;
+    destination: 'warehouse' | 'vendor' | 'warehouse_then_vendor';
+    description?: string | null;
+    user_id?: string | null;
+    mode_of_payment?: string | null;
+    consign_items?: Array<{ batch_id: string; quantity?: string }>;
+    sale_return?: {
+      source_account_id: string;
+      paid_amount?: string;
+      total_amount: string;
+      mode_of_payment?: string | null;
+      description?: string | null;
+      returns: Array<{
+        batch_id: string;
+        quantity: string;
+        price_per_unit: string;
+        total_amount: string;
+        discount?: string;
+        discount_per_unit?: string;
+        transaction_id: string;
+      }>;
+    };
+    purchase_return?: {
+      destination_account_id: string;
+      paid_amount?: string;
+      total_amount: string;
+      mode_of_payment?: string | null;
+      description?: string | null;
+      returns: Array<{
+        batch_id: string;
+        quantity: string;
+        price_per_unit: string;
+        total_amount: string;
+        discount?: string;
+        discount_per_unit?: string;
+      }>;
+    };
+  }) {
+    const { batchInventoryService } = await import('./batchInventoryService');
+
+    const destination = payload.destination;
+    const hasSaleReturns = !!(payload.sale_return?.returns && payload.sale_return.returns.length > 0);
+    const hasPurchaseReturns = !!(
+      payload.purchase_return?.returns && payload.purchase_return.returns.length > 0
+    );
+    const consignItems = payload.consign_items || [];
+
+    if (!payload.account_receivable_id) {
+      throw new Error('Client (account receivable) is required');
+    }
+    if (!hasSaleReturns && consignItems.length === 0 && !hasPurchaseReturns) {
+      throw new Error('Select at least one sold or consign return line');
+    }
+    if ((destination === 'vendor' || destination === 'warehouse_then_vendor') && !hasPurchaseReturns) {
+      throw new Error('Vendor return lines are required when returning stock to vendor');
+    }
+
+    return await db.transaction(async (tx) => {
+      let saleReturnResult: Transaction | null = null;
+      let purchaseReturnResult: Transaction | null = null;
+      const movedBatchIds: string[] = [];
+
+      // 1) Sale reverse (reactivates exhausted batches)
+      if (hasSaleReturns && payload.sale_return) {
+        saleReturnResult = await this.createSaleReturnTransaction(
+          {
+            type: 'sale_return',
+            account_receivable_id: payload.account_receivable_id,
+            source_account_id: payload.sale_return.source_account_id,
+            date: payload.date,
+            total_amount: payload.sale_return.total_amount,
+            paid_amount: payload.sale_return.paid_amount || '0.00',
+            mode_of_payment:
+              payload.sale_return.mode_of_payment || payload.mode_of_payment || 'cash',
+            description:
+              payload.sale_return.description ||
+              payload.description ||
+              'Client dispatch sale return',
+            user_id: payload.user_id || undefined,
+          } as InsertTransaction,
+          payload.sale_return.returns,
+          tx
+        );
+      }
+
+      // 2) Move affected batches to warehouse (reactivate location; safe before vendor return)
+      const shouldMoveToWarehouse =
+        destination === 'warehouse' ||
+        destination === 'vendor' ||
+        destination === 'warehouse_then_vendor';
+
+      if (shouldMoveToWarehouse) {
+        const batchIds = new Set<string>();
+        for (const item of payload.sale_return?.returns || []) {
+          batchIds.add(item.batch_id);
+        }
+        for (const item of consignItems) {
+          batchIds.add(item.batch_id);
+        }
+        for (const item of payload.purchase_return?.returns || []) {
+          batchIds.add(item.batch_id);
+        }
+
+        for (const batchId of batchIds) {
+          const [batch] = await tx
+            .select()
+            .from(batchInventory)
+            .where(eq(batchInventory.id, batchId));
+          if (!batch) {
+            throw new Error(`Batch ${batchId} not found`);
+          }
+          // Ensure consign qty still belongs to this client before moving
+          if (
+            batch.location === 'at_client' &&
+            batch.location_account_receivable_id &&
+            batch.location_account_receivable_id !== payload.account_receivable_id
+          ) {
+            throw new Error(`Batch ${batch.batch_number} is not located at the selected client`);
+          }
+          if (batch.location !== 'warehouse') {
+            await batchInventoryService.moveBatchToWarehouse(batchId, tx);
+            movedBatchIds.push(batchId);
+          }
+        }
+      }
+
+      // 3) Vendor purchase return (stock leaves warehouse / AP credit)
+      if (
+        (destination === 'vendor' || destination === 'warehouse_then_vendor') &&
+        payload.purchase_return
+      ) {
+        purchaseReturnResult = await this.createPurchaseReturnTransaction(
+          {
+            type: 'purchase_return',
+            destination_account_id: payload.purchase_return.destination_account_id,
+            date: payload.date,
+            total_amount: payload.purchase_return.total_amount,
+            paid_amount: payload.purchase_return.paid_amount || '0.00',
+            mode_of_payment:
+              payload.purchase_return.mode_of_payment || payload.mode_of_payment || 'cash',
+            description:
+              payload.purchase_return.description ||
+              payload.description ||
+              'Client dispatch vendor return',
+            user_id: payload.user_id || undefined,
+          } as InsertTransaction,
+          payload.purchase_return.returns,
+          tx
+        );
+      }
+
+      return {
+        destination,
+        account_receivable_id: payload.account_receivable_id,
+        moved_batch_ids: movedBatchIds,
+        sale_return: saleReturnResult,
+        purchase_return: purchaseReturnResult,
+      };
     });
-  }
+  },
 };

@@ -654,6 +654,115 @@ export const transactionsController = {
     }
   },
 
+  async getClientDispatchReturnable(req: Request, res: Response) {
+    try {
+      const accountReceivableId = req.query.account_receivable_id as string;
+      if (!accountReceivableId) {
+        return res.status(400).json({
+          success: false,
+          message: 'account_receivable_id is required',
+        });
+      }
+      const { batchInventoryService } = await import('../services/batchInventoryService');
+      const data = await batchInventoryService.getClientDispatchReturnable(accountReceivableId);
+      res.json({ success: true, data });
+    } catch (error) {
+      console.error('Error fetching client dispatch returnable:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch returnable dispatch stock',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+
+  async createClientDispatchReturn(req: Request, res: Response) {
+    try {
+      const bodySchema = z.object({
+        account_receivable_id: z.string().min(1),
+        date: z.string().min(1),
+        destination: z.enum(['warehouse', 'vendor', 'warehouse_then_vendor']),
+        description: z.string().optional().nullable(),
+        user_id: z.string().optional().nullable(),
+        mode_of_payment: z.string().optional().nullable(),
+        consign_items: z
+          .array(
+            z.object({
+              batch_id: z.string().min(1),
+              quantity: z.string().optional(),
+            })
+          )
+          .optional(),
+        sale_return: z
+          .object({
+            source_account_id: z.string().min(1),
+            paid_amount: z.string().optional(),
+            total_amount: z.string().min(1),
+            mode_of_payment: z.string().optional().nullable(),
+            description: z.string().optional().nullable(),
+            returns: z
+              .array(
+                z.object({
+                  batch_id: z.string().min(1),
+                  quantity: z.string().min(1),
+                  price_per_unit: z.string().min(1),
+                  total_amount: z.string().min(1),
+                  discount: z.string().optional(),
+                  discount_per_unit: z.string().optional(),
+                  transaction_id: z.string().min(1),
+                })
+              )
+              .min(1),
+          })
+          .optional(),
+        purchase_return: z
+          .object({
+            destination_account_id: z.string().min(1),
+            paid_amount: z.string().optional(),
+            total_amount: z.string().min(1),
+            mode_of_payment: z.string().optional().nullable(),
+            description: z.string().optional().nullable(),
+            returns: z
+              .array(
+                z.object({
+                  batch_id: z.string().min(1),
+                  quantity: z.string().min(1),
+                  price_per_unit: z.string().min(1),
+                  total_amount: z.string().min(1),
+                  discount: z.string().optional(),
+                  discount_per_unit: z.string().optional(),
+                })
+              )
+              .min(1),
+          })
+          .optional(),
+      });
+
+      const validated = bodySchema.parse(req.body);
+      const result = await transactionsService.createClientDispatchReturn(validated);
+
+      res.status(201).json({
+        success: true,
+        data: result,
+        message: 'Client dispatch return completed successfully',
+      });
+    } catch (error) {
+      console.error('Error creating client dispatch return:', error);
+      if (error instanceof z.ZodError) {
+        return res.status(400).json({
+          success: false,
+          message: 'Validation error',
+          errors: error.errors,
+        });
+      }
+      res.status(500).json({
+        success: false,
+        message: 'Failed to create client dispatch return',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+
   // Create purchase transaction with multiple products
   async createPurchaseTransactionWithProducts(req: Request, res: Response) {
     try {

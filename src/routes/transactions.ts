@@ -17,12 +17,14 @@ router.get('/purchaser/:purchaserId', transactionsController.getTransactionsByPu
 router.get('/payments', transactionsController.getPaymentTransactions);
 router.get('/batches/purchase-details', transactionsController.getBatchesWithPurchaseDetails);
 router.get('/batches/sale-details', transactionsController.getBatchesWithSaleDetails);
+router.get('/client-dispatch-returnable', transactionsController.getClientDispatchReturnable);
 router.get('/sale-by-invoice', transactionsController.getSaleByInvoiceNumber);
 router.get('/:id/relations', transactionsController.getTransactionWithRelations);
 router.get('/:id', transactionsController.getTransactionById);
 router.post('/', validateTransaction, transactionsController.createTransaction);
 router.post('/purchase-return', transactionsController.createPurchaseReturnTransaction);
 router.post('/sale-return', transactionsController.createSaleReturnTransaction);
+router.post('/client-dispatch-return', transactionsController.createClientDispatchReturn);
 router.post('/purchase-with-products', transactionsController.createPurchaseTransactionWithProducts);
 router.post('/sale-with-products', transactionsController.createSaleTransactionWithProducts);
 router.put('/:id', validateTransaction, transactionsController.updateTransaction);

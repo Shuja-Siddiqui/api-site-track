@@ -11,7 +11,8 @@ import {
   type InsertBatchInventory 
 } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, and, or, gte, gt, asc } from 'drizzle-orm';
+import { eq, desc, sql, and, or, gte, gt, asc, inArray } from 'drizzle-orm';
+import { alias } from 'drizzle-orm/pg-core';
 
 export const batchInventoryService = {
   // Create a new batch
@@ -392,6 +393,168 @@ export const batchInventoryService = {
       await this.updateProductQuantityFromBatches(batch.product_id, dbClient);
     } catch (error) {
       console.error('Error in increaseBatchQuantity service:', error);
+      throw error;
+    }
+  },
+
+  /** Move an at_client (or any) batch back to warehouse and refresh warehouse product qty. */
+  async moveBatchToWarehouse(batchId: string, dbClient: any = db): Promise<BatchInventory> {
+    try {
+      const [batch] = await dbClient
+        .select()
+        .from(batchInventory)
+        .where(eq(batchInventory.id, batchId));
+
+      if (!batch) {
+        throw new Error(`Batch with ID ${batchId} not found`);
+      }
+
+      const [updated] = await dbClient
+        .update(batchInventory)
+        .set({
+          location: 'warehouse',
+          location_account_receivable_id: null,
+          updated_at: sql`now()`,
+        })
+        .where(eq(batchInventory.id, batchId))
+        .returning();
+
+      await this.updateProductQuantityFromBatches(batch.product_id, dbClient);
+      return updated;
+    } catch (error) {
+      console.error('Error in moveBatchToWarehouse service:', error);
+      throw error;
+    }
+  },
+
+  /** Batches / sold lines returnable for a client-dispatch return wizard. */
+  async getClientDispatchReturnable(accountReceivableId: string) {
+    try {
+      const consignBatches = await db
+        .select({
+          id: batchInventory.id,
+          batch_id: batchInventory.id,
+          product_id: batchInventory.product_id,
+          batch_number: batchInventory.batch_number,
+          available_quantity: batchInventory.available_quantity,
+          original_quantity: batchInventory.original_quantity,
+          purchase_price_per_unit: batchInventory.purchase_price_per_unit,
+          status: batchInventory.status,
+          location: batchInventory.location,
+          location_account_receivable_id: batchInventory.location_account_receivable_id,
+          purchase_transaction_id: batchInventory.transaction_id,
+          purchase_date: batchInventory.purchase_date,
+          unit: batchInventory.unit,
+          product_name: productsInventory.name,
+          product_brand: productsInventory.brand,
+          product_unit: productsInventory.unit,
+          purchase_invoice_number: transactions.purchase_invoice_number,
+          account_payable_id: transactions.account_payable_id,
+          vendor_id: accountPayables.id,
+          vendor_name: accountPayables.name,
+          vendor_number: accountPayables.number,
+          kind: sql<string>`'consign'`.as('kind'),
+        })
+        .from(batchInventory)
+        .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
+        .leftJoin(transactions, eq(batchInventory.transaction_id, transactions.id))
+        .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
+        .where(
+          and(
+            eq(batchInventory.location, 'at_client'),
+            eq(batchInventory.location_account_receivable_id, accountReceivableId),
+            sql`${batchInventory.available_quantity} > 0`
+          )
+        )
+        .orderBy(desc(batchInventory.purchase_date));
+
+      const purchaseTx = alias(transactions, 'purchase_tx');
+      const soldLines = await db
+        .select({
+          id: transactionProductSaleJunction.id,
+          batch_id: transactionProductSaleJunction.batch_id,
+          product_id: transactionProductSaleJunction.product_id,
+          sale_transaction_id: transactionProductSaleJunction.transaction_id,
+          quantity_sold: transactionProductSaleJunction.quantity,
+          sale_price: transactionProductSaleJunction.sale_price,
+          purchase_price: transactionProductSaleJunction.purchase_price,
+          batch_number: batchInventory.batch_number,
+          available_quantity: batchInventory.available_quantity,
+          status: batchInventory.status,
+          location: batchInventory.location,
+          location_account_receivable_id: batchInventory.location_account_receivable_id,
+          purchase_transaction_id: batchInventory.transaction_id,
+          purchase_price_per_unit: batchInventory.purchase_price_per_unit,
+          product_name: productsInventory.name,
+          product_brand: productsInventory.brand,
+          product_unit: productsInventory.unit,
+          sale_invoice_number: transactions.sale_invoice_number,
+          sale_date: transactions.date,
+          account_payable_id: purchaseTx.account_payable_id,
+          purchase_invoice_number: purchaseTx.purchase_invoice_number,
+          vendor_id: accountPayables.id,
+          vendor_name: accountPayables.name,
+          vendor_number: accountPayables.number,
+          kind: sql<string>`'sold'`.as('kind'),
+        })
+        .from(transactionProductSaleJunction)
+        .innerJoin(transactions, eq(transactionProductSaleJunction.transaction_id, transactions.id))
+        .innerJoin(batchInventory, eq(transactionProductSaleJunction.batch_id, batchInventory.id))
+        .leftJoin(productsInventory, eq(transactionProductSaleJunction.product_id, productsInventory.id))
+        .leftJoin(purchaseTx, eq(batchInventory.transaction_id, purchaseTx.id))
+        .leftJoin(accountPayables, eq(purchaseTx.account_payable_id, accountPayables.id))
+        .where(
+          and(
+            // Client-dispatch "record sale now" often creates advance_sale_inventory when purchase is unpaid
+            inArray(transactions.type, ['sale', 'advance_sale_inventory']),
+            eq(transactions.account_receivable_id, accountReceivableId),
+            or(
+              inArray(transactionProductSaleJunction.type, ['sale', 'advance_sale_inventory']),
+              sql`${transactionProductSaleJunction.type} IS NULL`
+            ),
+            or(
+              eq(batchInventory.location, 'at_client'),
+              eq(batchInventory.location_account_receivable_id, accountReceivableId),
+              eq(purchaseTx.stock_destination, 'client')
+            )!
+          )
+        )
+        .orderBy(desc(transactions.date));
+
+      // Subtract prior sale_return qty per sale junction (batch + sale tx)
+      const soldWithRemaining = [];
+      for (const line of soldLines) {
+        const priorReturns = await db
+          .select({
+            returned: sql<number>`COALESCE(SUM(${transactionProductSaleJunction.quantity}::numeric), 0)`,
+          })
+          .from(transactionProductSaleJunction)
+          .innerJoin(transactions, eq(transactionProductSaleJunction.transaction_id, transactions.id))
+          .where(
+            and(
+              eq(transactionProductSaleJunction.batch_id, line.batch_id),
+              eq(transactions.type, 'sale_return'),
+              eq(transactions.account_receivable_id, accountReceivableId)
+            )
+          );
+
+        const soldQty = parseFloat(String(line.quantity_sold || 0));
+        const returnedQty = parseFloat(String(priorReturns[0]?.returned || 0));
+        const remaining = Math.max(0, soldQty - returnedQty);
+        if (remaining <= 0) continue;
+        soldWithRemaining.push({
+          ...line,
+          quantity_sold: soldQty.toFixed(2),
+          quantity_returnable: remaining.toFixed(2),
+        });
+      }
+
+      return {
+        consign: consignBatches,
+        sold: soldWithRemaining,
+      };
+    } catch (error) {
+      console.error('Error in getClientDispatchReturnable service:', error);
       throw error;
     }
   },
