@@ -420,6 +420,8 @@ export const transactionsService = {
           stock_destination: transactions.stock_destination,
           payment_invoice_number: transactions.payment_invoice_number,
           purchase_invoice_number: transactions.purchase_invoice_number,
+          sale_invoice_number: transactions.sale_invoice_number,
+          receipt_invoice_number: transactions.receipt_invoice_number,
           created_at: transactions.created_at,
           updated_at: transactions.updated_at,
           // Related data
