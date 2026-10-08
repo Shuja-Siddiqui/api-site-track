@@ -743,13 +743,17 @@ export const transactionsService = {
         let finalPaymentInvoiceNumber = paymentInvoiceNumber;
 
         if (!paymentInvoiceNumber || paymentInvoiceNumber === '') {
-          // Get all payment transactions with invoice numbers to find the maximum
+          // Shared PY- sequence across all payment types
           const allPayments = await db
             .select({ payment_invoice_number: transactions.payment_invoice_number })
             .from(transactions)
             .where(
               and(
-                eq(transactions.type, 'pay_able'),
+                inArray(transactions.type, [
+                  'pay_able',
+                  'pay_able_client',
+                  'advance_purchase_payment',
+                ] as any[]),
                 sql`${transactions.payment_invoice_number} IS NOT NULL`,
                 sql`${transactions.payment_invoice_number} != ''`
               )
@@ -891,16 +895,17 @@ export const transactionsService = {
         let finalPaymentInvoiceNumber = paymentInvoiceNumber;
 
         if (!paymentInvoiceNumber || paymentInvoiceNumber === '') {
-          // Get all payment transactions (both pay_able and pay_able_client) with invoice numbers to find the maximum
+          // Shared PY- sequence across all payment types
           const allPayments = await db
             .select({ payment_invoice_number: transactions.payment_invoice_number })
             .from(transactions)
             .where(
               and(
-                or(
-                  eq(transactions.type, 'pay_able'),
-                  eq(transactions.type, 'pay_able_client')
-                ),
+                inArray(transactions.type, [
+                  'pay_able',
+                  'pay_able_client',
+                  'advance_purchase_payment',
+                ] as any[]),
                 sql`${transactions.payment_invoice_number} IS NOT NULL`,
                 sql`${transactions.payment_invoice_number} != ''`
               )
@@ -1267,6 +1272,50 @@ export const transactionsService = {
           .insert(transactions)
           .values(processedTransaction)
           .returning();
+
+        // Auto-generate payment invoice number (same PY- sequence as AP payments)
+        const paymentInvoiceNumber = processedTransaction.payment_invoice_number?.trim();
+        let finalPaymentInvoiceNumber = paymentInvoiceNumber;
+
+        if (!paymentInvoiceNumber || paymentInvoiceNumber === '') {
+          const allPayments = await db
+            .select({ payment_invoice_number: transactions.payment_invoice_number })
+            .from(transactions)
+            .where(
+              and(
+                inArray(transactions.type, [
+                  'pay_able',
+                  'pay_able_client',
+                  'advance_purchase_payment',
+                ] as any[]),
+                sql`${transactions.payment_invoice_number} IS NOT NULL`,
+                sql`${transactions.payment_invoice_number} != ''`
+              )
+            );
+
+          let maxNumber = 0;
+          for (const payment of allPayments) {
+            if (payment.payment_invoice_number) {
+              const match = payment.payment_invoice_number.match(/^PY-0*(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) maxNumber = num;
+              }
+            }
+          }
+
+          finalPaymentInvoiceNumber = `PY-${(maxNumber + 1).toString().padStart(7, '0')}`;
+
+          await db
+            .update(transactions)
+            .set({
+              payment_invoice_number: finalPaymentInvoiceNumber,
+              updated_at: sql`now()`,
+            })
+            .where(eq(transactions.id, newTransaction.id));
+        }
+
+        newTransaction.payment_invoice_number = finalPaymentInvoiceNumber || undefined;
 
         // Update account payable balance (increase - vendor owes us less / we have credit)
         const [accountPayable] = await db

@@ -102,6 +102,9 @@ export const batchInventoryService = {
           purchase_date: batchInventory.purchase_date,
           status: batchInventory.status,
           unit: batchInventory.unit,
+          location: batchInventory.location,
+          location_account_receivable_id: batchInventory.location_account_receivable_id,
+          location_client_name: accountReceivables.name,
           created_at: batchInventory.created_at,
           updated_at: batchInventory.updated_at,
           product_name: productsInventory.name,
@@ -111,6 +114,10 @@ export const batchInventoryService = {
         })
         .from(batchInventory)
         .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
+        .leftJoin(
+          accountReceivables,
+          eq(batchInventory.location_account_receivable_id, accountReceivables.id)
+        )
         // Only the original purchase line — sale_return / other junctions share batch_id and would duplicate rows
         .leftJoin(
           transactionProductJunction,
