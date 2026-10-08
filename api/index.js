@@ -1107,6 +1107,9 @@ var init_batchInventoryService = __esm({
             purchase_date: batchInventory.purchase_date,
             status: batchInventory.status,
             unit: batchInventory.unit,
+            location: batchInventory.location,
+            location_account_receivable_id: batchInventory.location_account_receivable_id,
+            location_client_name: accountReceivables.name,
             created_at: batchInventory.created_at,
             updated_at: batchInventory.updated_at,
             product_name: productsInventory.name,
@@ -1114,6 +1117,9 @@ var init_batchInventoryService = __esm({
             discount: transactionProductJunction.discount,
             discount_per_unit: transactionProductJunction.discount_per_unit
           }).from(batchInventory).leftJoin(productsInventory, eq2(batchInventory.product_id, productsInventory.id)).leftJoin(
+            accountReceivables,
+            eq2(batchInventory.location_account_receivable_id, accountReceivables.id)
+          ).leftJoin(
             transactionProductJunction,
             and2(
               eq2(batchInventory.id, transactionProductJunction.batch_id),
@@ -6662,7 +6668,11 @@ var transactionsService = {
         if (!paymentInvoiceNumber || paymentInvoiceNumber === "") {
           const allPayments = await db.select({ payment_invoice_number: transactions.payment_invoice_number }).from(transactions).where(
             and11(
-              eq12(transactions.type, "pay_able"),
+              inArray5(transactions.type, [
+                "pay_able",
+                "pay_able_client",
+                "advance_purchase_payment"
+              ]),
               sql13`${transactions.payment_invoice_number} IS NOT NULL`,
               sql13`${transactions.payment_invoice_number} != ''`
             )
@@ -6741,10 +6751,11 @@ var transactionsService = {
         if (!paymentInvoiceNumber || paymentInvoiceNumber === "") {
           const allPayments = await db.select({ payment_invoice_number: transactions.payment_invoice_number }).from(transactions).where(
             and11(
-              or12(
-                eq12(transactions.type, "pay_able"),
-                eq12(transactions.type, "pay_able_client")
-              ),
+              inArray5(transactions.type, [
+                "pay_able",
+                "pay_able_client",
+                "advance_purchase_payment"
+              ]),
               sql13`${transactions.payment_invoice_number} IS NOT NULL`,
               sql13`${transactions.payment_invoice_number} != ''`
             )
@@ -6939,6 +6950,37 @@ var transactionsService = {
           updated_at: sql13`now()`
         }).where(eq12(accounts.id, processedTransaction.source_account_id));
         const [newTransaction2] = await db.insert(transactions).values(processedTransaction).returning();
+        const paymentInvoiceNumber = processedTransaction.payment_invoice_number?.trim();
+        let finalPaymentInvoiceNumber = paymentInvoiceNumber;
+        if (!paymentInvoiceNumber || paymentInvoiceNumber === "") {
+          const allPayments = await db.select({ payment_invoice_number: transactions.payment_invoice_number }).from(transactions).where(
+            and11(
+              inArray5(transactions.type, [
+                "pay_able",
+                "pay_able_client",
+                "advance_purchase_payment"
+              ]),
+              sql13`${transactions.payment_invoice_number} IS NOT NULL`,
+              sql13`${transactions.payment_invoice_number} != ''`
+            )
+          );
+          let maxNumber = 0;
+          for (const payment of allPayments) {
+            if (payment.payment_invoice_number) {
+              const match = payment.payment_invoice_number.match(/^PY-0*(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) maxNumber = num;
+              }
+            }
+          }
+          finalPaymentInvoiceNumber = `PY-${(maxNumber + 1).toString().padStart(7, "0")}`;
+          await db.update(transactions).set({
+            payment_invoice_number: finalPaymentInvoiceNumber,
+            updated_at: sql13`now()`
+          }).where(eq12(transactions.id, newTransaction2.id));
+        }
+        newTransaction2.payment_invoice_number = finalPaymentInvoiceNumber || void 0;
         const [accountPayable] = await db.select({
           id: accountPayables.id,
           balance: accountPayables.balance
