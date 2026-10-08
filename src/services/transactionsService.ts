@@ -115,7 +115,23 @@ export const transactionsService = {
       }
 
       if (filters?.stock_destination) {
-        conditions.push(eq(transactions.stock_destination, filters.stock_destination as 'warehouse' | 'client'));
+        // Client-dispatch page: purchases tagged to client, plus return legs
+        // stamped client or clearly tied to a dispatch by description.
+        if (filters.stock_destination === 'client') {
+          conditions.push(
+            or(
+              eq(transactions.stock_destination, 'client'),
+              and(
+                inArray(transactions.type, ['sale_return', 'purchase_return'] as any[]),
+                sql`(${transactions.description} ILIKE ${'%Client dispatch%'} OR ${transactions.description} ILIKE ${'%dispatch%'})`
+              )
+            )!
+          );
+        } else {
+          conditions.push(
+            eq(transactions.stock_destination, filters.stock_destination as 'warehouse' | 'client')
+          );
+        }
       }
 
       if (filters?.purchaser_id) {
@@ -3747,6 +3763,10 @@ export const transactionsService = {
     description?: string | null;
     user_id?: string | null;
     mode_of_payment?: string | null;
+    /** Return logistics freight — same encoding as purchase-to-client */
+    freight_amount?: string | number | null;
+    freight_paid?: boolean | null;
+    freight_source_account_id?: string | null;
     consign_items?: Array<{ batch_id: string; quantity?: string }>;
     sale_return?: {
       source_account_id: string;
@@ -3821,31 +3841,52 @@ export const transactionsService = {
               payload.description ||
               'Client dispatch sale return',
             user_id: payload.user_id || undefined,
+            stock_destination: 'client',
           } as InsertTransaction,
           payload.sale_return.returns,
           tx
         );
+        // Ensure list filter on /dailybook/client-dispatch picks this up
+        await tx
+          .update(transactions)
+          .set({
+            stock_destination: 'client',
+            updated_at: sql`now()`,
+          })
+          .where(eq(transactions.id, saleReturnResult.id));
+        saleReturnResult = { ...saleReturnResult, stock_destination: 'client' } as Transaction;
       }
 
-      // 2) Move affected batches to warehouse (reactivate location; safe before vendor return)
+      // 2) Move only returned quantities to warehouse (leave remainder at client)
       const shouldMoveToWarehouse =
         destination === 'warehouse' ||
         destination === 'vendor' ||
         destination === 'warehouse_then_vendor';
 
+      /** original batch_id → warehouse batch that holds moved qty (for vendor return remap) */
+      const warehouseBatchBySource = new Map<string, string>();
+
       if (shouldMoveToWarehouse) {
-        const batchIds = new Set<string>();
+        const moveQtyByBatch = new Map<string, number>();
+        const addMoveQty = (batchId: string, qty: number) => {
+          if (!(qty > 0)) return;
+          moveQtyByBatch.set(batchId, (moveQtyByBatch.get(batchId) || 0) + qty);
+        };
+
         for (const item of payload.sale_return?.returns || []) {
-          batchIds.add(item.batch_id);
+          addMoveQty(item.batch_id, parseFloat(String(item.quantity || 0)));
         }
         for (const item of consignItems) {
-          batchIds.add(item.batch_id);
+          addMoveQty(item.batch_id, parseFloat(String(item.quantity || 0)));
         }
+        // Vendor-only lines (no sale/consign qty yet) still need stock at warehouse first
         for (const item of payload.purchase_return?.returns || []) {
-          batchIds.add(item.batch_id);
+          if (!moveQtyByBatch.has(item.batch_id)) {
+            addMoveQty(item.batch_id, parseFloat(String(item.quantity || 0)));
+          }
         }
 
-        for (const batchId of batchIds) {
+        for (const [batchId, moveQty] of moveQtyByBatch.entries()) {
           const [batch] = await tx
             .select()
             .from(batchInventory)
@@ -3853,7 +3894,6 @@ export const transactionsService = {
           if (!batch) {
             throw new Error(`Batch ${batchId} not found`);
           }
-          // Ensure consign qty still belongs to this client before moving
           if (
             batch.location === 'at_client' &&
             batch.location_account_receivable_id &&
@@ -3861,9 +3901,15 @@ export const transactionsService = {
           ) {
             throw new Error(`Batch ${batch.batch_number} is not located at the selected client`);
           }
-          if (batch.location !== 'warehouse') {
-            await batchInventoryService.moveBatchToWarehouse(batchId, tx);
-            movedBatchIds.push(batchId);
+
+          const { warehouseBatch } = await batchInventoryService.moveBatchQuantityToWarehouse(
+            batchId,
+            moveQty,
+            tx
+          );
+          warehouseBatchBySource.set(batchId, warehouseBatch.id);
+          if (!movedBatchIds.includes(warehouseBatch.id)) {
+            movedBatchIds.push(warehouseBatch.id);
           }
         }
       }
@@ -3873,6 +3919,11 @@ export const transactionsService = {
         (destination === 'vendor' || destination === 'warehouse_then_vendor') &&
         payload.purchase_return
       ) {
+        const remappedPurchaseReturns = payload.purchase_return.returns.map((item) => ({
+          ...item,
+          batch_id: warehouseBatchBySource.get(item.batch_id) || item.batch_id,
+        }));
+
         purchaseReturnResult = await this.createPurchaseReturnTransaction(
           {
             type: 'purchase_return',
@@ -3887,10 +3938,203 @@ export const transactionsService = {
               payload.description ||
               'Client dispatch vendor return',
             user_id: payload.user_id || undefined,
+            stock_destination: 'client',
+            account_receivable_id: payload.account_receivable_id,
           } as InsertTransaction,
-          payload.purchase_return.returns,
+          remappedPurchaseReturns,
           tx
         );
+        await tx
+          .update(transactions)
+          .set({
+            stock_destination: 'client',
+            account_receivable_id: payload.account_receivable_id,
+            updated_at: sql`now()`,
+          })
+          .where(eq(transactions.id, purchaseReturnResult.id));
+        purchaseReturnResult = {
+          ...purchaseReturnResult,
+          stock_destination: 'client',
+          account_receivable_id: payload.account_receivable_id,
+        } as Transaction;
+      }
+
+      // Consign-only restock to warehouse: no money legs — still write a list row
+      if (
+        !saleReturnResult &&
+        !purchaseReturnResult &&
+        movedBatchIds.length > 0 &&
+        destination === 'warehouse'
+      ) {
+        const processedAudit = await insertWithDefaults('transactions', {
+          type: 'sale_return',
+          account_receivable_id: payload.account_receivable_id,
+          date: payload.date,
+          total_amount: '0.00',
+          paid_amount: '0.00',
+          remaining_payment: '0.00',
+          stock_destination: 'client',
+          mode_of_payment: (payload.mode_of_payment as any) || 'cash',
+          description:
+            payload.description ||
+            `Client dispatch return — restock to warehouse`,
+          user_id: payload.user_id || undefined,
+          freight_amount: '0.00',
+          freight_paid: false,
+        });
+        const [auditTxn] = await tx
+          .insert(transactions)
+          .values(processedAudit)
+          .returning();
+
+        // Same SR_ invoice sequence as createSaleReturnTransaction
+        const allSaleReturns = await tx
+          .select({ sale_invoice_number: transactions.sale_invoice_number })
+          .from(transactions)
+          .where(
+            and(
+              eq(transactions.type, 'sale_return'),
+              sql`${transactions.sale_invoice_number} IS NOT NULL`
+            )
+          );
+        let maxNumber = 0;
+        for (const row of allSaleReturns) {
+          const match = row.sale_invoice_number?.match(/^SR_(\d+)$/);
+          if (match) {
+            const num = parseInt(match[1], 10);
+            if (num > maxNumber) maxNumber = num;
+          }
+        }
+        const srNumber = `SR_${(maxNumber + 1).toString().padStart(7, '0')}`;
+        await tx
+          .update(transactions)
+          .set({ sale_invoice_number: srNumber, updated_at: sql`now()` })
+          .where(eq(transactions.id, auditTxn.id));
+        auditTxn.sale_invoice_number = srNumber;
+
+        saleReturnResult = auditTxn as Transaction;
+      }
+
+      // 4) Return logistics freight (same payer encoding as purchase-to-client)
+      // vendor: AP += freight (we owe vendor); client reimburses → AR += freight
+      // company: cash out from freight_source; client reimburses → AR += freight
+      // client: no books
+      const freightAmount = toNumber(payload.freight_amount);
+      let freightPaidFlag = payload.freight_paid === true;
+      let freightSourceId = (payload.freight_source_account_id as string | null) || null;
+      let freightSummary: {
+        amount: string;
+        freight_paid: boolean;
+        freight_source_account_id: string | null;
+      } | null = null;
+
+      if (freightAmount > 0) {
+        if (freightPaidFlag && freightSourceId) {
+          // company
+        } else if (freightPaidFlag && !freightSourceId) {
+          // client
+          freightSourceId = null;
+        } else {
+          // vendor
+          freightPaidFlag = false;
+          freightSourceId = null;
+        }
+
+        const stampTxnId = saleReturnResult?.id || purchaseReturnResult?.id || null;
+        if (stampTxnId) {
+          await tx
+            .update(transactions)
+            .set({
+              freight_amount: freightAmount.toFixed(2),
+              freight_paid: freightPaidFlag,
+              freight_source_account_id: freightSourceId,
+              updated_at: sql`now()`,
+            })
+            .where(eq(transactions.id, stampTxnId));
+        }
+
+        // Company cash out
+        if (freightPaidFlag && freightSourceId) {
+          const [freightAccount] = await tx
+            .select({ id: accounts.id, balance: accounts.balance })
+            .from(accounts)
+            .where(eq(accounts.id, freightSourceId));
+          if (!freightAccount) {
+            throw new Error('Freight source account not found');
+          }
+          const opening = parseFloat(freightAccount.balance.toString());
+          const closing = opening - freightAmount;
+          if (closing < 0) {
+            throw new Error('Insufficient balance in the freight payment account');
+          }
+          await tx
+            .update(accounts)
+            .set({ balance: closing.toFixed(2), updated_at: sql`now()` })
+            .where(eq(accounts.id, freightSourceId));
+        }
+
+        // Vendor unpaid freight → increase AP
+        if (!freightPaidFlag) {
+          let accountPayableId =
+            (purchaseReturnResult as any)?.account_payable_id || null;
+          if (!accountPayableId) {
+            const sampleBatchId =
+              payload.purchase_return?.returns?.[0]?.batch_id ||
+              payload.sale_return?.returns?.[0]?.batch_id ||
+              consignItems[0]?.batch_id;
+            if (sampleBatchId) {
+              const [batch] = await tx
+                .select({ transaction_id: batchInventory.transaction_id })
+                .from(batchInventory)
+                .where(eq(batchInventory.id, sampleBatchId));
+              if (batch?.transaction_id) {
+                const [purchaseTx] = await tx
+                  .select({ account_payable_id: transactions.account_payable_id })
+                  .from(transactions)
+                  .where(eq(transactions.id, batch.transaction_id));
+                accountPayableId = purchaseTx?.account_payable_id || null;
+              }
+            }
+          }
+          if (!accountPayableId) {
+            throw new Error('Cannot apply vendor return freight: vendor (AP) not found');
+          }
+          const [ap] = await tx
+            .select({ id: accountPayables.id, balance: accountPayables.balance })
+            .from(accountPayables)
+            .where(eq(accountPayables.id, accountPayableId));
+          if (!ap) {
+            throw new Error('Account payable not found for return freight');
+          }
+          const newApBalance = parseFloat(ap.balance.toString()) + freightAmount;
+          await tx
+            .update(accountPayables)
+            .set({ balance: newApBalance.toFixed(2), updated_at: sql`now()` })
+            .where(eq(accountPayables.id, accountPayableId));
+        }
+
+        // Client reimburses return freight when vendor or company paid (same as dispatch)
+        const billFreightToClient = !freightPaidFlag || !!freightSourceId;
+        if (billFreightToClient) {
+          const [ar] = await tx
+            .select({ id: accountReceivables.id, balance: accountReceivables.balance })
+            .from(accountReceivables)
+            .where(eq(accountReceivables.id, payload.account_receivable_id));
+          if (!ar) {
+            throw new Error('Account receivable not found for return freight');
+          }
+          const newArBalance = parseFloat(ar.balance.toString()) + freightAmount;
+          await tx
+            .update(accountReceivables)
+            .set({ balance: newArBalance.toFixed(2), updated_at: sql`now()` })
+            .where(eq(accountReceivables.id, payload.account_receivable_id));
+        }
+
+        freightSummary = {
+          amount: freightAmount.toFixed(2),
+          freight_paid: freightPaidFlag,
+          freight_source_account_id: freightSourceId,
+        };
       }
 
       return {
@@ -3899,6 +4143,7 @@ export const transactionsService = {
         moved_batch_ids: movedBatchIds,
         sale_return: saleReturnResult,
         purchase_return: purchaseReturnResult,
+        freight: freightSummary,
       };
     });
   },

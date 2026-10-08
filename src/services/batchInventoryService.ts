@@ -111,9 +111,17 @@ export const batchInventoryService = {
         })
         .from(batchInventory)
         .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
+        // Only the original purchase line — sale_return / other junctions share batch_id and would duplicate rows
         .leftJoin(
           transactionProductJunction,
-          eq(batchInventory.id, transactionProductJunction.batch_id)
+          and(
+            eq(batchInventory.id, transactionProductJunction.batch_id),
+            or(
+              eq(transactionProductJunction.type, 'purchase'),
+              eq(transactionProductJunction.type, 'advance_purchase_inventory'),
+              sql`${transactionProductJunction.type} IS NULL`
+            )
+          )
         )
         .where(and(...conditions))
         .orderBy(asc(batchInventory.purchase_price_per_unit), asc(batchInventory.purchase_date));
@@ -166,7 +174,17 @@ export const batchInventoryService = {
         .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
         .leftJoin(transactions, eq(batchInventory.transaction_id, transactions.id))
         .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
-        .leftJoin(transactionProductJunction, eq(batchInventory.id, transactionProductJunction.batch_id))
+        .leftJoin(
+          transactionProductJunction,
+          and(
+            eq(batchInventory.id, transactionProductJunction.batch_id),
+            or(
+              eq(transactionProductJunction.type, 'purchase'),
+              eq(transactionProductJunction.type, 'advance_purchase_inventory'),
+              sql`${transactionProductJunction.type} IS NULL`
+            )
+          )
+        )
         .where(
           and(
             eq(batchInventory.product_id, productId),
@@ -423,6 +441,104 @@ export const batchInventoryService = {
       return updated;
     } catch (error) {
       console.error('Error in moveBatchToWarehouse service:', error);
+      throw error;
+    }
+  },
+
+  /**
+   * Move only `quantity` from an at_client batch to warehouse.
+   * Partial returns leave the remainder at the client.
+   * Returns the warehouse batch that holds the moved qty (same id if fully moved).
+   */
+  async moveBatchQuantityToWarehouse(
+    batchId: string,
+    quantity: number,
+    dbClient: any = db
+  ): Promise<{ sourceBatch: BatchInventory; warehouseBatch: BatchInventory }> {
+    try {
+      const qty = parseFloat(String(quantity));
+      if (!(qty > 0)) {
+        throw new Error('Move quantity must be greater than 0');
+      }
+
+      const [batch] = await dbClient
+        .select()
+        .from(batchInventory)
+        .where(eq(batchInventory.id, batchId));
+
+      if (!batch) {
+        throw new Error(`Batch with ID ${batchId} not found`);
+      }
+
+      if (batch.location === 'warehouse') {
+        return { sourceBatch: batch, warehouseBatch: batch };
+      }
+
+      const available = parseFloat(batch.available_quantity.toString());
+      if (qty > available + 0.00001) {
+        throw new Error(
+          `Cannot move ${qty} from batch ${batch.batch_number}; available at client: ${available}`
+        );
+      }
+
+      // Full remaining qty → relocate original batch
+      if (qty >= available - 0.00001) {
+        const warehouseBatch = await this.moveBatchToWarehouse(batchId, dbClient);
+        return { sourceBatch: warehouseBatch, warehouseBatch };
+      }
+
+      // Partial: keep remainder at client, split returned qty to a warehouse batch
+      const remain = available - qty;
+      await dbClient
+        .update(batchInventory)
+        .set({
+          available_quantity: remain.toFixed(2),
+          status: remain > 0 ? ('active' as any) : ('exhausted' as any),
+          updated_at: sql`now()`,
+        })
+        .where(eq(batchInventory.id, batchId));
+
+      const unitPrice = parseFloat(batch.purchase_price_per_unit.toString());
+      let warehouseBatchNumber = `${batch.batch_number}-R`;
+      const existingWithPrefix = await dbClient
+        .select({ batch_number: batchInventory.batch_number })
+        .from(batchInventory)
+        .where(sql`${batchInventory.batch_number} LIKE ${`${batch.batch_number}-R%`}`);
+      if (existingWithPrefix.length > 0) {
+        warehouseBatchNumber = `${batch.batch_number}-R${existingWithPrefix.length + 1}`;
+      }
+
+      const processed = await insertWithDefaults('batch_inventory', {
+        product_id: batch.product_id,
+        batch_number: warehouseBatchNumber,
+        original_quantity: qty.toFixed(2),
+        available_quantity: qty.toFixed(2),
+        purchase_price_per_unit: batch.purchase_price_per_unit,
+        purchase_total_price: (unitPrice * qty).toFixed(2),
+        transaction_id: batch.transaction_id,
+        purchaser_id: batch.purchaser_id || undefined,
+        purchase_date: batch.purchase_date,
+        status: 'active',
+        location: 'warehouse',
+        location_account_receivable_id: null,
+        unit: batch.unit || undefined,
+      });
+
+      const [warehouseBatch] = await dbClient
+        .insert(batchInventory)
+        .values(processed)
+        .returning();
+
+      await this.updateProductQuantityFromBatches(batch.product_id, dbClient);
+
+      const [sourceBatch] = await dbClient
+        .select()
+        .from(batchInventory)
+        .where(eq(batchInventory.id, batchId));
+
+      return { sourceBatch: sourceBatch || batch, warehouseBatch };
+    } catch (error) {
+      console.error('Error in moveBatchQuantityToWarehouse service:', error);
       throw error;
     }
   },

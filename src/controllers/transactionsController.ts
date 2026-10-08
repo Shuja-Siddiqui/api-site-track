@@ -685,6 +685,9 @@ export const transactionsController = {
         description: z.string().optional().nullable(),
         user_id: z.string().optional().nullable(),
         mode_of_payment: z.string().optional().nullable(),
+        freight_amount: z.union([z.string(), z.number()]).optional().nullable(),
+        freight_paid: z.boolean().optional().nullable(),
+        freight_source_account_id: z.string().optional().nullable(),
         consign_items: z
           .array(
             z.object({
