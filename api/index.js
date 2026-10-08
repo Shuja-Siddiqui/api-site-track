@@ -2070,17 +2070,7 @@ var accountsService = {
       }).from(transactions).where(eq(transactions.type, "purchase_return"));
       const totalPurchases = parseFloat(String(purchases[0]?.total || 0));
       const totalPurchaseReturns = parseFloat(String(purchaseReturns[0]?.total || 0));
-      const purchaseFreightInResult = await db.select({
-        total: sql2`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`
-      }).from(transactions).where(
-        and(
-          inArray(transactions.type, ["purchase", "advance_purchase_inventory"]),
-          eq(transactions.freight_paid, false),
-          sql2`COALESCE(${transactions.freight_amount}, 0) > 0`
-        )
-      );
-      const totalPurchaseFreightIn = parseFloat(String(purchaseFreightInResult[0]?.total || 0));
-      const totalInventory = totalPurchases - totalPurchaseReturns + totalPurchaseFreightIn;
+      const totalInventory = totalPurchases - totalPurchaseReturns;
       const payrollExpenses = await db.select({
         total: sql2`COALESCE(SUM(CAST(${transactions.paid_amount} AS NUMERIC)), 0)`
       }).from(transactions).where(eq(transactions.type, "payroll"));
@@ -2103,9 +2093,17 @@ var accountsService = {
         total: sql2`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`
       }).from(transactions).where(
         and(
-          eq(transactions.freight_paid, true),
-          sql2`${transactions.freight_source_account_id} IS NOT NULL`,
-          sql2`COALESCE(${transactions.freight_amount}, 0) > 0`
+          sql2`COALESCE(${transactions.freight_amount}, 0) > 0`,
+          sql2`(
+              (
+                ${transactions.freight_paid} = true
+                AND ${transactions.freight_source_account_id} IS NOT NULL
+              )
+              OR (
+                ${transactions.freight_paid} = false
+                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory')
+              )
+            )`
         )
       );
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
@@ -2169,7 +2167,6 @@ var accountsService = {
           })),
           advanceToSuppliers: advanceToSuppliersList,
           inventory: totalInventory,
-          purchaseFreightIn: totalPurchaseFreightIn,
           payrollExpense: totalPayroll,
           fixedUtilityExpense: totalFixedUtility,
           fixedExpense: totalFixedExpense,
@@ -2203,7 +2200,6 @@ var accountsService = {
         debug: {
           totalPurchases,
           totalPurchaseReturns,
-          totalPurchaseFreightIn,
           totalSales,
           totalSaleReturns,
           netSales,
@@ -2215,7 +2211,6 @@ var accountsService = {
               arPositive: totalARPositive,
               advanceToSuppliers: totalAdvanceToSuppliers,
               inventory: totalInventory,
-              purchaseFreightIn: totalPurchaseFreightIn,
               payroll: totalPayroll,
               fixedUtility: totalFixedUtility,
               fixedExpense: totalFixedExpense,
@@ -8064,9 +8059,17 @@ var transactionsService = {
         totalAmount: sql13`COALESCE(SUM(${transactions.freight_amount}), 0)`
       }).from(transactions).where(
         and11(
-          eq12(transactions.freight_paid, true),
-          sql13`${transactions.freight_source_account_id} IS NOT NULL`,
-          sql13`COALESCE(${transactions.freight_amount}, 0) > 0`
+          sql13`COALESCE(${transactions.freight_amount}, 0) > 0`,
+          sql13`(
+              (
+                ${transactions.freight_paid} = true
+                AND ${transactions.freight_source_account_id} IS NOT NULL
+              )
+              OR (
+                ${transactions.freight_paid} = false
+                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory')
+              )
+            )`
         )
       );
       return {

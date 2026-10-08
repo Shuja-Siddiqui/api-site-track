@@ -3153,8 +3153,10 @@ export const transactionsService = {
         .groupBy(transactions.mode_of_payment)
         .orderBy(desc(count()));
 
-      // Freight paid from company cash/bank (has freight_source_account_id).
-      // Excludes client-paid freight (freight_paid=true with no source).
+      // Freight Paid (dashboard card + trial balance):
+      // 1) Company-direct: freight_paid=true AND freight_source_account_id set
+      // 2) Vendor on bill: purchase freight_paid=false (we reimburse via AP)
+      // Excludes client-paid (freight_paid=true, no source).
       const [freightPaidResult] = await db
         .select({
           count: count(),
@@ -3163,9 +3165,17 @@ export const transactionsService = {
         .from(transactions)
         .where(
           and(
-            eq(transactions.freight_paid, true),
-            sql`${transactions.freight_source_account_id} IS NOT NULL`,
-            sql`COALESCE(${transactions.freight_amount}, 0) > 0`
+            sql`COALESCE(${transactions.freight_amount}, 0) > 0`,
+            sql`(
+              (
+                ${transactions.freight_paid} = true
+                AND ${transactions.freight_source_account_id} IS NOT NULL
+              )
+              OR (
+                ${transactions.freight_paid} = false
+                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory')
+              )
+            )`
           )
         );
 

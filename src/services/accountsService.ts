@@ -489,24 +489,9 @@ export const accountsService = {
       const totalPurchases = parseFloat(String(purchases[0]?.total || 0));
       const totalPurchaseReturns = parseFloat(String(purchaseReturns[0]?.total || 0));
 
-      // Vendor freight-in (freight_paid=false) sits in AP / is paid via AP — capitalize into inventory.
-      // Company-paid freight is shown separately as Freight Paid (same figure as dashboard card).
-      const purchaseFreightInResult = await db
-        .select({
-          total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
-        })
-        .from(transactions)
-        .where(
-          and(
-            inArray(transactions.type, ['purchase', 'advance_purchase_inventory']),
-            eq(transactions.freight_paid, false),
-            sql`COALESCE(${transactions.freight_amount}, 0) > 0`
-          )
-        );
-      const totalPurchaseFreightIn = parseFloat(String(purchaseFreightInResult[0]?.total || 0));
-
-      // Inventory = Purchases - Purchase Returns + vendor freight-in
-      const totalInventory = totalPurchases - totalPurchaseReturns + totalPurchaseFreightIn;
+      // Inventory = goods only (purchases − returns). Vendor freight on the bill
+      // is counted under Freight Paid (same as dashboard), not capitalized here.
+      const totalInventory = totalPurchases - totalPurchaseReturns;
 
       // 5. Expenses - DEBIT (Operating Expenses)
       // Calculate each expense type separately
@@ -552,8 +537,8 @@ export const accountsService = {
         .from(transactions)
         .where(eq(transactions.type, 'lost_and_damage'));
 
-      // Same definition as dashboard Freight Paid card (/api/transactions/stats → freightPaidTotal):
-      // company cash/bank freight (freight_paid=true AND freight_source_account_id set).
+      // Same definition as dashboard Freight Paid (/api/transactions/stats → freightPaidTotal):
+      // company-direct OR vendor freight on purchase bill (freight_paid=false).
       const freightPaidResult = await db
         .select({
           total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
@@ -561,9 +546,17 @@ export const accountsService = {
         .from(transactions)
         .where(
           and(
-            eq(transactions.freight_paid, true),
-            sql`${transactions.freight_source_account_id} IS NOT NULL`,
-            sql`COALESCE(${transactions.freight_amount}, 0) > 0`
+            sql`COALESCE(${transactions.freight_amount}, 0) > 0`,
+            sql`(
+              (
+                ${transactions.freight_paid} = true
+                AND ${transactions.freight_source_account_id} IS NOT NULL
+              )
+              OR (
+                ${transactions.freight_paid} = false
+                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory')
+              )
+            )`
           )
         );
 
@@ -676,7 +669,6 @@ export const accountsService = {
           })),
           advanceToSuppliers: advanceToSuppliersList,
           inventory: totalInventory,
-          purchaseFreightIn: totalPurchaseFreightIn,
           payrollExpense: totalPayroll,
           fixedUtilityExpense: totalFixedUtility,
           fixedExpense: totalFixedExpense,
@@ -708,7 +700,6 @@ export const accountsService = {
         debug: {
           totalPurchases,
           totalPurchaseReturns,
-          totalPurchaseFreightIn,
           totalSales,
           totalSaleReturns,
           netSales,
@@ -720,7 +711,6 @@ export const accountsService = {
               arPositive: totalARPositive,
               advanceToSuppliers: totalAdvanceToSuppliers,
               inventory: totalInventory,
-              purchaseFreightIn: totalPurchaseFreightIn,
               payroll: totalPayroll,
               fixedUtility: totalFixedUtility,
               fixedExpense: totalFixedExpense,
