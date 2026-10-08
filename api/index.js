@@ -8166,6 +8166,33 @@ var transactionsService = {
         processedTransaction.opening_balance = currentDestBalance.toString();
         processedTransaction.closing_balance = newDestBalance.toString();
         const [newTransaction] = await tx.insert(transactions).values(processedTransaction).returning();
+        const purchaseReturnInvoiceNumber = processedTransaction.purchase_invoice_number?.trim();
+        let finalPurchaseReturnInvoiceNumber = purchaseReturnInvoiceNumber;
+        if (!purchaseReturnInvoiceNumber || purchaseReturnInvoiceNumber === "") {
+          const allPurchaseReturns = await tx.select({ purchase_invoice_number: transactions.purchase_invoice_number }).from(transactions).where(
+            and11(
+              eq12(transactions.type, "purchase_return"),
+              sql13`${transactions.purchase_invoice_number} IS NOT NULL`,
+              sql13`${transactions.purchase_invoice_number} != ''`
+            )
+          );
+          let maxNumber = 0;
+          for (const row of allPurchaseReturns) {
+            if (row.purchase_invoice_number) {
+              const match = row.purchase_invoice_number.match(/^PR_(\d+)$/);
+              if (match) {
+                const num = parseInt(match[1], 10);
+                if (num > maxNumber) maxNumber = num;
+              }
+            }
+          }
+          finalPurchaseReturnInvoiceNumber = `PR_${(maxNumber + 1).toString().padStart(7, "0")}`;
+          await tx.update(transactions).set({
+            purchase_invoice_number: finalPurchaseReturnInvoiceNumber,
+            updated_at: sql13`now()`
+          }).where(eq12(transactions.id, newTransaction.id));
+          newTransaction.purchase_invoice_number = finalPurchaseReturnInvoiceNumber;
+        }
         let accountPayableId = null;
         const productJunctions = [];
         const notesParts = [];
