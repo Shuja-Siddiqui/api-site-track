@@ -3616,9 +3616,8 @@ export const transactionsService = {
             throw new Error(`Product with ID ${batch.product_id} not found`);
           }
 
-          // Get current product quantity
+          // Get current product quantity (warehouse on-hand only)
           const currentProductQty = parseFloat(product.quantity.toString());
-          const newProductQty = currentProductQty + returnQty; // INCREASE for sale return
 
           // Get current batch available quantity
           const currentBatchQty = parseFloat(batch.available_quantity.toString());
@@ -3626,6 +3625,27 @@ export const transactionsService = {
 
           // Increase batch quantity (items coming back)
           await batchInventoryService.increaseBatchQuantity(returnItem.batch_id, returnQty, tx);
+
+          // Client-dispatch sold stock lives at_client. A normal sale return means
+          // goods came back to the company — move returned qty to warehouse so
+          // products_inventory.quantity (warehouse sum) updates. Warehouse batches
+          // are a no-op inside moveBatchQuantityToWarehouse.
+          const batchLocation = (batch as any).location || 'warehouse';
+          if (batchLocation === 'at_client') {
+            await batchInventoryService.moveBatchQuantityToWarehouse(
+              returnItem.batch_id,
+              returnQty,
+              tx
+            );
+          }
+
+          const [productAfterReturn] = await tx
+            .select({ quantity: productsInventory.quantity })
+            .from(productsInventory)
+            .where(eq(productsInventory.id, batch.product_id));
+          const newProductQty = parseFloat(
+            productAfterReturn?.quantity?.toString() || String(currentProductQty + returnQty)
+          );
 
           // Create product junction with POSITIVE quantity (showing addition back to inventory)
           const junctionData = {

@@ -8290,10 +8290,21 @@ ${transactionData.description}` : baseNote;
             throw new Error(`Product with ID ${batch.product_id} not found`);
           }
           const currentProductQty = parseFloat(product.quantity.toString());
-          const newProductQty = currentProductQty + returnQty;
           const currentBatchQty = parseFloat(batch.available_quantity.toString());
           const newBatchQty = currentBatchQty + returnQty;
           await batchInventoryService2.increaseBatchQuantity(returnItem.batch_id, returnQty, tx);
+          const batchLocation = batch.location || "warehouse";
+          if (batchLocation === "at_client") {
+            await batchInventoryService2.moveBatchQuantityToWarehouse(
+              returnItem.batch_id,
+              returnQty,
+              tx
+            );
+          }
+          const [productAfterReturn] = await tx.select({ quantity: productsInventory.quantity }).from(productsInventory).where(eq12(productsInventory.id, batch.product_id));
+          const newProductQty = parseFloat(
+            productAfterReturn?.quantity?.toString() || String(currentProductQty + returnQty)
+          );
           const junctionData = {
             transaction_id: newTransaction.id,
             product_id: batch.product_id,
