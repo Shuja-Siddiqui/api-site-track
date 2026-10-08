@@ -7473,6 +7473,11 @@ var transactionsService = {
           // CRITICAL: Preserve destination_account_id
           freight_source_account_id: freightSourceAccountId
         });
+        if (advancePayment > 0 && !destinationAccountId) {
+          throw new Error(
+            "Receiving account (destination) is required when sale paid amount is greater than 0"
+          );
+        }
         let currentBalance = 0;
         let newBalance = 0;
         let freightAccountOpening = 0;

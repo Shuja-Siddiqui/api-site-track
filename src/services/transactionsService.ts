@@ -2235,7 +2235,13 @@ export const transactionsService = {
           freight_source_account_id: freightSourceAccountId,
         });
         
-        // Only fetch and update account if advance payment > 0 AND destination_account_id is provided
+        // Money received on a sale must land in a cash/bank account
+        if (advancePayment > 0 && !destinationAccountId) {
+          throw new Error(
+            'Receiving account (destination) is required when sale paid amount is greater than 0'
+          );
+        }
+
         let currentBalance = 0;
         let newBalance = 0;
         let freightAccountOpening = 0;
