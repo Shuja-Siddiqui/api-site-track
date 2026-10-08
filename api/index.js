@@ -2070,7 +2070,17 @@ var accountsService = {
       }).from(transactions).where(eq(transactions.type, "purchase_return"));
       const totalPurchases = parseFloat(String(purchases[0]?.total || 0));
       const totalPurchaseReturns = parseFloat(String(purchaseReturns[0]?.total || 0));
-      const totalInventory = totalPurchases - totalPurchaseReturns;
+      const purchaseFreightInResult = await db.select({
+        total: sql2`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`
+      }).from(transactions).where(
+        and(
+          inArray(transactions.type, ["purchase", "advance_purchase_inventory"]),
+          eq(transactions.freight_paid, false),
+          sql2`COALESCE(${transactions.freight_amount}, 0) > 0`
+        )
+      );
+      const totalPurchaseFreightIn = parseFloat(String(purchaseFreightInResult[0]?.total || 0));
+      const totalInventory = totalPurchases - totalPurchaseReturns + totalPurchaseFreightIn;
       const payrollExpenses = await db.select({
         total: sql2`COALESCE(SUM(CAST(${transactions.paid_amount} AS NUMERIC)), 0)`
       }).from(transactions).where(eq(transactions.type, "payroll"));
@@ -2089,13 +2099,23 @@ var accountsService = {
       const lostAndDamageExpenses = await db.select({
         total: sql2`COALESCE(SUM(CAST(${transactions.paid_amount} AS NUMERIC)), 0)`
       }).from(transactions).where(eq(transactions.type, "lost_and_damage"));
+      const freightPaidResult = await db.select({
+        total: sql2`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`
+      }).from(transactions).where(
+        and(
+          eq(transactions.freight_paid, true),
+          sql2`${transactions.freight_source_account_id} IS NOT NULL`,
+          sql2`COALESCE(${transactions.freight_amount}, 0) > 0`
+        )
+      );
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
       const totalFixedUtility = parseFloat(String(fixedUtilityExpenses[0]?.total || 0));
       const totalFixedExpense = parseFloat(String(fixedExpenseExpenses[0]?.total || 0));
       const totalMiscellaneous = parseFloat(String(miscellaneousExpenses[0]?.total || 0));
       const totalOtherExpense = parseFloat(String(otherExpenses[0]?.total || 0));
       const totalLostAndDamage = parseFloat(String(lostAndDamageExpenses[0]?.total || 0));
-      const totalExpenses = totalPayroll + totalFixedUtility + totalFixedExpense + totalMiscellaneous + totalOtherExpense + totalLostAndDamage;
+      const totalFreightPaid = parseFloat(String(freightPaidResult[0]?.total || 0));
+      const totalExpenses = totalPayroll + totalFixedUtility + totalFixedExpense + totalMiscellaneous + totalOtherExpense + totalLostAndDamage + totalFreightPaid;
       const accountPayablesPositive = await db.select({
         id: accountPayables.id,
         name: accountPayables.name,
@@ -2149,12 +2169,16 @@ var accountsService = {
           })),
           advanceToSuppliers: advanceToSuppliersList,
           inventory: totalInventory,
+          purchaseFreightIn: totalPurchaseFreightIn,
           payrollExpense: totalPayroll,
           fixedUtilityExpense: totalFixedUtility,
           fixedExpense: totalFixedExpense,
           miscellaneousExpense: totalMiscellaneous,
           otherExpense: totalOtherExpense,
           lostAndDamageExpense: totalLostAndDamage,
+          freightPaid: totalFreightPaid,
+          freightExpense: totalFreightPaid,
+          // alias — same as dashboard Freight Paid
           expenses: totalExpenses,
           // Total for backward compatibility
           total: totalDebit
@@ -2179,22 +2203,26 @@ var accountsService = {
         debug: {
           totalPurchases,
           totalPurchaseReturns,
+          totalPurchaseFreightIn,
           totalSales,
           totalSaleReturns,
           netSales,
           totalExpenses,
+          totalFreightPaid,
           breakdown: {
             debitComponents: {
               bankCash: totalBankCashDebit,
               arPositive: totalARPositive,
               advanceToSuppliers: totalAdvanceToSuppliers,
               inventory: totalInventory,
+              purchaseFreightIn: totalPurchaseFreightIn,
               payroll: totalPayroll,
               fixedUtility: totalFixedUtility,
               fixedExpense: totalFixedExpense,
               miscellaneous: totalMiscellaneous,
               otherExpense: totalOtherExpense,
               lostAndDamage: totalLostAndDamage,
+              freightPaid: totalFreightPaid,
               totalExpenses
             },
             creditComponents: {
@@ -8037,6 +8065,7 @@ var transactionsService = {
       }).from(transactions).where(
         and11(
           eq12(transactions.freight_paid, true),
+          sql13`${transactions.freight_source_account_id} IS NOT NULL`,
           sql13`COALESCE(${transactions.freight_amount}, 0) > 0`
         )
       );

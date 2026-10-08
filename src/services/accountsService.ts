@@ -488,9 +488,25 @@ export const accountsService = {
 
       const totalPurchases = parseFloat(String(purchases[0]?.total || 0));
       const totalPurchaseReturns = parseFloat(String(purchaseReturns[0]?.total || 0));
-      
-      // Inventory = Purchases - Purchase Returns (matching user's calculation method)
-      const totalInventory = totalPurchases - totalPurchaseReturns;
+
+      // Vendor freight-in (freight_paid=false) sits in AP / is paid via AP — capitalize into inventory.
+      // Company-paid freight is shown separately as Freight Paid (same figure as dashboard card).
+      const purchaseFreightInResult = await db
+        .select({
+          total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            inArray(transactions.type, ['purchase', 'advance_purchase_inventory']),
+            eq(transactions.freight_paid, false),
+            sql`COALESCE(${transactions.freight_amount}, 0) > 0`
+          )
+        );
+      const totalPurchaseFreightIn = parseFloat(String(purchaseFreightInResult[0]?.total || 0));
+
+      // Inventory = Purchases - Purchase Returns + vendor freight-in
+      const totalInventory = totalPurchases - totalPurchaseReturns + totalPurchaseFreightIn;
 
       // 5. Expenses - DEBIT (Operating Expenses)
       // Calculate each expense type separately
@@ -536,14 +552,37 @@ export const accountsService = {
         .from(transactions)
         .where(eq(transactions.type, 'lost_and_damage'));
 
+      // Same definition as dashboard Freight Paid card (/api/transactions/stats → freightPaidTotal):
+      // company cash/bank freight (freight_paid=true AND freight_source_account_id set).
+      const freightPaidResult = await db
+        .select({
+          total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.freight_paid, true),
+            sql`${transactions.freight_source_account_id} IS NOT NULL`,
+            sql`COALESCE(${transactions.freight_amount}, 0) > 0`
+          )
+        );
+
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
       const totalFixedUtility = parseFloat(String(fixedUtilityExpenses[0]?.total || 0));
       const totalFixedExpense = parseFloat(String(fixedExpenseExpenses[0]?.total || 0));
       const totalMiscellaneous = parseFloat(String(miscellaneousExpenses[0]?.total || 0));
       const totalOtherExpense = parseFloat(String(otherExpenses[0]?.total || 0));
       const totalLostAndDamage = parseFloat(String(lostAndDamageExpenses[0]?.total || 0));
+      const totalFreightPaid = parseFloat(String(freightPaidResult[0]?.total || 0));
       
-      const totalExpenses = totalPayroll + totalFixedUtility + totalFixedExpense + totalMiscellaneous + totalOtherExpense + totalLostAndDamage;
+      const totalExpenses =
+        totalPayroll +
+        totalFixedUtility +
+        totalFixedExpense +
+        totalMiscellaneous +
+        totalOtherExpense +
+        totalLostAndDamage +
+        totalFreightPaid;
 
       // CREDIT SIDE - Liabilities, Equity, and Revenue
 
@@ -637,12 +676,15 @@ export const accountsService = {
           })),
           advanceToSuppliers: advanceToSuppliersList,
           inventory: totalInventory,
+          purchaseFreightIn: totalPurchaseFreightIn,
           payrollExpense: totalPayroll,
           fixedUtilityExpense: totalFixedUtility,
           fixedExpense: totalFixedExpense,
           miscellaneousExpense: totalMiscellaneous,
           otherExpense: totalOtherExpense,
           lostAndDamageExpense: totalLostAndDamage,
+          freightPaid: totalFreightPaid,
+          freightExpense: totalFreightPaid, // alias — same as dashboard Freight Paid
           expenses: totalExpenses, // Total for backward compatibility
           total: totalDebit,
         },
@@ -666,22 +708,26 @@ export const accountsService = {
         debug: {
           totalPurchases,
           totalPurchaseReturns,
+          totalPurchaseFreightIn,
           totalSales,
           totalSaleReturns,
           netSales,
           totalExpenses,
+          totalFreightPaid,
           breakdown: {
             debitComponents: {
               bankCash: totalBankCashDebit,
               arPositive: totalARPositive,
               advanceToSuppliers: totalAdvanceToSuppliers,
               inventory: totalInventory,
+              purchaseFreightIn: totalPurchaseFreightIn,
               payroll: totalPayroll,
               fixedUtility: totalFixedUtility,
               fixedExpense: totalFixedExpense,
               miscellaneous: totalMiscellaneous,
               otherExpense: totalOtherExpense,
               lostAndDamage: totalLostAndDamage,
+              freightPaid: totalFreightPaid,
               totalExpenses: totalExpenses,
             },
             creditComponents: {

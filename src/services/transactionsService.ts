@@ -3153,7 +3153,8 @@ export const transactionsService = {
         .groupBy(transactions.mode_of_payment)
         .orderBy(desc(count()));
 
-      // Freight that was paid from cash/bank (freight_paid = true)
+      // Freight paid from company cash/bank (has freight_source_account_id).
+      // Excludes client-paid freight (freight_paid=true with no source).
       const [freightPaidResult] = await db
         .select({
           count: count(),
@@ -3163,6 +3164,7 @@ export const transactionsService = {
         .where(
           and(
             eq(transactions.freight_paid, true),
+            sql`${transactions.freight_source_account_id} IS NOT NULL`,
             sql`COALESCE(${transactions.freight_amount}, 0) > 0`
           )
         );
