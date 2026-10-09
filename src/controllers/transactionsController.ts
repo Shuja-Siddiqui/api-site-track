@@ -688,6 +688,29 @@ export const transactionsController = {
         freight_amount: z.union([z.string(), z.number()]).optional().nullable(),
         freight_paid: z.boolean().optional().nullable(),
         freight_source_account_id: z.string().optional().nullable(),
+        absorb_freight_as_loss: z.boolean().optional().nullable(),
+        outbound_freight: z
+          .object({
+            amount: z.union([z.string(), z.number()]),
+            company: z.union([z.string(), z.number()]),
+            client: z.union([z.string(), z.number()]),
+            vendor: z.union([z.string(), z.number()]),
+            company_pay: z.enum(['bank', 'ap']).optional().nullable(),
+            source_account_id: z.string().optional().nullable(),
+          })
+          .optional()
+          .nullable(),
+        return_freight: z
+          .object({
+            amount: z.union([z.string(), z.number()]),
+            company: z.union([z.string(), z.number()]),
+            client: z.union([z.string(), z.number()]),
+            vendor: z.union([z.string(), z.number()]),
+            company_pay: z.enum(['bank', 'ap']).optional().nullable(),
+            source_account_id: z.string().optional().nullable(),
+          })
+          .optional()
+          .nullable(),
         consign_items: z
           .array(
             z.object({
@@ -739,6 +762,43 @@ export const transactionsController = {
               .min(1),
           })
           .optional(),
+      }).superRefine((data, ctx) => {
+        const checkFreight = (
+          leg: typeof data.outbound_freight,
+          path: 'outbound_freight' | 'return_freight'
+        ) => {
+          if (!leg) return;
+          const amount = parseFloat(String(leg.amount ?? 0)) || 0;
+          if (!(amount > 0)) return;
+          const company = parseFloat(String(leg.company ?? 0)) || 0;
+          const client = parseFloat(String(leg.client ?? 0)) || 0;
+          const vendor = parseFloat(String(leg.vendor ?? 0)) || 0;
+          if (Math.abs(company + client + vendor - amount) > 0.02) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [path],
+              message: `${path}: company+client+vendor must equal amount`,
+            });
+          }
+          if (company > 0.00001 && (leg.company_pay === 'bank' || !leg.company_pay) && !leg.source_account_id) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [path, 'source_account_id'],
+              message: `${path}: source_account_id required when company pays from bank`,
+            });
+          }
+        };
+        checkFreight(data.outbound_freight, 'outbound_freight');
+        checkFreight(data.return_freight, 'return_freight');
+        if (data.destination === 'vendor' && data.sale_return) {
+          if (!data.sale_return.returns?.length) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['sale_return', 'returns'],
+              message: 'At least one sold line with qty > 0 is required',
+            });
+          }
+        }
       });
 
       const validated = bodySchema.parse(req.body);
