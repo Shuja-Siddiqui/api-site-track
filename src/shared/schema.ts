@@ -39,7 +39,10 @@ export const transactionTypeEnum = pgEnum("transaction_type", [
   "payroll",
   "fixed_utility",
   "fixed_expense",
-  "miscellaneous"
+  "miscellaneous",
+  "dispatch_freight_settlement",
+  "dispatch_outbound_freight_settlement",
+  "dispatch_return_freight_settlement"
 ]);
 export const modeOfPaymentEnum = pgEnum("mode_of_payment", ["check", "cash", "bank_transfer", "pay_order"]);
 export const payableStatusEnum = pgEnum("payable_status", ["pending", "partial_pending", "paid"]);

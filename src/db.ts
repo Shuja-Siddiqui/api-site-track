@@ -38,6 +38,10 @@ export const pool = new Pool({
     rejectUnauthorized: false // This allows self-signed or expired certificates
   }
 });
+// Idle clients dropped by Supabase/network must not kill the process.
+pool.on('error', (err) => {
+  console.error('Unexpected idle DB client error (pool will replace client):', err.message);
+});
 export const db = drizzle({ client: pool, schema });
 
 // Database configuration for handling defaults

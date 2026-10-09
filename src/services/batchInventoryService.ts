@@ -615,6 +615,8 @@ export const batchInventoryService = {
           sale_date: transactions.date,
           account_payable_id: purchaseTx.account_payable_id,
           purchase_invoice_number: purchaseTx.purchase_invoice_number,
+          purchase_freight_amount: purchaseTx.freight_amount,
+          sale_freight_amount: transactions.freight_amount,
           vendor_id: accountPayables.id,
           vendor_name: accountPayables.name,
           vendor_number: accountPayables.number,
@@ -644,6 +646,29 @@ export const batchInventoryService = {
         )
         .orderBy(desc(transactions.date));
 
+      // Purchase total qty for outbound freight-per-unit defaults
+      const purchaseIds = Array.from(
+        new Set(
+          soldLines
+            .map((l) => l.purchase_transaction_id)
+            .filter((id): id is string => !!id)
+        )
+      );
+      const purchaseQtyMap = new Map<string, number>();
+      if (purchaseIds.length > 0) {
+        const qtyRows = await db
+          .select({
+            transaction_id: transactionProductJunction.transaction_id,
+            total_qty: sql<number>`COALESCE(SUM(${transactionProductJunction.quantity}::numeric), 0)`,
+          })
+          .from(transactionProductJunction)
+          .where(inArray(transactionProductJunction.transaction_id, purchaseIds))
+          .groupBy(transactionProductJunction.transaction_id);
+        for (const row of qtyRows) {
+          purchaseQtyMap.set(row.transaction_id, Number(row.total_qty) || 0);
+        }
+      }
+
       // Subtract prior sale_return qty per sale junction (batch + sale tx)
       const soldWithRemaining = [];
       for (const line of soldLines) {
@@ -665,10 +690,18 @@ export const batchInventoryService = {
         const returnedQty = parseFloat(String(priorReturns[0]?.returned || 0));
         const remaining = Math.max(0, soldQty - returnedQty);
         if (remaining <= 0) continue;
+        const purchaseQty = line.purchase_transaction_id
+          ? purchaseQtyMap.get(line.purchase_transaction_id) || 0
+          : 0;
+        const purchaseFreight = parseFloat(String(line.purchase_freight_amount || 0)) || 0;
+        const freightPerUnit =
+          purchaseFreight > 0 && purchaseQty > 0 ? purchaseFreight / purchaseQty : 0;
         soldWithRemaining.push({
           ...line,
           quantity_sold: soldQty.toFixed(2),
           quantity_returnable: remaining.toFixed(2),
+          purchase_total_quantity: purchaseQty.toFixed(2),
+          outbound_freight_per_unit: freightPerUnit.toFixed(4),
         });
       }
 

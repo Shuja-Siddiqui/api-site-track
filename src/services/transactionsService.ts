@@ -3909,7 +3909,7 @@ export const transactionsService = {
 
   /**
    * Client-dispatch return orchestrator:
-   * optional sale reverse → move batches to warehouse → optional purchase return.
+   * sold → vendor: sale return FIRST → move → purchase return → freight settlements.
    */
   async createClientDispatchReturn(payload: {
     account_receivable_id: string;
@@ -3918,10 +3918,29 @@ export const transactionsService = {
     description?: string | null;
     user_id?: string | null;
     mode_of_payment?: string | null;
-    /** Return logistics freight — same encoding as purchase-to-client */
+    /** @deprecated legacy single freight — ignored when outbound_freight/return_freight present */
     freight_amount?: string | number | null;
     freight_paid?: boolean | null;
     freight_source_account_id?: string | null;
+    absorb_freight_as_loss?: boolean | null;
+    /** Dispute splits for original outbound freight (sold→vendor) */
+    outbound_freight?: {
+      amount: string | number;
+      company: string | number;
+      client: string | number;
+      vendor: string | number;
+      company_pay?: 'bank' | 'ap' | null;
+      source_account_id?: string | null;
+    } | null;
+    /** Dispute splits for return-trip freight */
+    return_freight?: {
+      amount: string | number;
+      company: string | number;
+      client: string | number;
+      vendor: string | number;
+      company_pay?: 'bank' | 'ap' | null;
+      source_account_id?: string | null;
+    } | null;
     consign_items?: Array<{ batch_id: string; quantity?: string }>;
     sale_return?: {
       source_account_id: string;
@@ -4001,7 +4020,8 @@ export const transactionsService = {
           payload.sale_return.returns,
           tx
         );
-        // Ensure list filter on /dailybook/client-dispatch picks this up
+        // Goods P/L same as standalone sale return:
+        // (purchase_price − return_price) × qty — already set by createSaleReturnTransaction
         await tx
           .update(transactions)
           .set({
@@ -4170,126 +4190,232 @@ export const transactionsService = {
         saleReturnResult = auditTxn as Transaction;
       }
 
-      // 4) Return logistics freight (same payer encoding as purchase-to-client)
-      // vendor: AP += freight (we owe vendor); client reimburses → AR += freight
-      // company: cash out from freight_source; client reimburses → AR += freight
-      // client: no books
-      const freightAmount = toNumber(payload.freight_amount);
-      let freightPaidFlag = payload.freight_paid === true;
-      let freightSourceId = (payload.freight_source_account_id as string | null) || null;
-      let freightSummary: {
-        amount: string;
-        freight_paid: boolean;
-        freight_source_account_id: string | null;
-      } | null = null;
+      // 4) Freight settlements (sold → vendor): new transactions dated return day
+      type FreightSplit = {
+        amount: number;
+        company: number;
+        client: number;
+        vendor: number;
+        company_pay: 'bank' | 'ap';
+        source_account_id: string | null;
+      };
 
-      if (freightAmount > 0) {
-        if (freightPaidFlag && freightSourceId) {
-          // company
-        } else if (freightPaidFlag && !freightSourceId) {
-          // client
-          freightSourceId = null;
+      const parseFreightSplit = (
+        raw: typeof payload.outbound_freight | typeof payload.return_freight,
+        label: string
+      ): FreightSplit | null => {
+        if (!raw) return null;
+        const amount = toNumber(raw.amount);
+        if (!(amount > 0)) return null;
+        const company = toNumber(raw.company);
+        const client = toNumber(raw.client);
+        const vendor = toNumber(raw.vendor);
+        const sum = company + client + vendor;
+        if (Math.abs(sum - amount) > 0.02) {
+          throw new Error(
+            `${label}: company+client+vendor (${sum.toFixed(2)}) must equal amount (${amount.toFixed(2)})`
+          );
+        }
+        const company_pay = raw.company_pay === 'ap' ? 'ap' : 'bank';
+        const source_account_id =
+          (raw.source_account_id as string | null | undefined) || null;
+        if (company > 0.00001 && company_pay === 'bank' && !source_account_id) {
+          throw new Error(`${label}: select bank/cash account for company share`);
+        }
+        return { amount, company, client, vendor, company_pay, source_account_id };
+      };
+
+      const resolveVendorApId = async (): Promise<string | null> => {
+        let accountPayableId =
+          (purchaseReturnResult as any)?.account_payable_id || null;
+        if (accountPayableId) return accountPayableId;
+        const sampleBatchId =
+          payload.purchase_return?.returns?.[0]?.batch_id ||
+          payload.sale_return?.returns?.[0]?.batch_id ||
+          consignItems[0]?.batch_id;
+        if (!sampleBatchId) return null;
+        const [batch] = await tx
+          .select({ transaction_id: batchInventory.transaction_id })
+          .from(batchInventory)
+          .where(eq(batchInventory.id, sampleBatchId));
+        if (!batch?.transaction_id) return null;
+        const [purchaseTxRow] = await tx
+          .select({ account_payable_id: transactions.account_payable_id })
+          .from(transactions)
+          .where(eq(transactions.id, batch.transaction_id));
+        return purchaseTxRow?.account_payable_id || null;
+      };
+
+      const postFreightSettlement = async (
+        kind: 'outbound' | 'return',
+        split: FreightSplit,
+        accountPayableId: string | null
+      ): Promise<Transaction> => {
+        if (
+          !accountPayableId &&
+          (kind === 'outbound' ||
+            split.vendor > 0.00001 ||
+            (split.company > 0.00001 && split.company_pay === 'ap'))
+        ) {
+          throw new Error(`Cannot post ${kind} freight settlement: vendor (AP) not found`);
+        }
+
+        let bankDelta = 0;
+        let apDelta = 0;
+        let arDelta = 0;
+        const companyOnAp =
+          split.company > 0.00001 && split.company_pay === 'ap';
+        if (split.company > 0.00001 && split.company_pay === 'bank') {
+          bankDelta -= split.company;
+        }
+
+        if (kind === 'outbound') {
+          // Clear form outbound from AR/AP (was billed on sale/purchase freight),
+          // then keep only residual party shares that stay on each book.
+          // AP: −clear + company_on_bill (vendor/client portions leave AP via clear).
+          // AR: −clear + client share.
+          apDelta = (companyOnAp ? split.company : 0) - split.amount;
+          arDelta = split.client - split.amount;
         } else {
-          // vendor
-          freightPaidFlag = false;
-          freightSourceId = null;
+          // Return freight is new — no clear of original purchase freight.
+          if (companyOnAp) apDelta += split.company;
+          if (split.vendor > 0.00001) apDelta -= split.vendor;
+          if (split.client > 0.00001) arDelta += split.client;
         }
 
-        const stampTxnId = saleReturnResult?.id || purchaseReturnResult?.id || null;
-        if (stampTxnId) {
-          await tx
-            .update(transactions)
-            .set({
-              freight_amount: freightAmount.toFixed(2),
-              freight_paid: freightPaidFlag,
-              freight_source_account_id: freightSourceId,
-              updated_at: sql`now()`,
-            })
-            .where(eq(transactions.id, stampTxnId));
-        }
-
-        // Company cash out
-        if (freightPaidFlag && freightSourceId) {
-          const [freightAccount] = await tx
+        let opening = 0;
+        let closing = 0;
+        let sourceId: string | null = null;
+        if (bankDelta < -0.00001 && split.source_account_id) {
+          sourceId = split.source_account_id;
+          const [bankAcc] = await tx
             .select({ id: accounts.id, balance: accounts.balance })
             .from(accounts)
-            .where(eq(accounts.id, freightSourceId));
-          if (!freightAccount) {
-            throw new Error('Freight source account not found');
-          }
-          const opening = parseFloat(freightAccount.balance.toString());
-          const closing = opening - freightAmount;
-          if (closing < 0) {
+            .where(eq(accounts.id, sourceId));
+          if (!bankAcc) throw new Error('Freight payment account not found');
+          opening = parseFloat(bankAcc.balance.toString());
+          closing = opening + bankDelta;
+          if (closing < -0.00001) {
             throw new Error('Insufficient balance in the freight payment account');
           }
           await tx
             .update(accounts)
             .set({ balance: closing.toFixed(2), updated_at: sql`now()` })
-            .where(eq(accounts.id, freightSourceId));
+            .where(eq(accounts.id, sourceId));
         }
 
-        // Vendor unpaid freight → increase AP
-        if (!freightPaidFlag) {
-          let accountPayableId =
-            (purchaseReturnResult as any)?.account_payable_id || null;
-          if (!accountPayableId) {
-            const sampleBatchId =
-              payload.purchase_return?.returns?.[0]?.batch_id ||
-              payload.sale_return?.returns?.[0]?.batch_id ||
-              consignItems[0]?.batch_id;
-            if (sampleBatchId) {
-              const [batch] = await tx
-                .select({ transaction_id: batchInventory.transaction_id })
-                .from(batchInventory)
-                .where(eq(batchInventory.id, sampleBatchId));
-              if (batch?.transaction_id) {
-                const [purchaseTx] = await tx
-                  .select({ account_payable_id: transactions.account_payable_id })
-                  .from(transactions)
-                  .where(eq(transactions.id, batch.transaction_id));
-                accountPayableId = purchaseTx?.account_payable_id || null;
-              }
-            }
-          }
-          if (!accountPayableId) {
-            throw new Error('Cannot apply vendor return freight: vendor (AP) not found');
-          }
+        if (Math.abs(apDelta) > 0.00001 && accountPayableId) {
           const [ap] = await tx
             .select({ id: accountPayables.id, balance: accountPayables.balance })
             .from(accountPayables)
             .where(eq(accountPayables.id, accountPayableId));
-          if (!ap) {
-            throw new Error('Account payable not found for return freight');
-          }
-          const newApBalance = parseFloat(ap.balance.toString()) + freightAmount;
+          if (!ap) throw new Error('Account payable not found for freight settlement');
           await tx
             .update(accountPayables)
-            .set({ balance: newApBalance.toFixed(2), updated_at: sql`now()` })
+            .set({
+              balance: (parseFloat(ap.balance.toString()) + apDelta).toFixed(2),
+              updated_at: sql`now()`,
+            })
             .where(eq(accountPayables.id, accountPayableId));
         }
 
-        // Client reimburses return freight when vendor or company paid (same as dispatch)
-        const billFreightToClient = !freightPaidFlag || !!freightSourceId;
-        if (billFreightToClient) {
+        if (Math.abs(arDelta) > 0.00001) {
           const [ar] = await tx
             .select({ id: accountReceivables.id, balance: accountReceivables.balance })
             .from(accountReceivables)
             .where(eq(accountReceivables.id, payload.account_receivable_id));
-          if (!ar) {
-            throw new Error('Account receivable not found for return freight');
-          }
-          const newArBalance = parseFloat(ar.balance.toString()) + freightAmount;
+          if (!ar) throw new Error('Account receivable not found for freight settlement');
           await tx
             .update(accountReceivables)
-            .set({ balance: newArBalance.toFixed(2), updated_at: sql`now()` })
+            .set({
+              balance: (parseFloat(ar.balance.toString()) + arDelta).toFixed(2),
+              updated_at: sql`now()`,
+            })
             .where(eq(accountReceivables.id, payload.account_receivable_id));
         }
 
-        freightSummary = {
-          amount: freightAmount.toFixed(2),
-          freight_paid: freightPaidFlag,
-          freight_source_account_id: freightSourceId,
-        };
+        const title =
+          kind === 'outbound'
+            ? 'Outbound freight settlement'
+            : 'Return freight settlement';
+        const desc = [
+          title,
+          kind === 'outbound'
+            ? `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)`
+            : null,
+          `total ${split.amount.toFixed(2)}`,
+          `company ${split.company.toFixed(2)}`,
+          `client ${split.client.toFixed(2)}`,
+          `vendor ${split.vendor.toFixed(2)}`,
+          saleReturnResult?.id ? `sale_return ${saleReturnResult.id}` : null,
+          purchaseReturnResult?.id ? `purchase_return ${purchaseReturnResult.id}` : null,
+          payload.description || null,
+        ]
+          .filter(Boolean)
+          .join(' | ');
+
+        const companyLoss = split.company > 0 ? -split.company : 0;
+        // Unique types (not description) identify outbound vs return.
+        // total_amount = settlement/clear amount; remaining_payment = client share (AR debit field).
+        // freight_amount stays 0 so ledgers never expand a Freight Remaining sub-row.
+        const settlementType =
+          kind === 'outbound'
+            ? 'dispatch_outbound_freight_settlement'
+            : 'dispatch_return_freight_settlement';
+        // Always link outbound to AP so payable ledger shows the clear row.
+        const linkAp =
+          !!accountPayableId &&
+          (kind === 'outbound' ||
+            Math.abs(apDelta) > 0.00001 ||
+            split.vendor > 0.00001 ||
+            companyOnAp);
+        const processed = await insertWithDefaults('transactions', {
+          type: settlementType,
+          date: payload.date,
+          account_receivable_id:
+            Math.abs(arDelta) > 0.00001 || split.client > 0.00001 || kind === 'outbound'
+              ? payload.account_receivable_id
+              : undefined,
+          account_payable_id: linkAp ? accountPayableId || undefined : undefined,
+          source_account_id: sourceId || undefined,
+          total_amount: split.amount.toFixed(2),
+          paid_amount: bankDelta < 0 ? Math.abs(bankDelta).toFixed(2) : '0.00',
+          remaining_payment: split.client.toFixed(2),
+          freight_amount: '0.00',
+          freight_paid: split.company_pay === 'bank' && split.company > 0,
+          freight_source_account_id: sourceId || undefined,
+          opening_balance: sourceId ? opening.toFixed(2) : undefined,
+          closing_balance: sourceId ? closing.toFixed(2) : undefined,
+          mode_of_payment: (payload.mode_of_payment as any) || 'cash',
+          description: desc,
+          stock_destination: 'client',
+          profit_loss: companyLoss !== 0 ? companyLoss.toFixed(2) : undefined,
+          user_id: payload.user_id || undefined,
+        });
+
+        const [row] = await tx.insert(transactions).values(processed).returning();
+        return row as Transaction;
+      };
+
+      const vendorApId = await resolveVendorApId();
+      const outboundSplit = parseFreightSplit(payload.outbound_freight, 'Outbound freight');
+      const returnSplit = parseFreightSplit(payload.return_freight, 'Return freight');
+
+      let outboundSettlement: Transaction | null = null;
+      let returnSettlement: Transaction | null = null;
+
+      // Outbound/return settlements: unique types. Outbound clears form outbound
+      // amount on AR (not qty-proportional sale freight write-off).
+      if (
+        hasSaleReturns &&
+        (destination === 'vendor' || destination === 'warehouse_then_vendor')
+      ) {
+        if (outboundSplit) {
+          outboundSettlement = await postFreightSettlement('outbound', outboundSplit, vendorApId);
+        }
+        if (returnSplit) {
+          returnSettlement = await postFreightSettlement('return', returnSplit, vendorApId);
+        }
       }
 
       return {
@@ -4298,7 +4424,8 @@ export const transactionsService = {
         moved_batch_ids: movedBatchIds,
         sale_return: saleReturnResult,
         purchase_return: purchaseReturnResult,
-        freight: freightSummary,
+        outbound_settlement: outboundSettlement,
+        return_settlement: returnSettlement,
       };
     });
   },
