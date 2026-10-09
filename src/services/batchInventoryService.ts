@@ -682,8 +682,67 @@ export const batchInventoryService = {
     }
   },
 
+  /**
+   * Sellable qty per product for Create Sale dropdown:
+   * warehouse stock + at_client stock for the given AR (if provided).
+   */
+  async getSellableQuantities(options?: {
+    account_receivable_id?: string;
+    company_id?: string;
+  }): Promise<Array<{ product_id: string; available_quantity: string }>> {
+    try {
+      const conditions = [
+        eq(batchInventory.status, 'active'),
+        gt(batchInventory.available_quantity, '0'),
+      ];
+
+      if (options?.account_receivable_id) {
+        conditions.push(
+          or(
+            eq(batchInventory.location, 'warehouse'),
+            and(
+              eq(batchInventory.location, 'at_client'),
+              eq(
+                batchInventory.location_account_receivable_id,
+                options.account_receivable_id
+              )
+            )
+          )!
+        );
+      } else {
+        conditions.push(eq(batchInventory.location, 'warehouse'));
+      }
+
+      if (options?.company_id) {
+        conditions.push(eq(productsInventory.company_id, options.company_id));
+      }
+
+      const rows = await db
+        .select({
+          product_id: batchInventory.product_id,
+          available_quantity: sql<string>`COALESCE(SUM(${batchInventory.available_quantity}::numeric), 0)::text`,
+        })
+        .from(batchInventory)
+        .innerJoin(
+          productsInventory,
+          eq(batchInventory.product_id, productsInventory.id)
+        )
+        .where(and(...conditions))
+        .groupBy(batchInventory.product_id);
+
+      return rows.map((r) => ({
+        product_id: r.product_id,
+        available_quantity: Number(r.available_quantity || 0).toFixed(2),
+      }));
+    } catch (error) {
+      console.error('Error in getSellableQuantities service:', error);
+      throw error;
+    }
+  },
+
   // Get available batches (quantity > 0) sorted by lowest price first
   // location: 'warehouse' | 'at_client' | 'all' (default warehouse for backward-compatible auto-allocation)
+  // Enriches with purchase freight meta for sale UI (cost + freight per unit).
   async getAvailableBatches(
     productId: string,
     options?: {
@@ -724,15 +783,79 @@ export const batchInventoryService = {
       }
 
       const batches = await db
-        .select()
+        .select({
+          id: batchInventory.id,
+          product_id: batchInventory.product_id,
+          batch_number: batchInventory.batch_number,
+          original_quantity: batchInventory.original_quantity,
+          available_quantity: batchInventory.available_quantity,
+          purchase_price_per_unit: batchInventory.purchase_price_per_unit,
+          purchase_total_price: batchInventory.purchase_total_price,
+          transaction_id: batchInventory.transaction_id,
+          purchaser_id: batchInventory.purchaser_id,
+          purchase_date: batchInventory.purchase_date,
+          status: batchInventory.status,
+          location: batchInventory.location,
+          location_account_receivable_id: batchInventory.location_account_receivable_id,
+          unit: batchInventory.unit,
+          created_at: batchInventory.created_at,
+          updated_at: batchInventory.updated_at,
+          purchase_freight_amount: transactions.freight_amount,
+          purchase_freight_paid: transactions.freight_paid,
+          purchase_freight_source_account_id: transactions.freight_source_account_id,
+          purchase_stock_destination: transactions.stock_destination,
+        })
         .from(batchInventory)
+        .leftJoin(transactions, eq(batchInventory.transaction_id, transactions.id))
         .where(and(...conditions))
         .orderBy(
           asc(batchInventory.purchase_price_per_unit),
           asc(batchInventory.purchase_date)
         );
 
-      return batches;
+      // Purchase total qty = sum of original_quantity across all batches of that purchase
+      const purchaseIds = Array.from(
+        new Set(batches.map((b) => b.transaction_id).filter(Boolean))
+      ) as string[];
+      const purchaseQtyMap = new Map<string, number>();
+      if (purchaseIds.length > 0) {
+        const qtyRows = await db
+          .select({
+            transaction_id: batchInventory.transaction_id,
+            total_qty: sql<number>`COALESCE(SUM(${batchInventory.original_quantity}::numeric), 0)`,
+          })
+          .from(batchInventory)
+          .where(inArray(batchInventory.transaction_id, purchaseIds))
+          .groupBy(batchInventory.transaction_id);
+        for (const row of qtyRows) {
+          purchaseQtyMap.set(row.transaction_id, Number(row.total_qty) || 0);
+        }
+      }
+
+      return batches.map((b) => {
+        const freightAmt = Number(b.purchase_freight_amount ?? 0) || 0;
+        const purchaseQty = purchaseQtyMap.get(b.transaction_id) || 0;
+        const clientPaidFreight =
+          freightAmt > 0 &&
+          b.purchase_freight_paid === true &&
+          !b.purchase_freight_source_account_id;
+        // Vendor or company freight is recoverable from client; client-paid is not
+        const billableFreight =
+          freightAmt > 0 && !clientPaidFreight ? freightAmt : 0;
+        const freightPerUnit =
+          billableFreight > 0 && purchaseQty > 0
+            ? billableFreight / purchaseQty
+            : 0;
+        const cost = Number(b.purchase_price_per_unit ?? 0) || 0;
+
+        return {
+          ...b,
+          purchase_total_qty: purchaseQty.toFixed(2),
+          freight_per_unit: freightPerUnit.toFixed(4),
+          cost_plus_freight_per_unit: (cost + freightPerUnit).toFixed(4),
+          billable_freight_to_client: billableFreight > 0,
+        };
+      });
     } catch (error) {
       console.error('Error in getAvailableBatches service:', error);
       throw error;

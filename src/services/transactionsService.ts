@@ -2242,9 +2242,13 @@ export const transactionsService = {
         
         // Get advance payment (received amount) from transaction data - ensure it's properly set
         const advancePayment = parseFloat(transactionData.paid_amount?.toString() || '0');
-        const freightAmount = toNumber(transactionData.freight_amount);
-        const freightPaid = transactionData.freight_paid === true;
+        let freightAmount = toNumber(transactionData.freight_amount);
+        let freightPaid = transactionData.freight_paid === true;
         let freightSourceAccountId = (transactionData as any).freight_source_account_id || null;
+
+        // At-client stock is already on client premises — do not auto-bill purchase
+        // dispatch freight onto this sale. Cost+Frt in the UI is a pricing hint only.
+        // Sale freight (warehouse / mixed) comes only from the freight fields on the form.
 
         // Company freight requires a cash/bank source; client-paid freight is paid=true with no source.
         if (freightPaid && freightAmount > 0 && !freightSourceAccountId) {
@@ -2281,6 +2285,8 @@ export const transactionsService = {
           paid_amount: advancePayment.toString(), // CRITICAL: Set paid_amount correctly
           remaining_payment: remainingPayment.toFixed(2),
           destination_account_id: destinationAccountId, // CRITICAL: Preserve destination_account_id
+          freight_amount: freightAmount.toFixed(2),
+          freight_paid: freightPaid,
           freight_source_account_id: freightSourceAccountId,
         });
         
@@ -3085,6 +3091,7 @@ export const transactionsService = {
         { tx }
       );
 
+      // No sale: stock already at_client on purchase; client freight billed on a later sale
       if (!salePayload) {
         return { purchase };
       }

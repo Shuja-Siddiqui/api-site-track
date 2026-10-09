@@ -799,6 +799,8 @@ export const transactionsController = {
         });
       }
 
+      // Client dispatch without sale is allowed: stock sits at_client; freight stays on AP
+      // until a later sale bills proportional unrecovered freight to AR.
       const result = await transactionsService.createPurchaseTransactionWithProducts(
         validatedTransaction,
         products

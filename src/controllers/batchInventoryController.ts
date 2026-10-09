@@ -145,6 +145,29 @@ export const batchInventoryController = {
         error: error instanceof Error ? error.message : 'Unknown error'
       });
     }
-  }
+  },
+
+  // Sellable qty per product (warehouse + at_client for AR) for Create Sale dropdown
+  async getSellableQuantities(req: Request, res: Response) {
+    try {
+      const accountReceivableId = req.query.account_receivable_id as string | undefined;
+      const companyId = req.query.company_id as string | undefined;
+      const rows = await batchInventoryService.getSellableQuantities({
+        account_receivable_id: accountReceivableId,
+        company_id: companyId,
+      });
+      res.status(200).json({
+        success: true,
+        data: rows,
+      });
+    } catch (error) {
+      console.error('Error in getSellableQuantities controller:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch sellable quantities',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
 };
 
