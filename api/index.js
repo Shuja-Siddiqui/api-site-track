@@ -2206,13 +2206,24 @@ var accountsService = {
             )`
         )
       );
+      const freightRecoveredResult = await db.select({
+        total: sql2`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`
+      }).from(transactions).where(
+        and(
+          sql2`COALESCE(${transactions.freight_amount}, 0) > 0`,
+          sql2`${transactions.freight_paid} = false`,
+          inArray(transactions.type, ["sale", "advance_sale_inventory"])
+        )
+      );
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
       const totalFixedUtility = parseFloat(String(fixedUtilityExpenses[0]?.total || 0));
       const totalFixedExpense = parseFloat(String(fixedExpenseExpenses[0]?.total || 0));
       const totalMiscellaneous = parseFloat(String(miscellaneousExpenses[0]?.total || 0));
       const totalOtherExpense = parseFloat(String(otherExpenses[0]?.total || 0));
       const totalLostAndDamage = parseFloat(String(lostAndDamageExpenses[0]?.total || 0));
-      const totalFreightPaid = parseFloat(String(freightPaidResult[0]?.total || 0));
+      const totalFreightPaidGross = parseFloat(String(freightPaidResult[0]?.total || 0));
+      const totalFreightRecovered = parseFloat(String(freightRecoveredResult[0]?.total || 0));
+      const totalFreightPaid = Math.max(0, totalFreightPaidGross - totalFreightRecovered);
       const totalExpenses = totalPayroll + totalFixedUtility + totalFixedExpense + totalMiscellaneous + totalOtherExpense + totalLostAndDamage + totalFreightPaid;
       const accountPayablesPositive = await db.select({
         id: accountPayables.id,
@@ -2274,8 +2285,10 @@ var accountsService = {
           otherExpense: totalOtherExpense,
           lostAndDamageExpense: totalLostAndDamage,
           freightPaid: totalFreightPaid,
+          freightPaidGross: totalFreightPaidGross,
+          freightRecovered: totalFreightRecovered,
           freightExpense: totalFreightPaid,
-          // alias — same as dashboard Freight Paid
+          // alias — net freight (after client reimbursement)
           expenses: totalExpenses,
           // Total for backward compatibility
           total: totalDebit
@@ -2305,6 +2318,8 @@ var accountsService = {
           netSales,
           totalExpenses,
           totalFreightPaid,
+          totalFreightPaidGross,
+          totalFreightRecovered,
           breakdown: {
             debitComponents: {
               bankCash: totalBankCashDebit,
@@ -2317,6 +2332,8 @@ var accountsService = {
               miscellaneous: totalMiscellaneous,
               otherExpense: totalOtherExpense,
               lostAndDamage: totalLostAndDamage,
+              freightPaidGross: totalFreightPaidGross,
+              freightRecovered: totalFreightRecovered,
               freightPaid: totalFreightPaid,
               totalExpenses
             },
@@ -8214,7 +8231,7 @@ var transactionsService = {
         count: count11(),
         totalAmount: sql13`COALESCE(SUM(${transactions.total_amount}), 0)`
       }).from(transactions).where(sql13`${transactions.mode_of_payment} IS NOT NULL`).groupBy(transactions.mode_of_payment).orderBy(desc12(count11()));
-      const [freightPaidResult] = await db.select({
+      const [freightPaidGrossResult] = await db.select({
         count: count11(),
         totalAmount: sql13`COALESCE(SUM(${transactions.freight_amount}), 0)`
       }).from(transactions).where(
@@ -8232,6 +8249,18 @@ var transactionsService = {
             )`
         )
       );
+      const [freightRecoveredResult] = await db.select({
+        totalAmount: sql13`COALESCE(SUM(${transactions.freight_amount}), 0)`
+      }).from(transactions).where(
+        and11(
+          sql13`COALESCE(${transactions.freight_amount}, 0) > 0`,
+          sql13`${transactions.freight_paid} = false`,
+          inArray5(transactions.type, ["sale", "advance_sale_inventory"])
+        )
+      );
+      const freightPaidGross = Number(freightPaidGrossResult?.totalAmount) || 0;
+      const freightRecovered = Number(freightRecoveredResult?.totalAmount) || 0;
+      const freightPaidTotal = Math.max(0, freightPaidGross - freightRecovered);
       return {
         totalTransactions: totalCountResult.count,
         totalAmount: totalAmountResult.totalAmount,
@@ -8248,8 +8277,10 @@ var transactionsService = {
           count: stat.count,
           totalAmount: stat.totalAmount
         })),
-        freightPaidCount: freightPaidResult?.count || 0,
-        freightPaidTotal: Number(freightPaidResult?.totalAmount) || 0
+        freightPaidCount: freightPaidGrossResult?.count || 0,
+        freightPaidGross,
+        freightRecovered,
+        freightPaidTotal
       };
     } catch (error) {
       console.error("Error in getTransactionStats service:", error);

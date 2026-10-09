@@ -3209,11 +3209,10 @@ export const transactionsService = {
         .groupBy(transactions.mode_of_payment)
         .orderBy(desc(count()));
 
-      // Freight Paid (dashboard card + trial balance):
-      // 1) Company-direct: freight_paid=true AND freight_source_account_id set
-      // 2) Vendor on bill: purchase freight_paid=false (we reimburse via AP)
-      // Excludes client-paid (freight_paid=true, no source).
-      const [freightPaidResult] = await db
+      // Freight Paid (dashboard + trial balance) — net of client reimbursement:
+      // Gross: company-direct OR vendor freight on purchase bill.
+      // Recovered: sale freight billed unpaid to client (freight_paid=false).
+      const [freightPaidGrossResult] = await db
         .select({
           count: count(),
           totalAmount: sql<number>`COALESCE(SUM(${transactions.freight_amount}), 0)`,
@@ -3235,6 +3234,23 @@ export const transactionsService = {
           )
         );
 
+      const [freightRecoveredResult] = await db
+        .select({
+          totalAmount: sql<number>`COALESCE(SUM(${transactions.freight_amount}), 0)`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            sql`COALESCE(${transactions.freight_amount}, 0) > 0`,
+            sql`${transactions.freight_paid} = false`,
+            inArray(transactions.type, ['sale', 'advance_sale_inventory'])
+          )
+        );
+
+      const freightPaidGross = Number(freightPaidGrossResult?.totalAmount) || 0;
+      const freightRecovered = Number(freightRecoveredResult?.totalAmount) || 0;
+      const freightPaidTotal = Math.max(0, freightPaidGross - freightRecovered);
+
       return {
         totalTransactions: totalCountResult.count,
         totalAmount: totalAmountResult.totalAmount,
@@ -3251,8 +3267,10 @@ export const transactionsService = {
           count: stat.count,
           totalAmount: stat.totalAmount
         })),
-        freightPaidCount: freightPaidResult?.count || 0,
-        freightPaidTotal: Number(freightPaidResult?.totalAmount) || 0,
+        freightPaidCount: freightPaidGrossResult?.count || 0,
+        freightPaidGross,
+        freightRecovered,
+        freightPaidTotal,
       };
     } catch (error) {
       console.error('Error in getTransactionStats service:', error);

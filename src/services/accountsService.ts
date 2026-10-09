@@ -537,8 +537,7 @@ export const accountsService = {
         .from(transactions)
         .where(eq(transactions.type, 'lost_and_damage'));
 
-      // Same definition as dashboard Freight Paid (/api/transactions/stats → freightPaidTotal):
-      // company-direct OR vendor freight on purchase bill (freight_paid=false).
+      // Freight Paid (gross): company cash to transporter OR vendor freight on purchase bill.
       const freightPaidResult = await db
         .select({
           total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
@@ -560,13 +559,30 @@ export const accountsService = {
           )
         );
 
+      // Freight billed to client for reimbursement (sale freight unpaid on AR).
+      // Net Freight Paid = gross − recovered so TB does not keep reimbursed freight as expense.
+      const freightRecoveredResult = await db
+        .select({
+          total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            sql`COALESCE(${transactions.freight_amount}, 0) > 0`,
+            sql`${transactions.freight_paid} = false`,
+            inArray(transactions.type, ['sale', 'advance_sale_inventory'])
+          )
+        );
+
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
       const totalFixedUtility = parseFloat(String(fixedUtilityExpenses[0]?.total || 0));
       const totalFixedExpense = parseFloat(String(fixedExpenseExpenses[0]?.total || 0));
       const totalMiscellaneous = parseFloat(String(miscellaneousExpenses[0]?.total || 0));
       const totalOtherExpense = parseFloat(String(otherExpenses[0]?.total || 0));
       const totalLostAndDamage = parseFloat(String(lostAndDamageExpenses[0]?.total || 0));
-      const totalFreightPaid = parseFloat(String(freightPaidResult[0]?.total || 0));
+      const totalFreightPaidGross = parseFloat(String(freightPaidResult[0]?.total || 0));
+      const totalFreightRecovered = parseFloat(String(freightRecoveredResult[0]?.total || 0));
+      const totalFreightPaid = Math.max(0, totalFreightPaidGross - totalFreightRecovered);
       
       const totalExpenses =
         totalPayroll +
@@ -676,7 +692,9 @@ export const accountsService = {
           otherExpense: totalOtherExpense,
           lostAndDamageExpense: totalLostAndDamage,
           freightPaid: totalFreightPaid,
-          freightExpense: totalFreightPaid, // alias — same as dashboard Freight Paid
+          freightPaidGross: totalFreightPaidGross,
+          freightRecovered: totalFreightRecovered,
+          freightExpense: totalFreightPaid, // alias — net freight (after client reimbursement)
           expenses: totalExpenses, // Total for backward compatibility
           total: totalDebit,
         },
@@ -705,6 +723,8 @@ export const accountsService = {
           netSales,
           totalExpenses,
           totalFreightPaid,
+          totalFreightPaidGross,
+          totalFreightRecovered,
           breakdown: {
             debitComponents: {
               bankCash: totalBankCashDebit,
@@ -717,6 +737,8 @@ export const accountsService = {
               miscellaneous: totalMiscellaneous,
               otherExpense: totalOtherExpense,
               lostAndDamage: totalLostAndDamage,
+              freightPaidGross: totalFreightPaidGross,
+              freightRecovered: totalFreightRecovered,
               freightPaid: totalFreightPaid,
               totalExpenses: totalExpenses,
             },
