@@ -560,6 +560,8 @@ export const accountsService = {
         );
 
       // Dispatch settlements store company freight on profit_loss (freight_amount is 0).
+      // Case 1 outbound PL is excluded: company cash already balanced via full AP/AR clear.
+      // Case 2/3 outbound PL stays (expense recognition / client-paid path). Return always included.
       const settlementFreightResult = await db
         .select({
           total: sql<number>`COALESCE(SUM(ABS(CAST(${transactions.profit_loss} AS NUMERIC))), 0)`,
@@ -567,11 +569,14 @@ export const accountsService = {
         .from(transactions)
         .where(
           and(
-            inArray(transactions.type, [
-              'dispatch_outbound_freight_settlement',
-              'dispatch_return_freight_settlement',
-            ]),
-            sql`CAST(${transactions.profit_loss} AS NUMERIC) < 0`
+            sql`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
+            sql`(
+              ${transactions.type} = 'dispatch_return_freight_settlement'
+              OR (
+                ${transactions.type} = 'dispatch_outbound_freight_settlement'
+                AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
+              )
+            )`
           )
         );
 

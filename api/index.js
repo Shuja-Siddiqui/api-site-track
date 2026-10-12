@@ -2238,11 +2238,14 @@ var accountsService = {
         total: sql2`COALESCE(SUM(ABS(CAST(${transactions.profit_loss} AS NUMERIC))), 0)`
       }).from(transactions).where(
         and(
-          inArray(transactions.type, [
-            "dispatch_outbound_freight_settlement",
-            "dispatch_return_freight_settlement"
-          ]),
-          sql2`CAST(${transactions.profit_loss} AS NUMERIC) < 0`
+          sql2`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
+          sql2`(
+              ${transactions.type} = 'dispatch_return_freight_settlement'
+              OR (
+                ${transactions.type} = 'dispatch_outbound_freight_settlement'
+                AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
+              )
+            )`
         )
       );
       const freightRecoveredResult = await db.select({
@@ -8436,11 +8439,14 @@ var transactionsService = {
         totalAmount: sql13`COALESCE(SUM(ABS(CAST(${transactions.profit_loss} AS NUMERIC))), 0)`
       }).from(transactions).where(
         and11(
-          inArray6(transactions.type, [
-            "dispatch_outbound_freight_settlement",
-            "dispatch_return_freight_settlement"
-          ]),
-          sql13`CAST(${transactions.profit_loss} AS NUMERIC) < 0`
+          sql13`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
+          sql13`(
+              ${transactions.type} = 'dispatch_return_freight_settlement'
+              OR (
+                ${transactions.type} = 'dispatch_outbound_freight_settlement'
+                AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
+              )
+            )`
         )
       );
       const [freightRecoveredResult] = await db.select({
@@ -9043,7 +9049,14 @@ ${transactionData.description}` : baseNote;
         const amt = toNumber(purchaseTx.freight_amount);
         return amt > 0 && purchaseTx.freight_paid === true && !purchaseTx.freight_source_account_id;
       };
+      const resolveOriginalCompanyPaidFreight = async () => {
+        const purchaseTx = await resolvePurchaseTxForReturn();
+        if (!purchaseTx) return false;
+        const amt = toNumber(purchaseTx.freight_amount);
+        return amt > 0 && purchaseTx.freight_paid === true && !!purchaseTx.freight_source_account_id;
+      };
       const originalClientPaidFreight = await resolveOriginalClientPaidFreight();
+      const originalCompanyPaidFreight = await resolveOriginalCompanyPaidFreight();
       const postFreightSettlement = async (kind, split, accountPayableId) => {
         if (!accountPayableId && (kind === "outbound" || split.vendor > 1e-5 || split.company > 1e-5 && split.company_pay === "ap")) {
           throw new Error(`Cannot post ${kind} freight settlement: vendor (AP) not found`);
@@ -9052,7 +9065,8 @@ ${transactionData.description}` : baseNote;
         let apDelta = 0;
         let arDelta = 0;
         const companyOnAp = split.company > 1e-5 && split.company_pay === "ap";
-        if (split.company > 1e-5 && split.company_pay === "bank") {
+        const skipOutboundCompanyCash = kind === "outbound" && originalCompanyPaidFreight && split.company > 1e-5 && split.company_pay === "bank";
+        if (split.company > 1e-5 && split.company_pay === "bank" && !skipOutboundCompanyCash) {
           bankDelta -= split.company;
         }
         if (kind === "outbound") {
@@ -9063,6 +9077,10 @@ ${transactionData.description}` : baseNote;
             if (split.company > 1e-5 && split.company_pay === "bank") {
               arDelta += split.company;
             }
+          } else if (originalCompanyPaidFreight) {
+            if (companyOnAp) apDelta += split.company;
+            if (split.vendor > 1e-5) apDelta -= split.vendor;
+            arDelta = split.client - split.amount;
           } else {
             apDelta = (companyOnAp ? split.company : 0) - split.amount;
             arDelta = split.client - split.amount;
@@ -9103,10 +9121,21 @@ ${transactionData.description}` : baseNote;
           }).where(eq12(accountReceivables.id, payload.account_receivable_id));
         }
         const title = kind === "outbound" ? "Outbound freight settlement" : "Return freight settlement";
-        const outboundCleared = kind === "outbound" && !originalClientPaidFreight;
+        const outboundClearedAp = kind === "outbound" && !originalClientPaidFreight && !originalCompanyPaidFreight;
+        const outboundClearedAr = kind === "outbound" && !originalClientPaidFreight;
+        let outboundNote = null;
+        if (kind === "outbound") {
+          if (originalClientPaidFreight) {
+            outboundNote = split.company > 1e-5 && split.company_pay === "bank" ? "residual AP only (client paid original; AR refund vendor; company settled via bank)" : "residual AP only (client paid original; AR refund co+ve overpay)";
+          } else if (originalCompanyPaidFreight) {
+            outboundNote = companyOnAp ? "cleared AR only (company paid original; residual AP; company on vendor bill)" : "cleared AR only (company paid original; residual AP; company expense recognized; no outbound cash)";
+          } else {
+            outboundNote = `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)`;
+          }
+        }
         const desc16 = [
           title,
-          kind === "outbound" ? originalClientPaidFreight ? "residual AP only (client paid original; AR refund co+ve overpay)" : `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)` : null,
+          outboundNote,
           `total ${split.amount.toFixed(2)}`,
           `company ${split.company.toFixed(2)}`,
           `client ${split.client.toFixed(2)}`,
@@ -9115,10 +9144,11 @@ ${transactionData.description}` : baseNote;
           purchaseReturnResult?.id ? `purchase_return ${purchaseReturnResult.id}` : null,
           payload.description || null
         ].filter(Boolean).join(" | ");
-        const companyLoss = split.company > 0 ? -split.company : 0;
+        const companyLoss = !(split.company > 0) ? 0 : -split.company;
         const settlementType = kind === "outbound" ? "dispatch_outbound_freight_settlement" : "dispatch_return_freight_settlement";
-        const linkAp = !!accountPayableId && (outboundCleared || Math.abs(apDelta) > 1e-5 || split.vendor > 1e-5 || companyOnAp);
-        const linkAr = Math.abs(arDelta) > 1e-5 || kind === "return" && split.client > 1e-5 || outboundCleared;
+        const linkAp = !!accountPayableId && (outboundClearedAp || Math.abs(apDelta) > 1e-5 || split.vendor > 1e-5 || companyOnAp);
+        const linkAr = Math.abs(arDelta) > 1e-5 || kind === "return" && split.client > 1e-5 || outboundClearedAr;
+        const bankMoved = bankDelta < -1e-5;
         const processed = await insertWithDefaults("transactions", {
           type: settlementType,
           date: payload.date,
@@ -9126,10 +9156,11 @@ ${transactionData.description}` : baseNote;
           account_payable_id: linkAp ? accountPayableId || void 0 : void 0,
           source_account_id: sourceId || void 0,
           total_amount: split.amount.toFixed(2),
-          paid_amount: bankDelta < 0 ? Math.abs(bankDelta).toFixed(2) : "0.00",
+          paid_amount: bankMoved ? Math.abs(bankDelta).toFixed(2) : "0.00",
           remaining_payment: split.client.toFixed(2),
           freight_amount: "0.00",
-          freight_paid: split.company_pay === "bank" && split.company > 0,
+          // true only when company cash actually moved (not Case 2 outbound prepaid skip)
+          freight_paid: bankMoved,
           freight_source_account_id: sourceId || void 0,
           opening_balance: sourceId ? opening.toFixed(2) : void 0,
           closing_balance: sourceId ? closing.toFixed(2) : void 0,

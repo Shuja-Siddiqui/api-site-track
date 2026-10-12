@@ -3258,6 +3258,7 @@ export const transactionsService = {
           )
         );
 
+      // Case 1 outbound PL excluded (AP/AR clear already balanced cash). Case 2/3 + return kept.
       const [settlementFreightResult] = await db
         .select({
           count: count(),
@@ -3266,11 +3267,14 @@ export const transactionsService = {
         .from(transactions)
         .where(
           and(
-            inArray(transactions.type, [
-              'dispatch_outbound_freight_settlement',
-              'dispatch_return_freight_settlement',
-            ]),
-            sql`CAST(${transactions.profit_loss} AS NUMERIC) < 0`
+            sql`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
+            sql`(
+              ${transactions.type} = 'dispatch_return_freight_settlement'
+              OR (
+                ${transactions.type} = 'dispatch_outbound_freight_settlement'
+                AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
+              )
+            )`
           )
         );
 
@@ -4338,7 +4342,20 @@ export const transactionsService = {
         );
       };
 
+      /** Case 2: purchase freight was company-paid from cash/bank (never on AP; billed on AR). */
+      const resolveOriginalCompanyPaidFreight = async (): Promise<boolean> => {
+        const purchaseTx = await resolvePurchaseTxForReturn();
+        if (!purchaseTx) return false;
+        const amt = toNumber(purchaseTx.freight_amount);
+        return (
+          amt > 0 &&
+          purchaseTx.freight_paid === true &&
+          !!purchaseTx.freight_source_account_id
+        );
+      };
+
       const originalClientPaidFreight = await resolveOriginalClientPaidFreight();
+      const originalCompanyPaidFreight = await resolveOriginalCompanyPaidFreight();
 
       const postFreightSettlement = async (
         kind: 'outbound' | 'return',
@@ -4359,7 +4376,17 @@ export const transactionsService = {
         let arDelta = 0;
         const companyOnAp =
           split.company > 0.00001 && split.company_pay === 'ap';
-        if (split.company > 0.00001 && split.company_pay === 'bank') {
+        // Case 2 outbound: purchase already paid full freight from company — do not cash out again.
+        const skipOutboundCompanyCash =
+          kind === 'outbound' &&
+          originalCompanyPaidFreight &&
+          split.company > 0.00001 &&
+          split.company_pay === 'bank';
+        if (
+          split.company > 0.00001 &&
+          split.company_pay === 'bank' &&
+          !skipOutboundCompanyCash
+        ) {
           bankDelta -= split.company;
         }
 
@@ -4379,8 +4406,14 @@ export const transactionsService = {
             ) {
               arDelta += split.company;
             }
+          } else if (originalCompanyPaidFreight) {
+            // Case 2: freight never on AP (company paid cash) — AP residual only.
+            // Freight was billed on AR — keep AR clear. No second company bank cash.
+            if (companyOnAp) apDelta += split.company;
+            if (split.vendor > 0.00001) apDelta -= split.vendor;
+            arDelta = split.client - split.amount;
           } else {
-            // Cases 1 & 2: clear form outbound from AR/AP (was billed), then residual.
+            // Case 1: clear form outbound from AR/AP (vendor freight was billed), then residual.
             // AP: −clear + company_on_bill (vendor/client portions leave AP via clear).
             // AR: −clear + client share.
             apDelta = (companyOnAp ? split.company : 0) - split.amount;
@@ -4448,15 +4481,31 @@ export const transactionsService = {
           kind === 'outbound'
             ? 'Outbound freight settlement'
             : 'Return freight settlement';
-        const outboundCleared =
+        // Case 1: clear AP+AR. Case 2: clear AR only. Case 3: clear neither (residual AP).
+        const outboundClearedAp =
+          kind === 'outbound' &&
+          !originalClientPaidFreight &&
+          !originalCompanyPaidFreight;
+        const outboundClearedAr =
           kind === 'outbound' && !originalClientPaidFreight;
+        let outboundNote: string | null = null;
+        if (kind === 'outbound') {
+          if (originalClientPaidFreight) {
+            outboundNote =
+              split.company > 0.00001 && split.company_pay === 'bank'
+                ? 'residual AP only (client paid original; AR refund vendor; company settled via bank)'
+                : 'residual AP only (client paid original; AR refund co+ve overpay)';
+          } else if (originalCompanyPaidFreight) {
+            outboundNote = companyOnAp
+              ? 'cleared AR only (company paid original; residual AP; company on vendor bill)'
+              : 'cleared AR only (company paid original; residual AP; company expense recognized; no outbound cash)';
+          } else {
+            outboundNote = `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)`;
+          }
+        }
         const desc = [
           title,
-          kind === 'outbound'
-            ? originalClientPaidFreight
-              ? 'residual AP only (client paid original; AR refund co+ve overpay)'
-              : `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)`
-            : null,
+          outboundNote,
           `total ${split.amount.toFixed(2)}`,
           `company ${split.company.toFixed(2)}`,
           `client ${split.client.toFixed(2)}`,
@@ -4468,7 +4517,9 @@ export const transactionsService = {
           .filter(Boolean)
           .join(' | ');
 
-        const companyLoss = split.company > 0 ? -split.company : 0;
+        // Company share on P/L for TB freight expense. Case 2 outbound: still book P/L
+        // even when bankDelta stays 0 (purchase already paid cash — no second cash hit).
+        const companyLoss = !(split.company > 0) ? 0 : -split.company;
         // Unique types (not description) identify outbound vs return.
         // total_amount = settlement/clear amount; remaining_payment = client share (AR debit field).
         // freight_amount stays 0 so ledgers never expand a Freight Remaining sub-row.
@@ -4476,17 +4527,18 @@ export const transactionsService = {
           kind === 'outbound'
             ? 'dispatch_outbound_freight_settlement'
             : 'dispatch_return_freight_settlement';
-        // Cases 1–2: always link outbound to AP (clear row). Case 3: only when AP moves.
+        // Case 1: always link outbound to AP (clear row). Case 2/3: only when AP moves.
         const linkAp =
           !!accountPayableId &&
-          (outboundCleared ||
+          (outboundClearedAp ||
             Math.abs(apDelta) > 0.00001 ||
             split.vendor > 0.00001 ||
             companyOnAp);
         const linkAr =
           Math.abs(arDelta) > 0.00001 ||
           (kind === 'return' && split.client > 0.00001) ||
-          outboundCleared;
+          outboundClearedAr;
+        const bankMoved = bankDelta < -0.00001;
         const processed = await insertWithDefaults('transactions', {
           type: settlementType,
           date: payload.date,
@@ -4496,10 +4548,11 @@ export const transactionsService = {
           account_payable_id: linkAp ? accountPayableId || undefined : undefined,
           source_account_id: sourceId || undefined,
           total_amount: split.amount.toFixed(2),
-          paid_amount: bankDelta < 0 ? Math.abs(bankDelta).toFixed(2) : '0.00',
+          paid_amount: bankMoved ? Math.abs(bankDelta).toFixed(2) : '0.00',
           remaining_payment: split.client.toFixed(2),
           freight_amount: '0.00',
-          freight_paid: split.company_pay === 'bank' && split.company > 0,
+          // true only when company cash actually moved (not Case 2 outbound prepaid skip)
+          freight_paid: bankMoved,
           freight_source_account_id: sourceId || undefined,
           opening_balance: sourceId ? opening.toFixed(2) : undefined,
           closing_balance: sourceId ? closing.toFixed(2) : undefined,
