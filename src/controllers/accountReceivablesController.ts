@@ -161,6 +161,34 @@ export const accountReceivablesController = {
         error: error instanceof Error ? error.message : 'Unknown error'
       });
     }
-  }
+  },
+
+  async getInventoryHistory(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const accountReceivable =
+        await accountReceivablesService.getAccountReceivableById(id);
+      if (!accountReceivable) {
+        return res.status(404).json({
+          success: false,
+          message: 'Account Receivable not found',
+        });
+      }
+
+      const history = await accountReceivablesService.getInventoryHistory(id);
+      res.json({
+        success: true,
+        data: history,
+        count: history.length,
+      });
+    } catch (error) {
+      console.error('Error fetching AR inventory history:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch inventory history',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
 };
 

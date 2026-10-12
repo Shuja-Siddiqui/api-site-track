@@ -4459,7 +4459,7 @@ import { Router as Router6 } from "express";
 // src/services/accountReceivablesService.ts
 init_schema();
 init_db();
-import { eq as eq7, desc as desc7, sql as sql8, count as count6, or as or7, like as like4 } from "drizzle-orm";
+import { eq as eq7, desc as desc7, sql as sql8, count as count6, and as and7, or as or7, like as like4, inArray as inArray4 } from "drizzle-orm";
 function normalizeAgencyId(data) {
   if (data.agency_id === "") {
     return { ...data, agency_id: null };
@@ -4661,6 +4661,95 @@ var accountReceivablesService = {
       console.error("Error in deleteAccountReceivable service:", error);
       throw error;
     }
+  },
+  /**
+   * Stock in/out history for this AR (client site), from product junction rows
+   * on transactions tagged to the receivable (dispatch purchases, sales, returns).
+   */
+  async getInventoryHistory(accountReceivableId) {
+    try {
+      const history = await db.select({
+        id: transactionProductJunction.id,
+        product_id: transactionProductJunction.product_id,
+        product_name: productsInventory.name,
+        transaction_id: transactionProductJunction.transaction_id,
+        batch_id: transactionProductJunction.batch_id,
+        type: transactionProductJunction.type,
+        quantity: transactionProductJunction.quantity,
+        quantity_before: transactionProductJunction.quantity_before,
+        quantity_after: transactionProductJunction.quantity_after,
+        unit_price: transactionProductJunction.unit_price,
+        per_unit_rate: transactionProductJunction.per_unit_rate,
+        total_amount: transactionProductJunction.total_amount,
+        notes: transactionProductJunction.notes,
+        discount: transactionProductJunction.discount,
+        discount_per_unit: transactionProductJunction.discount_per_unit,
+        created_at: transactionProductJunction.created_at,
+        updated_at: transactionProductJunction.updated_at,
+        transaction_type: transactions.type,
+        transaction_date: transactions.date,
+        freight_amount: transactions.freight_amount,
+        freight_paid: transactions.freight_paid,
+        stock_destination: transactions.stock_destination
+      }).from(transactionProductJunction).innerJoin(
+        transactions,
+        eq7(transactionProductJunction.transaction_id, transactions.id)
+      ).leftJoin(
+        productsInventory,
+        eq7(transactionProductJunction.product_id, productsInventory.id)
+      ).where(eq7(transactions.account_receivable_id, accountReceivableId)).orderBy(desc7(transactionProductJunction.created_at));
+      const purchaseTxnIds = [
+        ...new Set(
+          history.filter((row) => row.type === "purchase" && row.transaction_id).map((row) => row.transaction_id)
+        )
+      ];
+      const purchaseQtyByTxn = /* @__PURE__ */ new Map();
+      if (purchaseTxnIds.length > 0) {
+        const qtyRows = await db.select({
+          transaction_id: transactionProductJunction.transaction_id,
+          total_qty: sql8`coalesce(sum(abs(${transactionProductJunction.quantity}::numeric)), 0)`
+        }).from(transactionProductJunction).where(
+          and7(
+            inArray4(transactionProductJunction.transaction_id, purchaseTxnIds),
+            eq7(transactionProductJunction.type, "purchase")
+          )
+        ).groupBy(transactionProductJunction.transaction_id);
+        for (const row of qtyRows) {
+          if (row.transaction_id) {
+            purchaseQtyByTxn.set(row.transaction_id, Number(row.total_qty) || 0);
+          }
+        }
+      }
+      const round2 = (n) => Math.round(n * 100) / 100;
+      return history.map((row) => {
+        const unitPrice = parseFloat(String(row.unit_price ?? row.per_unit_rate ?? 0)) || 0;
+        const lineQty = Math.abs(parseFloat(String(row.quantity ?? 0)) || 0);
+        const lineTotal = parseFloat(String(row.total_amount ?? 0)) || unitPrice * lineQty;
+        const freightAmount = parseFloat(String(row.freight_amount ?? 0)) || 0;
+        let freightPerUnit = 0;
+        let freightForLine = 0;
+        if (row.type === "purchase" && freightAmount > 0 && row.transaction_id) {
+          const txnPurchaseQty = purchaseQtyByTxn.get(row.transaction_id) || 0;
+          if (txnPurchaseQty > 0) {
+            freightPerUnit = freightAmount / txnPurchaseQty;
+            freightForLine = freightPerUnit * lineQty;
+          } else if (lineQty > 0) {
+            freightPerUnit = freightAmount / lineQty;
+            freightForLine = freightAmount;
+          }
+        }
+        return {
+          ...row,
+          freight_per_unit: round2(freightPerUnit).toFixed(2),
+          unit_with_freight: round2(unitPrice + freightPerUnit).toFixed(2),
+          freight_for_line: round2(freightForLine).toFixed(2),
+          total_with_freight: round2(lineTotal + freightForLine).toFixed(2)
+        };
+      });
+    } catch (error) {
+      console.error("Error in getInventoryHistory (AR) service:", error);
+      throw error;
+    }
   }
 };
 
@@ -4809,6 +4898,31 @@ var accountReceivablesController = {
         error: error instanceof Error ? error.message : "Unknown error"
       });
     }
+  },
+  async getInventoryHistory(req, res) {
+    try {
+      const { id } = req.params;
+      const accountReceivable = await accountReceivablesService.getAccountReceivableById(id);
+      if (!accountReceivable) {
+        return res.status(404).json({
+          success: false,
+          message: "Account Receivable not found"
+        });
+      }
+      const history = await accountReceivablesService.getInventoryHistory(id);
+      res.json({
+        success: true,
+        data: history,
+        count: history.length
+      });
+    } catch (error) {
+      console.error("Error fetching AR inventory history:", error);
+      res.status(500).json({
+        success: false,
+        message: "Failed to fetch inventory history",
+        error: error instanceof Error ? error.message : "Unknown error"
+      });
+    }
   }
 };
 
@@ -4817,6 +4931,7 @@ init_schema();
 var router6 = Router6();
 router6.get("/", accountReceivablesController.getAllAccountReceivables);
 router6.get("/stats", accountReceivablesController.getAccountReceivableStats);
+router6.get("/:id/inventory-history", accountReceivablesController.getInventoryHistory);
 router6.get("/:id", accountReceivablesController.getAccountReceivableById);
 router6.post("/", createValidationMiddleware(insertAccountReceivableSchema), accountReceivablesController.createAccountReceivable);
 router6.put("/:id", createValidationMiddleware(insertAccountReceivableSchema.partial()), accountReceivablesController.updateAccountReceivable);
@@ -5109,7 +5224,7 @@ import { Router as Router8 } from "express";
 // src/services/purchaserProductsService.ts
 init_schema();
 init_db();
-import { eq as eq9, desc as desc9, count as count8, and as and8, inArray as inArray4 } from "drizzle-orm";
+import { eq as eq9, desc as desc9, count as count8, and as and8, inArray as inArray5 } from "drizzle-orm";
 var purchaserProductsService = {
   // Get all purchaser-product relationships with purchaser and product details
   async getAllPurchaserProducts(filters) {
@@ -5205,7 +5320,7 @@ var purchaserProductsService = {
         status: purchasers.status,
         created_at: purchasers.created_at,
         updated_at: purchasers.updated_at
-      }).from(purchasersProductJunction).leftJoin(purchasers, eq9(purchasersProductJunction.purchaser_id, purchasers.id)).where(inArray4(purchasersProductJunction.product_id, productIds)).orderBy(purchasers.name);
+      }).from(purchasersProductJunction).leftJoin(purchasers, eq9(purchasersProductJunction.purchaser_id, purchasers.id)).where(inArray5(purchasersProductJunction.product_id, productIds)).orderBy(purchasers.name);
       const uniquePurchasers = purchasersList.reduce((acc, purchaser) => {
         if (purchaser.id && !acc.find((p) => p.id === purchaser.id)) {
           acc.push(purchaser);
@@ -6350,7 +6465,7 @@ init_schema();
 init_batchInventoryService();
 init_db();
 import { alias as alias3 } from "drizzle-orm/pg-core";
-import { eq as eq12, desc as desc12, sql as sql13, count as count11, and as and11, or as or12, like as like7, gte as gte2, lte, inArray as inArray5, isNotNull } from "drizzle-orm";
+import { eq as eq12, desc as desc12, sql as sql13, count as count11, and as and11, or as or12, like as like7, gte as gte2, lte, inArray as inArray6, isNotNull } from "drizzle-orm";
 var sourceAccounts2 = alias3(accounts, "sourceAccounts");
 var destAccounts2 = alias3(accounts, "destAccounts");
 var freightSourceAccounts2 = alias3(accounts, "freightSourceAccounts");
@@ -6376,7 +6491,7 @@ var transactionsService = {
         if (types.length === 1) {
           conditions.push(eq12(transactions.type, types[0]));
         } else if (types.length > 1) {
-          conditions.push(inArray5(transactions.type, types));
+          conditions.push(inArray6(transactions.type, types));
         }
       }
       if (filters?.account_payable_id) {
@@ -6404,7 +6519,7 @@ var transactionsService = {
       }
       if (filters?.site_purchases === "true") {
         conditions.push(isNotNull(transactions.account_receivable_id));
-        conditions.push(inArray5(transactions.type, ["purchase", "advance_purchase_inventory"]));
+        conditions.push(inArray6(transactions.type, ["purchase", "advance_purchase_inventory"]));
       }
       if (filters?.stock_destination) {
         if (filters.stock_destination === "client") {
@@ -6412,7 +6527,7 @@ var transactionsService = {
             or12(
               eq12(transactions.stock_destination, "client"),
               and11(
-                inArray5(transactions.type, ["sale_return", "purchase_return"]),
+                inArray6(transactions.type, ["sale_return", "purchase_return"]),
                 sql13`(${transactions.description} ILIKE ${"%Client dispatch%"} OR ${transactions.description} ILIKE ${"%dispatch%"})`
               )
             )
@@ -6559,7 +6674,7 @@ var transactionsService = {
             product_unit: productsInventory.unit,
             product_current_price: productsInventory.current_price,
             product_company_name: companies.company_name
-          }).from(transactionProductJunction).leftJoin(productsInventory, eq12(transactionProductJunction.product_id, productsInventory.id)).leftJoin(companies, eq12(transactionProductJunction.company_id, companies.id)).where(inArray5(transactionProductJunction.transaction_id, transactionIds));
+          }).from(transactionProductJunction).leftJoin(productsInventory, eq12(transactionProductJunction.product_id, productsInventory.id)).leftJoin(companies, eq12(transactionProductJunction.company_id, companies.id)).where(inArray6(transactionProductJunction.transaction_id, transactionIds));
           for (const junction of allProductJunctions) {
             if (!productJunctionsMap.has(junction.transaction_id)) {
               productJunctionsMap.set(junction.transaction_id, []);
@@ -6829,7 +6944,7 @@ var transactionsService = {
         if (!paymentInvoiceNumber || paymentInvoiceNumber === "") {
           const allPayments = await db.select({ payment_invoice_number: transactions.payment_invoice_number }).from(transactions).where(
             and11(
-              inArray5(transactions.type, [
+              inArray6(transactions.type, [
                 "pay_able",
                 "pay_able_client",
                 "advance_purchase_payment"
@@ -6912,7 +7027,7 @@ var transactionsService = {
         if (!paymentInvoiceNumber || paymentInvoiceNumber === "") {
           const allPayments = await db.select({ payment_invoice_number: transactions.payment_invoice_number }).from(transactions).where(
             and11(
-              inArray5(transactions.type, [
+              inArray6(transactions.type, [
                 "pay_able",
                 "pay_able_client",
                 "advance_purchase_payment"
@@ -7123,7 +7238,7 @@ var transactionsService = {
         if (!paymentInvoiceNumber || paymentInvoiceNumber === "") {
           const allPayments = await db.select({ payment_invoice_number: transactions.payment_invoice_number }).from(transactions).where(
             and11(
-              inArray5(transactions.type, [
+              inArray6(transactions.type, [
                 "pay_able",
                 "pay_able_client",
                 "advance_purchase_payment"
@@ -8292,7 +8407,7 @@ var transactionsService = {
         and11(
           sql13`COALESCE(${transactions.freight_amount}, 0) > 0`,
           sql13`${transactions.freight_paid} = false`,
-          inArray5(transactions.type, ["sale", "advance_sale_inventory"])
+          inArray6(transactions.type, ["sale", "advance_sale_inventory"])
         )
       );
       const freightPaidGross = Number(freightPaidGrossResult?.totalAmount) || 0;

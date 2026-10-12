@@ -2,11 +2,13 @@ import {
   accountReceivables,
   agencies,
   transactions,
+  transactionProductJunction,
+  productsInventory,
   type AccountReceivable,
   type InsertAccountReceivable,
 } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, count, and, or, like } from 'drizzle-orm';
+import { eq, desc, sql, count, and, or, like, inArray } from 'drizzle-orm';
 
 function normalizeAgencyId<T extends { agency_id?: string | null }>(data: T): T {
   if (data.agency_id === '') {
@@ -292,6 +294,115 @@ export const accountReceivablesService = {
       console.error('Error in deleteAccountReceivable service:', error);
       throw error;
     }
-  }
+  },
+
+  /**
+   * Stock in/out history for this AR (client site), from product junction rows
+   * on transactions tagged to the receivable (dispatch purchases, sales, returns).
+   */
+  async getInventoryHistory(accountReceivableId: string) {
+    try {
+      const history = await db
+        .select({
+          id: transactionProductJunction.id,
+          product_id: transactionProductJunction.product_id,
+          product_name: productsInventory.name,
+          transaction_id: transactionProductJunction.transaction_id,
+          batch_id: transactionProductJunction.batch_id,
+          type: transactionProductJunction.type,
+          quantity: transactionProductJunction.quantity,
+          quantity_before: transactionProductJunction.quantity_before,
+          quantity_after: transactionProductJunction.quantity_after,
+          unit_price: transactionProductJunction.unit_price,
+          per_unit_rate: transactionProductJunction.per_unit_rate,
+          total_amount: transactionProductJunction.total_amount,
+          notes: transactionProductJunction.notes,
+          discount: transactionProductJunction.discount,
+          discount_per_unit: transactionProductJunction.discount_per_unit,
+          created_at: transactionProductJunction.created_at,
+          updated_at: transactionProductJunction.updated_at,
+          transaction_type: transactions.type,
+          transaction_date: transactions.date,
+          freight_amount: transactions.freight_amount,
+          freight_paid: transactions.freight_paid,
+          stock_destination: transactions.stock_destination,
+        })
+        .from(transactionProductJunction)
+        .innerJoin(
+          transactions,
+          eq(transactionProductJunction.transaction_id, transactions.id)
+        )
+        .leftJoin(
+          productsInventory,
+          eq(transactionProductJunction.product_id, productsInventory.id)
+        )
+        .where(eq(transactions.account_receivable_id, accountReceivableId))
+        .orderBy(desc(transactionProductJunction.created_at));
+
+      const purchaseTxnIds = [
+        ...new Set(
+          history
+            .filter((row) => row.type === 'purchase' && row.transaction_id)
+            .map((row) => row.transaction_id as string)
+        ),
+      ];
+
+      const purchaseQtyByTxn = new Map<string, number>();
+      if (purchaseTxnIds.length > 0) {
+        const qtyRows = await db
+          .select({
+            transaction_id: transactionProductJunction.transaction_id,
+            total_qty: sql<number>`coalesce(sum(abs(${transactionProductJunction.quantity}::numeric)), 0)`,
+          })
+          .from(transactionProductJunction)
+          .where(
+            and(
+              inArray(transactionProductJunction.transaction_id, purchaseTxnIds),
+              eq(transactionProductJunction.type, 'purchase')
+            )
+          )
+          .groupBy(transactionProductJunction.transaction_id);
+
+        for (const row of qtyRows) {
+          if (row.transaction_id) {
+            purchaseQtyByTxn.set(row.transaction_id, Number(row.total_qty) || 0);
+          }
+        }
+      }
+
+      const round2 = (n: number) => Math.round(n * 100) / 100;
+
+      return history.map((row) => {
+        const unitPrice = parseFloat(String(row.unit_price ?? row.per_unit_rate ?? 0)) || 0;
+        const lineQty = Math.abs(parseFloat(String(row.quantity ?? 0)) || 0);
+        const lineTotal = parseFloat(String(row.total_amount ?? 0)) || unitPrice * lineQty;
+        const freightAmount = parseFloat(String(row.freight_amount ?? 0)) || 0;
+
+        let freightPerUnit = 0;
+        let freightForLine = 0;
+        if (row.type === 'purchase' && freightAmount > 0 && row.transaction_id) {
+          const txnPurchaseQty = purchaseQtyByTxn.get(row.transaction_id) || 0;
+          if (txnPurchaseQty > 0) {
+            freightPerUnit = freightAmount / txnPurchaseQty;
+            freightForLine = freightPerUnit * lineQty;
+          } else if (lineQty > 0) {
+            freightPerUnit = freightAmount / lineQty;
+            freightForLine = freightAmount;
+          }
+        }
+
+        return {
+          ...row,
+          freight_per_unit: round2(freightPerUnit).toFixed(2),
+          unit_with_freight: round2(unitPrice + freightPerUnit).toFixed(2),
+          freight_for_line: round2(freightForLine).toFixed(2),
+          total_with_freight: round2(lineTotal + freightForLine).toFixed(2),
+        };
+      });
+    } catch (error) {
+      console.error('Error in getInventoryHistory (AR) service:', error);
+      throw error;
+    }
+  },
 };
 
