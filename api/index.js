@@ -2234,6 +2234,17 @@ var accountsService = {
             )`
         )
       );
+      const settlementFreightResult = await db.select({
+        total: sql2`COALESCE(SUM(ABS(CAST(${transactions.profit_loss} AS NUMERIC))), 0)`
+      }).from(transactions).where(
+        and(
+          inArray(transactions.type, [
+            "dispatch_outbound_freight_settlement",
+            "dispatch_return_freight_settlement"
+          ]),
+          sql2`CAST(${transactions.profit_loss} AS NUMERIC) < 0`
+        )
+      );
       const freightRecoveredResult = await db.select({
         total: sql2`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`
       }).from(transactions).where(
@@ -2243,14 +2254,22 @@ var accountsService = {
           inArray(transactions.type, ["sale", "advance_sale_inventory"])
         )
       );
+      const settlementFreightRecoveredResult = await db.select({
+        total: sql2`COALESCE(SUM(CAST(${transactions.remaining_payment} AS NUMERIC)), 0)`
+      }).from(transactions).where(
+        and(
+          eq(transactions.type, "dispatch_return_freight_settlement"),
+          sql2`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+        )
+      );
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
       const totalFixedUtility = parseFloat(String(fixedUtilityExpenses[0]?.total || 0));
       const totalFixedExpense = parseFloat(String(fixedExpenseExpenses[0]?.total || 0));
       const totalMiscellaneous = parseFloat(String(miscellaneousExpenses[0]?.total || 0));
       const totalOtherExpense = parseFloat(String(otherExpenses[0]?.total || 0));
       const totalLostAndDamage = parseFloat(String(lostAndDamageExpenses[0]?.total || 0));
-      const totalFreightPaidGross = parseFloat(String(freightPaidResult[0]?.total || 0));
-      const totalFreightRecovered = parseFloat(String(freightRecoveredResult[0]?.total || 0));
+      const totalFreightPaidGross = parseFloat(String(freightPaidResult[0]?.total || 0)) + parseFloat(String(settlementFreightResult[0]?.total || 0));
+      const totalFreightRecovered = parseFloat(String(freightRecoveredResult[0]?.total || 0)) + parseFloat(String(settlementFreightRecoveredResult[0]?.total || 0));
       const totalFreightPaid = Math.max(0, totalFreightPaidGross - totalFreightRecovered);
       const totalExpenses = totalPayroll + totalFixedUtility + totalFixedExpense + totalMiscellaneous + totalOtherExpense + totalLostAndDamage + totalFreightPaid;
       const accountPayablesPositive = await db.select({
@@ -8339,12 +8358,23 @@ var transactionsService = {
       const billFreightToClient = purchaseFreight > 0 && !clientPaidFreight;
       const salePaid = toNumber(salePayload.transaction.paid_amount);
       const saleTotal = toNumber(salePayload.transaction.total_amount);
-      const freightAmount = billFreightToClient ? purchaseFreight : toNumber(salePayload.transaction.freight_amount);
+      let saleFreightAmount = 0;
+      let saleFreightPaid = false;
+      if (clientPaidFreight) {
+        saleFreightAmount = purchaseFreight;
+        saleFreightPaid = true;
+      } else if (billFreightToClient) {
+        saleFreightAmount = purchaseFreight;
+        saleFreightPaid = false;
+      } else {
+        saleFreightAmount = toNumber(salePayload.transaction.freight_amount);
+        saleFreightPaid = false;
+      }
       const saleRemaining = calculateOutstandingWithFreight({
         totalAmount: saleTotal,
         paidAmount: salePaid,
-        freightAmount: billFreightToClient ? freightAmount : 0,
-        freightPaid: false
+        freightAmount: saleFreightAmount,
+        freightPaid: saleFreightPaid
       });
       const sale = await this.createSaleTransactionWithProducts(
         {
@@ -8352,8 +8382,8 @@ var transactionsService = {
           account_receivable_id: saleArId,
           // Same dispatch as the purchase — must appear on Client Dispatch table
           stock_destination: "client",
-          freight_amount: (billFreightToClient ? freightAmount : 0).toFixed(2),
-          freight_paid: false,
+          freight_amount: saleFreightAmount.toFixed(2),
+          freight_paid: saleFreightPaid,
           freight_source_account_id: null,
           remaining_payment: saleRemaining.toFixed(2)
         },
@@ -8401,6 +8431,18 @@ var transactionsService = {
             )`
         )
       );
+      const [settlementFreightResult] = await db.select({
+        count: count11(),
+        totalAmount: sql13`COALESCE(SUM(ABS(CAST(${transactions.profit_loss} AS NUMERIC))), 0)`
+      }).from(transactions).where(
+        and11(
+          inArray6(transactions.type, [
+            "dispatch_outbound_freight_settlement",
+            "dispatch_return_freight_settlement"
+          ]),
+          sql13`CAST(${transactions.profit_loss} AS NUMERIC) < 0`
+        )
+      );
       const [freightRecoveredResult] = await db.select({
         totalAmount: sql13`COALESCE(SUM(${transactions.freight_amount}), 0)`
       }).from(transactions).where(
@@ -8410,8 +8452,16 @@ var transactionsService = {
           inArray6(transactions.type, ["sale", "advance_sale_inventory"])
         )
       );
-      const freightPaidGross = Number(freightPaidGrossResult?.totalAmount) || 0;
-      const freightRecovered = Number(freightRecoveredResult?.totalAmount) || 0;
+      const [settlementFreightRecoveredResult] = await db.select({
+        totalAmount: sql13`COALESCE(SUM(CAST(${transactions.remaining_payment} AS NUMERIC)), 0)`
+      }).from(transactions).where(
+        and11(
+          eq12(transactions.type, "dispatch_return_freight_settlement"),
+          sql13`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+        )
+      );
+      const freightPaidGross = (Number(freightPaidGrossResult?.totalAmount) || 0) + (Number(settlementFreightResult?.totalAmount) || 0);
+      const freightRecovered = (Number(freightRecoveredResult?.totalAmount) || 0) + (Number(settlementFreightRecoveredResult?.totalAmount) || 0);
       const freightPaidTotal = Math.max(0, freightPaidGross - freightRecovered);
       return {
         totalTransactions: totalCountResult.count,
@@ -8429,7 +8479,7 @@ var transactionsService = {
           count: stat.count,
           totalAmount: stat.totalAmount
         })),
-        freightPaidCount: freightPaidGrossResult?.count || 0,
+        freightPaidCount: (freightPaidGrossResult?.count || 0) + (settlementFreightResult?.count || 0),
         freightPaidGross,
         freightRecovered,
         freightPaidTotal
@@ -8963,16 +9013,37 @@ ${transactionData.description}` : baseNote;
         }
         return { amount, company, client, vendor, company_pay, source_account_id };
       };
-      const resolveVendorApId = async () => {
-        let accountPayableId = purchaseReturnResult?.account_payable_id || null;
-        if (accountPayableId) return accountPayableId;
+      const resolvePurchaseTxForReturn = async () => {
         const sampleBatchId = payload.purchase_return?.returns?.[0]?.batch_id || payload.sale_return?.returns?.[0]?.batch_id || consignItems[0]?.batch_id;
         if (!sampleBatchId) return null;
         const [batch] = await tx.select({ transaction_id: batchInventory.transaction_id }).from(batchInventory).where(eq12(batchInventory.id, sampleBatchId));
         if (!batch?.transaction_id) return null;
-        const [purchaseTxRow] = await tx.select({ account_payable_id: transactions.account_payable_id }).from(transactions).where(eq12(transactions.id, batch.transaction_id));
-        return purchaseTxRow?.account_payable_id || null;
+        const [purchaseTxRow] = await tx.select({
+          account_payable_id: transactions.account_payable_id,
+          freight_amount: transactions.freight_amount,
+          freight_paid: transactions.freight_paid,
+          freight_source_account_id: transactions.freight_source_account_id
+        }).from(transactions).where(eq12(transactions.id, batch.transaction_id));
+        return purchaseTxRow ? {
+          account_payable_id: purchaseTxRow.account_payable_id || null,
+          freight_amount: purchaseTxRow.freight_amount,
+          freight_paid: purchaseTxRow.freight_paid,
+          freight_source_account_id: purchaseTxRow.freight_source_account_id || null
+        } : null;
       };
+      const resolveVendorApId = async () => {
+        let accountPayableId = purchaseReturnResult?.account_payable_id || null;
+        if (accountPayableId) return accountPayableId;
+        const purchaseTx = await resolvePurchaseTxForReturn();
+        return purchaseTx?.account_payable_id || null;
+      };
+      const resolveOriginalClientPaidFreight = async () => {
+        const purchaseTx = await resolvePurchaseTxForReturn();
+        if (!purchaseTx) return false;
+        const amt = toNumber(purchaseTx.freight_amount);
+        return amt > 0 && purchaseTx.freight_paid === true && !purchaseTx.freight_source_account_id;
+      };
+      const originalClientPaidFreight = await resolveOriginalClientPaidFreight();
       const postFreightSettlement = async (kind, split, accountPayableId) => {
         if (!accountPayableId && (kind === "outbound" || split.vendor > 1e-5 || split.company > 1e-5 && split.company_pay === "ap")) {
           throw new Error(`Cannot post ${kind} freight settlement: vendor (AP) not found`);
@@ -8985,8 +9056,17 @@ ${transactionData.description}` : baseNote;
           bankDelta -= split.company;
         }
         if (kind === "outbound") {
-          apDelta = (companyOnAp ? split.company : 0) - split.amount;
-          arDelta = split.client - split.amount;
+          if (originalClientPaidFreight) {
+            if (companyOnAp) apDelta += split.company;
+            if (split.vendor > 1e-5) apDelta -= split.vendor;
+            arDelta = split.client - split.amount;
+            if (split.company > 1e-5 && split.company_pay === "bank") {
+              arDelta += split.company;
+            }
+          } else {
+            apDelta = (companyOnAp ? split.company : 0) - split.amount;
+            arDelta = split.client - split.amount;
+          }
         } else {
           if (companyOnAp) apDelta += split.company;
           if (split.vendor > 1e-5) apDelta -= split.vendor;
@@ -9023,9 +9103,10 @@ ${transactionData.description}` : baseNote;
           }).where(eq12(accountReceivables.id, payload.account_receivable_id));
         }
         const title = kind === "outbound" ? "Outbound freight settlement" : "Return freight settlement";
+        const outboundCleared = kind === "outbound" && !originalClientPaidFreight;
         const desc16 = [
           title,
-          kind === "outbound" ? `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)` : null,
+          kind === "outbound" ? originalClientPaidFreight ? "residual AP only (client paid original; AR refund co+ve overpay)" : `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)` : null,
           `total ${split.amount.toFixed(2)}`,
           `company ${split.company.toFixed(2)}`,
           `client ${split.client.toFixed(2)}`,
@@ -9036,11 +9117,12 @@ ${transactionData.description}` : baseNote;
         ].filter(Boolean).join(" | ");
         const companyLoss = split.company > 0 ? -split.company : 0;
         const settlementType = kind === "outbound" ? "dispatch_outbound_freight_settlement" : "dispatch_return_freight_settlement";
-        const linkAp = !!accountPayableId && (kind === "outbound" || Math.abs(apDelta) > 1e-5 || split.vendor > 1e-5 || companyOnAp);
+        const linkAp = !!accountPayableId && (outboundCleared || Math.abs(apDelta) > 1e-5 || split.vendor > 1e-5 || companyOnAp);
+        const linkAr = Math.abs(arDelta) > 1e-5 || kind === "return" && split.client > 1e-5 || outboundCleared;
         const processed = await insertWithDefaults("transactions", {
           type: settlementType,
           date: payload.date,
-          account_receivable_id: Math.abs(arDelta) > 1e-5 || split.client > 1e-5 || kind === "outbound" ? payload.account_receivable_id : void 0,
+          account_receivable_id: linkAr ? payload.account_receivable_id : void 0,
           account_payable_id: linkAp ? accountPayableId || void 0 : void 0,
           source_account_id: sourceId || void 0,
           total_amount: split.amount.toFixed(2),

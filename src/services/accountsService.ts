@@ -559,6 +559,22 @@ export const accountsService = {
           )
         );
 
+      // Dispatch settlements store company freight on profit_loss (freight_amount is 0).
+      const settlementFreightResult = await db
+        .select({
+          total: sql<number>`COALESCE(SUM(ABS(CAST(${transactions.profit_loss} AS NUMERIC))), 0)`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            inArray(transactions.type, [
+              'dispatch_outbound_freight_settlement',
+              'dispatch_return_freight_settlement',
+            ]),
+            sql`CAST(${transactions.profit_loss} AS NUMERIC) < 0`
+          )
+        );
+
       // Freight billed to client for reimbursement (sale freight unpaid on AR).
       // Net Freight Paid = gross − recovered so TB does not keep reimbursed freight as expense.
       const freightRecoveredResult = await db
@@ -574,14 +590,31 @@ export const accountsService = {
           )
         );
 
+      // Return freight client share billed on settlement (remaining_payment).
+      const settlementFreightRecoveredResult = await db
+        .select({
+          total: sql<number>`COALESCE(SUM(CAST(${transactions.remaining_payment} AS NUMERIC)), 0)`,
+        })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.type, 'dispatch_return_freight_settlement'),
+            sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+          )
+        );
+
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
       const totalFixedUtility = parseFloat(String(fixedUtilityExpenses[0]?.total || 0));
       const totalFixedExpense = parseFloat(String(fixedExpenseExpenses[0]?.total || 0));
       const totalMiscellaneous = parseFloat(String(miscellaneousExpenses[0]?.total || 0));
       const totalOtherExpense = parseFloat(String(otherExpenses[0]?.total || 0));
       const totalLostAndDamage = parseFloat(String(lostAndDamageExpenses[0]?.total || 0));
-      const totalFreightPaidGross = parseFloat(String(freightPaidResult[0]?.total || 0));
-      const totalFreightRecovered = parseFloat(String(freightRecoveredResult[0]?.total || 0));
+      const totalFreightPaidGross =
+        parseFloat(String(freightPaidResult[0]?.total || 0)) +
+        parseFloat(String(settlementFreightResult[0]?.total || 0));
+      const totalFreightRecovered =
+        parseFloat(String(freightRecoveredResult[0]?.total || 0)) +
+        parseFloat(String(settlementFreightRecoveredResult[0]?.total || 0));
       const totalFreightPaid = Math.max(0, totalFreightPaidGross - totalFreightRecovered);
       
       const totalExpenses =
