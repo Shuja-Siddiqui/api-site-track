@@ -7091,10 +7091,17 @@ var transactionsService = {
         return newTransaction2;
       }
       if (processedTransaction.type === "advance_purchase_payment" && processedTransaction.source_account_id && processedTransaction.account_payable_id && processedTransaction.paid_amount) {
+        if (!processedTransaction.account_receivable_id) {
+          throw new Error("Account receivable is required for advance purchase payment");
+        }
         const paymentAmount = parseFloat(processedTransaction.paid_amount.toString());
         const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq12(accounts.id, processedTransaction.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
+        }
+        const [taggedReceivable] = await db.select({ id: accountReceivables.id }).from(accountReceivables).where(eq12(accountReceivables.id, processedTransaction.account_receivable_id));
+        if (!taggedReceivable) {
+          throw new Error("Account receivable not found");
         }
         const sourceBalance = parseFloat(sourceAccount.balance.toString());
         if (sourceBalance < paymentAmount) {
@@ -8228,6 +8235,8 @@ var transactionsService = {
         {
           ...salePayload.transaction,
           account_receivable_id: saleArId,
+          // Same dispatch as the purchase — must appear on Client Dispatch table
+          stock_destination: "client",
           freight_amount: (billFreightToClient ? freightAmount : 0).toFixed(2),
           freight_paid: false,
           freight_source_account_id: null,
