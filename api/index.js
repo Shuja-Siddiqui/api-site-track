@@ -912,7 +912,12 @@ var init_db = __esm({
       ssl: {
         rejectUnauthorized: false
         // This allows self-signed or expired certificates
-      }
+      },
+      max: 10,
+      idleTimeoutMillis: 3e5,
+      connectionTimeoutMillis: 1e4,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 1e4
     });
     pool.on("error", (err) => {
       console.error("Unexpected idle DB client error (pool will replace client):", err.message);

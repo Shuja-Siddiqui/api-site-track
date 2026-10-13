@@ -31,12 +31,19 @@ const getDatabaseUrl = (): string => {
 
 const DATABASE_URL = getDatabaseUrl();
 
-// Configure pool with SSL options to handle certificate issues
-export const pool = new Pool({ 
+// Configure pool with SSL options to handle certificate issues.
+// Longer idle timeout + TCP keepAlive avoids multi-second cold reconnects to Supabase
+// (first query after idle was ~3–4s; warm queries ~200ms).
+export const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: {
-    rejectUnauthorized: false // This allows self-signed or expired certificates
-  }
+    rejectUnauthorized: false, // This allows self-signed or expired certificates
+  },
+  max: 10,
+  idleTimeoutMillis: 300_000,
+  connectionTimeoutMillis: 10_000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10_000,
 });
 // Idle clients dropped by Supabase/network must not kill the process.
 pool.on('error', (err) => {
