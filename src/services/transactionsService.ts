@@ -3258,7 +3258,8 @@ export const transactionsService = {
           )
         );
 
-      // Case 1 outbound PL excluded (AP/AR clear already balanced cash). Case 2/3 + return kept.
+      // Case 1 outbound PL excluded. Case 2/3 outbound kept. Return PL excluded when
+      // company cash is paired with vendor AP share on the same return row.
       const [settlementFreightResult] = await db
         .select({
           count: count(),
@@ -3269,7 +3270,16 @@ export const transactionsService = {
           and(
             sql`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
             sql`(
-              ${transactions.type} = 'dispatch_return_freight_settlement'
+              (
+                ${transactions.type} = 'dispatch_return_freight_settlement'
+                AND NOT (
+                  (
+                    COALESCE(CAST(${transactions.paid_amount} AS NUMERIC), 0) > 0
+                    OR ${transactions.freight_paid} = true
+                  )
+                  AND ${transactions.description} ~* 'vendor[[:space:]]+[1-9]'
+                )
+              )
               OR (
                 ${transactions.type} = 'dispatch_outbound_freight_settlement'
                 AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'

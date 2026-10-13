@@ -2240,7 +2240,16 @@ var accountsService = {
         and(
           sql2`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
           sql2`(
-              ${transactions.type} = 'dispatch_return_freight_settlement'
+              (
+                ${transactions.type} = 'dispatch_return_freight_settlement'
+                AND NOT (
+                  (
+                    COALESCE(CAST(${transactions.paid_amount} AS NUMERIC), 0) > 0
+                    OR ${transactions.freight_paid} = true
+                  )
+                  AND ${transactions.description} ~* 'vendor[[:space:]]+[1-9]'
+                )
+              )
               OR (
                 ${transactions.type} = 'dispatch_outbound_freight_settlement'
                 AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
@@ -8441,7 +8450,16 @@ var transactionsService = {
         and11(
           sql13`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
           sql13`(
-              ${transactions.type} = 'dispatch_return_freight_settlement'
+              (
+                ${transactions.type} = 'dispatch_return_freight_settlement'
+                AND NOT (
+                  (
+                    COALESCE(CAST(${transactions.paid_amount} AS NUMERIC), 0) > 0
+                    OR ${transactions.freight_paid} = true
+                  )
+                  AND ${transactions.description} ~* 'vendor[[:space:]]+[1-9]'
+                )
+              )
               OR (
                 ${transactions.type} = 'dispatch_outbound_freight_settlement'
                 AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
