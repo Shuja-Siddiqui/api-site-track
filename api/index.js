@@ -8767,9 +8767,12 @@ ${lossNotes.join("\n")}`;
     return await db.transaction(execute);
   },
   // Create sale return transaction (inverse of purchase return).
-  // Goods / AR only — no purchase inbound-freight clear. Dispatch return reuses this as-is.
+  // Dispatch return reuses this with stock_destination=client — goods/AR only there;
+  // return freight on the SR row is simple (warehouse) sale return only.
   async createSaleReturnTransaction(transactionData, returns, existingTx) {
     const { batchInventoryService: batchInventoryService2 } = await Promise.resolve().then(() => (init_batchInventoryService(), batchInventoryService_exports));
+    const isDispatchSaleReturnLeg = transactionData.stock_destination === "client";
+    const allowTxnReturnFreight = !isDispatchSaleReturnLeg;
     const execute = async (tx) => {
       try {
         if (!transactionData.source_account_id) {
@@ -8785,21 +8788,70 @@ ${lossNotes.join("\n")}`;
         if (!sourceAccount) {
           throw new Error("Source account not found");
         }
+        const freightAmount = allowTxnReturnFreight ? toNumber(transactionData.freight_amount) : 0;
+        const freightPaid = allowTxnReturnFreight ? transactionData.freight_paid === true : false;
+        const freightSourceAccountId = allowTxnReturnFreight && freightAmount > 0 && freightPaid ? transactionData.freight_source_account_id || null : null;
+        const rawCompanyShare = transactionData.freight_company_share;
+        const freightCompanyShare = rawCompanyShare !== void 0 && rawCompanyShare !== null && rawCompanyShare !== "" ? toNumber(rawCompanyShare) : freightPaid && freightSourceAccountId ? freightAmount : 0;
+        const { freight_company_share: _fcs, ...transactionDataForInsert } = transactionData;
+        const freightCashDebitPreview = freightAmount > 0 && freightPaid && !!freightSourceAccountId ? Math.max(0, freightCompanyShare) : 0;
+        const isFreightSplit = freightCashDebitPreview > 5e-3 && freightAmount - freightCashDebitPreview > 5e-3;
+        const persistedFreightAmount = isFreightSplit ? freightCashDebitPreview : freightAmount;
         const processedTransaction = await insertWithDefaults("transactions", {
-          ...transactionData,
+          ...transactionDataForInsert,
           type: "sale_return",
-          paid_amount: transactionData.paid_amount || "0.00"
+          paid_amount: transactionData.paid_amount || "0.00",
+          freight_amount: allowTxnReturnFreight ? persistedFreightAmount.toFixed(2) : "0.00",
+          freight_paid: allowTxnReturnFreight && freightAmount > 0 ? freightPaid : false,
+          freight_source_account_id: allowTxnReturnFreight ? freightSourceAccountId : null
         });
         const totalAmount = parseFloat(processedTransaction.total_amount?.toString() || "0");
         const paidAmount = parseFloat(processedTransaction.paid_amount?.toString() || "0");
         processedTransaction.remaining_payment = (totalAmount - paidAmount).toFixed(2);
         const currentSourceBalance = parseFloat(sourceAccount.balance.toString());
-        const newSourceBalance = currentSourceBalance - paidAmount;
-        if (newSourceBalance < 0) {
-          throw new Error(`Insufficient balance in source account. Available: ${currentSourceBalance}, Required: ${paidAmount}`);
+        let newSourceBalance = currentSourceBalance - paidAmount;
+        let freightAccountOpening = 0;
+        let freightAccountClosing = 0;
+        const freightCashDebit = freightCashDebitPreview;
+        const freightCashMoved = freightCashDebit > 5e-3;
+        if (freightCashMoved) {
+          if (freightSourceAccountId === transactionData.source_account_id) {
+            newSourceBalance = currentSourceBalance - paidAmount - freightCashDebit;
+            if (newSourceBalance < 0) {
+              throw new Error(
+                `Insufficient balance to pay refund and return freight of ${freightCashDebit.toFixed(2)}. Account balance ${currentSourceBalance.toFixed(2)} is not enough after refund ${paidAmount.toFixed(2)}.`
+              );
+            }
+            freightAccountOpening = currentSourceBalance;
+            freightAccountClosing = newSourceBalance;
+          } else {
+            const [freightAccount] = await tx.select({ id: accounts.id, name: accounts.name, balance: accounts.balance }).from(accounts).where(eq12(accounts.id, freightSourceAccountId));
+            if (!freightAccount) {
+              throw new Error("Freight source account not found");
+            }
+            freightAccountOpening = parseFloat(freightAccount.balance.toString());
+            freightAccountClosing = freightAccountOpening - freightCashDebit;
+            if (freightAccountClosing < 0) {
+              throw new Error(
+                `Insufficient balance to pay return freight of ${freightCashDebit.toFixed(2)} from "${freightAccount.name}". Available balance: ${freightAccountOpening.toFixed(2)}.`
+              );
+            }
+          }
+        } else if (newSourceBalance < 0) {
+          throw new Error(
+            `Insufficient balance in source account. Available: ${currentSourceBalance}, Required: ${paidAmount}`
+          );
         }
-        processedTransaction.opening_balance = currentSourceBalance.toString();
-        processedTransaction.closing_balance = newSourceBalance.toString();
+        if (paidAmount !== 0 || freightCashMoved && freightSourceAccountId === transactionData.source_account_id) {
+          processedTransaction.opening_balance = currentSourceBalance.toString();
+          processedTransaction.closing_balance = newSourceBalance.toString();
+        } else if (freightCashMoved) {
+          processedTransaction.opening_balance = freightAccountOpening.toString();
+          processedTransaction.closing_balance = freightAccountClosing.toString();
+        } else {
+          processedTransaction.opening_balance = currentSourceBalance.toString();
+          processedTransaction.closing_balance = newSourceBalance.toString();
+        }
         const [newTransaction] = await tx.insert(transactions).values(processedTransaction).returning();
         const saleReturnInvoiceNumber = processedTransaction.sale_invoice_number?.trim();
         let finalSaleReturnInvoiceNumber = saleReturnInvoiceNumber;
@@ -8918,7 +8970,7 @@ ${lossNotes.join("\n")}`;
           notesParts.push(productNote);
         }
         const baseNote = notesParts.join("\n");
-        const finalNote = transactionData.description ? `${baseNote}
+        let finalNote = transactionData.description ? `${baseNote}
 ${transactionData.description}` : baseNote;
         await tx.update(transactions).set({
           description: finalNote,
@@ -8937,12 +8989,26 @@ ${transactionData.description}` : baseNote;
           }
         }
         await tx.update(accounts).set({
-          balance: newSourceBalance,
+          balance: newSourceBalance.toFixed(2),
           updated_at: sql13`now()`
         }).where(eq12(accounts.id, transactionData.source_account_id));
-        if (totalProfitLoss !== 0) {
+        if (freightCashMoved && freightSourceAccountId && freightSourceAccountId !== transactionData.source_account_id) {
+          await tx.update(accounts).set({
+            balance: freightAccountClosing.toFixed(2),
+            updated_at: sql13`now()`
+          }).where(eq12(accounts.id, freightSourceAccountId));
+        }
+        const returnFreightLoss = allowTxnReturnFreight && freightCashMoved ? freightCashDebit : 0;
+        const combinedProfitLoss = totalProfitLoss - returnFreightLoss;
+        if (returnFreightLoss > 5e-3) {
+          const clientShareNote = freightAmount - returnFreightLoss > 5e-3 ? ` (of ${freightAmount.toFixed(2)} total; client share ${(freightAmount - returnFreightLoss).toFixed(2)})` : "";
+          finalNote = `${finalNote}
+Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShareNote}`;
+        }
+        if (combinedProfitLoss !== 0 || returnFreightLoss > 5e-3) {
           await tx.update(transactions).set({
-            profit_loss: totalProfitLoss.toFixed(2),
+            profit_loss: combinedProfitLoss.toFixed(2),
+            description: finalNote,
             updated_at: sql13`now()`
           }).where(eq12(transactions.id, newTransaction.id));
         }
@@ -8969,7 +9035,8 @@ ${transactionData.description}` : baseNote;
    * - Freight lives only on outbound_freight / return_freight settlement legs here.
    * - createPurchaseReturnTransaction is called with stock_destination=client
    *   (blocks PR-row return freight; inbound purchase freight is never cleared there).
-   * - createSaleReturnTransaction is goods-only.
+   * - createSaleReturnTransaction is called with stock_destination=client
+   *   (blocks SR-row return freight; dispatch freight stays on settlement legs).
    */
   async createClientDispatchReturn(payload) {
     const { batchInventoryService: batchInventoryService2 } = await Promise.resolve().then(() => (init_batchInventoryService(), batchInventoryService_exports));
@@ -9204,7 +9271,7 @@ ${transactionData.description}` : baseNote;
             if (companyOnAp) apDelta += split.company;
             if (split.vendor > 1e-5) apDelta -= split.vendor;
             arDelta = split.client - split.amount;
-            if (split.company > 1e-5 && split.company_pay === "bank") {
+            if (split.company > 1e-5 && (split.company_pay === "bank" || split.company_pay === "ap")) {
               arDelta += split.company;
             }
           } else if (originalCompanyPaidFreight) {
@@ -9256,7 +9323,13 @@ ${transactionData.description}` : baseNote;
         let outboundNote = null;
         if (kind === "outbound") {
           if (originalClientPaidFreight) {
-            outboundNote = split.company > 1e-5 && split.company_pay === "bank" ? "residual AP only (client paid original; AR refund vendor; company settled via bank)" : "residual AP only (client paid original; AR refund co+ve overpay)";
+            if (split.company > 1e-5 && split.company_pay === "bank") {
+              outboundNote = "residual AP only (client paid original; AR refund vendor; company settled via bank)";
+            } else if (split.company > 1e-5 && split.company_pay === "ap") {
+              outboundNote = "residual AP only (client paid original; AR refund vendor; company on vendor bill)";
+            } else {
+              outboundNote = "residual AP only (client paid original; AR refund co+ve overpay)";
+            }
           } else if (originalCompanyPaidFreight) {
             outboundNote = companyOnAp ? "cleared AR only (company paid original; residual AP; company on vendor bill)" : "cleared AR only (company paid original; residual AP; company expense recognized; no outbound cash)";
           } else {
@@ -9891,7 +9964,14 @@ var transactionsController = {
         discount: r.discount ?? void 0,
         discount_per_unit: r.discount_per_unit ?? void 0
       }));
-      const result = await transactionsService.createSaleReturnTransaction(transactionData, normalizedReturns);
+      const freightCompanyShare = bodyWithType.freight_company_share;
+      const result = await transactionsService.createSaleReturnTransaction(
+        {
+          ...transactionData,
+          ...freightCompanyShare !== void 0 && freightCompanyShare !== null ? { freight_company_share: freightCompanyShare } : {}
+        },
+        normalizedReturns
+      );
       res.status(201).json({
         success: true,
         data: result,
@@ -9906,10 +9986,12 @@ var transactionsController = {
           errors: error.errors
         });
       }
-      res.status(500).json({
+      const detail = error instanceof Error ? error.message : "Unknown error";
+      const isClientError = /insufficient balance|not found|required|cannot exceed|must be/i.test(detail);
+      res.status(isClientError ? 400 : 500).json({
         success: false,
-        message: "Failed to create sale return transaction",
-        error: error instanceof Error ? error.message : "Unknown error"
+        message: detail,
+        error: detail
       });
     }
   },

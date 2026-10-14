@@ -641,7 +641,17 @@ export const transactionsController = {
         discount: r.discount ?? undefined,
         discount_per_unit: r.discount_per_unit ?? undefined,
       }));
-      const result = await transactionsService.createSaleReturnTransaction(transactionData, normalizedReturns);
+      // Optional split: company share of return freight (cash debit); rest is client share
+      const freightCompanyShare = bodyWithType.freight_company_share;
+      const result = await transactionsService.createSaleReturnTransaction(
+        {
+          ...transactionData,
+          ...(freightCompanyShare !== undefined && freightCompanyShare !== null
+            ? { freight_company_share: freightCompanyShare }
+            : {}),
+        } as any,
+        normalizedReturns
+      );
 
       res.status(201).json({
         success: true,
@@ -650,19 +660,22 @@ export const transactionsController = {
       });
     } catch (error) {
       console.error('Error creating sale return transaction:', error);
-      
+
       if (error instanceof z.ZodError) {
         return res.status(400).json({
           success: false,
           message: 'Validation error',
-          errors: error.errors
+          errors: error.errors,
         });
       }
-      
-      res.status(500).json({
+
+      const detail = error instanceof Error ? error.message : 'Unknown error';
+      const isClientError =
+        /insufficient balance|not found|required|cannot exceed|must be/i.test(detail);
+      res.status(isClientError ? 400 : 500).json({
         success: false,
-        message: 'Failed to create sale return transaction',
-        error: error instanceof Error ? error.message : 'Unknown error'
+        message: detail,
+        error: detail,
       });
     }
   },
