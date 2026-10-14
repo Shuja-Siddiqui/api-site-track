@@ -560,9 +560,8 @@ export const accountsService = {
         );
 
       // Dispatch settlements store company freight on profit_loss (freight_amount is 0).
-      // Case 1 outbound PL excluded (AP/AR clear already balanced cash).
-      // Case 2/3 outbound PL stays. Return PL stays unless company cash is paired with
-      // vendor AP share on the same return row (would double-count on TB).
+      // Include ALL outbound/return rows with company PL < 0. Return client/vendor shares
+      // are cash advances (BS only); company PL is the real freight expense.
       const settlementFreightResult = await db
         .select({
           total: sql<number>`COALESCE(SUM(ABS(CAST(${transactions.profit_loss} AS NUMERIC))), 0)`,
@@ -571,27 +570,17 @@ export const accountsService = {
         .where(
           and(
             sql`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
-            sql`(
-              (
-                ${transactions.type} = 'dispatch_return_freight_settlement'
-                AND NOT (
-                  (
-                    COALESCE(CAST(${transactions.paid_amount} AS NUMERIC), 0) > 0
-                    OR ${transactions.freight_paid} = true
-                  )
-                  AND ${transactions.description} ~* 'vendor[[:space:]]+[1-9]'
-                )
-              )
-              OR (
-                ${transactions.type} = 'dispatch_outbound_freight_settlement'
-                AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
-              )
+            sql`${transactions.type} IN (
+              'dispatch_return_freight_settlement',
+              'dispatch_outbound_freight_settlement'
             )`
           )
         );
 
       // Freight billed to client for reimbursement (sale freight unpaid on AR).
       // Net Freight Paid = gross − recovered so TB does not keep reimbursed freight as expense.
+      // Return settlement remaining_payment is client AR (cash advance / receivable) — BS only,
+      // not an expense recovery (company expense stays on profit_loss).
       const freightRecoveredResult = await db
         .select({
           total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
@@ -605,19 +594,6 @@ export const accountsService = {
           )
         );
 
-      // Return freight client share billed on settlement (remaining_payment).
-      const settlementFreightRecoveredResult = await db
-        .select({
-          total: sql<number>`COALESCE(SUM(CAST(${transactions.remaining_payment} AS NUMERIC)), 0)`,
-        })
-        .from(transactions)
-        .where(
-          and(
-            eq(transactions.type, 'dispatch_return_freight_settlement'),
-            sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
-          )
-        );
-
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
       const totalFixedUtility = parseFloat(String(fixedUtilityExpenses[0]?.total || 0));
       const totalFixedExpense = parseFloat(String(fixedExpenseExpenses[0]?.total || 0));
@@ -627,9 +603,9 @@ export const accountsService = {
       const totalFreightPaidGross =
         parseFloat(String(freightPaidResult[0]?.total || 0)) +
         parseFloat(String(settlementFreightResult[0]?.total || 0));
-      const totalFreightRecovered =
-        parseFloat(String(freightRecoveredResult[0]?.total || 0)) +
-        parseFloat(String(settlementFreightRecoveredResult[0]?.total || 0));
+      const totalFreightRecovered = parseFloat(
+        String(freightRecoveredResult[0]?.total || 0)
+      );
       const totalFreightPaid = Math.max(0, totalFreightPaidGross - totalFreightRecovered);
       
       const totalExpenses =

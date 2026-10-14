@@ -3258,8 +3258,7 @@ export const transactionsService = {
           )
         );
 
-      // Case 1 outbound PL excluded. Case 2/3 outbound kept. Return PL excluded when
-      // company cash is paired with vendor AP share on the same return row.
+      // All outbound/return company PL < 0. Return client/vendor cash advances are BS only.
       const [settlementFreightResult] = await db
         .select({
           count: count(),
@@ -3269,21 +3268,9 @@ export const transactionsService = {
         .where(
           and(
             sql`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
-            sql`(
-              (
-                ${transactions.type} = 'dispatch_return_freight_settlement'
-                AND NOT (
-                  (
-                    COALESCE(CAST(${transactions.paid_amount} AS NUMERIC), 0) > 0
-                    OR ${transactions.freight_paid} = true
-                  )
-                  AND ${transactions.description} ~* 'vendor[[:space:]]+[1-9]'
-                )
-              )
-              OR (
-                ${transactions.type} = 'dispatch_outbound_freight_settlement'
-                AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
-              )
+            sql`${transactions.type} IN (
+              'dispatch_return_freight_settlement',
+              'dispatch_outbound_freight_settlement'
             )`
           )
         );
@@ -3301,24 +3288,11 @@ export const transactionsService = {
           )
         );
 
-      const [settlementFreightRecoveredResult] = await db
-        .select({
-          totalAmount: sql<number>`COALESCE(SUM(CAST(${transactions.remaining_payment} AS NUMERIC)), 0)`,
-        })
-        .from(transactions)
-        .where(
-          and(
-            eq(transactions.type, 'dispatch_return_freight_settlement'),
-            sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
-          )
-        );
-
+      // Return remaining_payment is client AR (advance), not freight expense recovery.
       const freightPaidGross =
         (Number(freightPaidGrossResult?.totalAmount) || 0) +
         (Number(settlementFreightResult?.totalAmount) || 0);
-      const freightRecovered =
-        (Number(freightRecoveredResult?.totalAmount) || 0) +
-        (Number(settlementFreightRecoveredResult?.totalAmount) || 0);
+      const freightRecovered = Number(freightRecoveredResult?.totalAmount) || 0;
       const freightPaidTotal = Math.max(0, freightPaidGross - freightRecovered);
 
       return {
@@ -4273,7 +4247,8 @@ export const transactionsService = {
 
       const parseFreightSplit = (
         raw: typeof payload.outbound_freight | typeof payload.return_freight,
-        label: string
+        label: string,
+        kind: 'outbound' | 'return'
       ): FreightSplit | null => {
         if (!raw) return null;
         const amount = toNumber(raw.amount);
@@ -4292,6 +4267,16 @@ export const transactionsService = {
           (raw.source_account_id as string | null | undefined) || null;
         if (company > 0.00001 && company_pay === 'bank' && !source_account_id) {
           throw new Error(`${label}: select bank/cash account for company share`);
+        }
+        // Return client/vendor shares = company pays transporter from bank, recovers on AR/AP.
+        if (
+          kind === 'return' &&
+          (client > 0.00001 || vendor > 0.00001) &&
+          !source_account_id
+        ) {
+          throw new Error(
+            `${label}: select bank/cash account — client/vendor shares are paid from company account and recovered on AR/AP`
+          );
         }
         return { amount, company, client, vendor, company_pay, source_account_id };
       };
@@ -4399,6 +4384,13 @@ export const transactionsService = {
         ) {
           bankDelta -= split.company;
         }
+        // Return: client/vendor shares are company cash advances (recover on AR / AP later).
+        if (kind === 'return' && split.client > 0.00001) {
+          bankDelta -= split.client;
+        }
+        if (kind === 'return' && split.vendor > 0.00001) {
+          bankDelta -= split.vendor;
+        }
 
         if (kind === 'outbound') {
           if (originalClientPaidFreight) {
@@ -4423,10 +4415,16 @@ export const transactionsService = {
             if (split.vendor > 0.00001) apDelta -= split.vendor;
             arDelta = split.client - split.amount;
           } else {
-            // Case 1: clear form outbound from AR/AP (vendor freight was billed), then residual.
-            // AP: −clear + company_on_bill (vendor/client portions leave AP via clear).
-            // AR: −clear + client share.
-            apDelta = (companyOnAp ? split.company : 0) - split.amount;
+            // Case 1: vendor paid transporter — reimburse vendor for company+client shares.
+            // Clear billed freight from AP/AR, then:
+            // AP: +company (if on vendor bill) +client (collect from client, remit to vendor).
+            //     Vendor share stays cleared (vendor absorbs — not paid back).
+            //     Company bank share is cash to vendor now (not left on AP).
+            // AR: +client share (client reimburses us).
+            apDelta =
+              (companyOnAp ? split.company : 0) +
+              (split.client > 0.00001 ? split.client : 0) -
+              split.amount;
             arDelta = split.client - split.amount;
           }
         } else {
@@ -4510,7 +4508,7 @@ export const transactionsService = {
               ? 'cleared AR only (company paid original; residual AP; company on vendor bill)'
               : 'cleared AR only (company paid original; residual AP; company expense recognized; no outbound cash)';
           } else {
-            outboundNote = `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)`;
+            outboundNote = `cleared ${split.amount.toFixed(2)} (Case 1: remittance to vendor = company+client; vendor share absorbed)`;
           }
         }
         const desc = [
@@ -4578,8 +4576,16 @@ export const transactionsService = {
       };
 
       const vendorApId = await resolveVendorApId();
-      const outboundSplit = parseFreightSplit(payload.outbound_freight, 'Outbound freight');
-      const returnSplit = parseFreightSplit(payload.return_freight, 'Return freight');
+      const outboundSplit = parseFreightSplit(
+        payload.outbound_freight,
+        'Outbound freight',
+        'outbound'
+      );
+      const returnSplit = parseFreightSplit(
+        payload.return_freight,
+        'Return freight',
+        'return'
+      );
 
       let outboundSettlement: Transaction | null = null;
       let returnSettlement: Transaction | null = null;

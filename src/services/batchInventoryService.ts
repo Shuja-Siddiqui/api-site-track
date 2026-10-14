@@ -111,6 +111,7 @@ export const batchInventoryService = {
           // From purchase line — batch price is after discount
           discount: transactionProductJunction.discount,
           discount_per_unit: transactionProductJunction.discount_per_unit,
+          purchase_freight_amount: transactions.freight_amount,
         })
         .from(batchInventory)
         .leftJoin(productsInventory, eq(batchInventory.product_id, productsInventory.id))
@@ -118,6 +119,7 @@ export const batchInventoryService = {
           accountReceivables,
           eq(batchInventory.location_account_receivable_id, accountReceivables.id)
         )
+        .leftJoin(transactions, eq(batchInventory.transaction_id, transactions.id))
         // Only the original purchase line — sale_return / other junctions share batch_id and would duplicate rows
         .leftJoin(
           transactionProductJunction,
@@ -133,7 +135,47 @@ export const batchInventoryService = {
         .where(and(...conditions))
         .orderBy(asc(batchInventory.purchase_price_per_unit), asc(batchInventory.purchase_date));
 
-      return batches;
+      // Allocate purchase freight across batches by original quantity (same purchase txn)
+      const purchaseIds = Array.from(
+        new Set(batches.map((b) => b.transaction_id).filter(Boolean))
+      ) as string[];
+      const purchaseQtyMap = new Map<string, number>();
+      if (purchaseIds.length > 0) {
+        const qtyRows = await db
+          .select({
+            transaction_id: batchInventory.transaction_id,
+            total_qty: sql<number>`COALESCE(SUM(${batchInventory.original_quantity}::numeric), 0)`,
+          })
+          .from(batchInventory)
+          .where(inArray(batchInventory.transaction_id, purchaseIds))
+          .groupBy(batchInventory.transaction_id);
+        for (const row of qtyRows) {
+          purchaseQtyMap.set(row.transaction_id, Number(row.total_qty) || 0);
+        }
+      }
+
+      return batches.map((b) => {
+        const freightAmt = Number(b.purchase_freight_amount ?? 0) || 0;
+        const purchaseQty = purchaseQtyMap.get(b.transaction_id) || 0;
+        const batchQty = Number(b.original_quantity ?? 0) || 0;
+        const freightPerUnit =
+          freightAmt > 0 && purchaseQty > 0 ? freightAmt / purchaseQty : 0;
+        const freightForBatch =
+          freightAmt > 0 && purchaseQty > 0
+            ? freightAmt * (batchQty / purchaseQty)
+            : 0;
+        const cost = Number(b.purchase_price_per_unit ?? 0) || 0;
+        const productTotal = Number(b.purchase_total_price ?? 0) || 0;
+
+        return {
+          ...b,
+          purchase_total_qty: purchaseQty.toFixed(2),
+          freight_per_unit: freightPerUnit.toFixed(4),
+          freight_amount: freightForBatch.toFixed(2),
+          cost_plus_freight_per_unit: (cost + freightPerUnit).toFixed(4),
+          total_with_freight: (productTotal + freightForBatch).toFixed(2),
+        };
+      });
     } catch (error) {
       console.error('Error in getBatchesByProduct service:', error);
       throw error;

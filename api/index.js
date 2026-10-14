@@ -1126,11 +1126,12 @@ var init_batchInventoryService = __esm({
             product_name: productsInventory.name,
             // From purchase line — batch price is after discount
             discount: transactionProductJunction.discount,
-            discount_per_unit: transactionProductJunction.discount_per_unit
+            discount_per_unit: transactionProductJunction.discount_per_unit,
+            purchase_freight_amount: transactions.freight_amount
           }).from(batchInventory).leftJoin(productsInventory, eq2(batchInventory.product_id, productsInventory.id)).leftJoin(
             accountReceivables,
             eq2(batchInventory.location_account_receivable_id, accountReceivables.id)
-          ).leftJoin(
+          ).leftJoin(transactions, eq2(batchInventory.transaction_id, transactions.id)).leftJoin(
             transactionProductJunction,
             and2(
               eq2(batchInventory.id, transactionProductJunction.batch_id),
@@ -1141,7 +1142,36 @@ var init_batchInventoryService = __esm({
               )
             )
           ).where(and2(...conditions)).orderBy(asc(batchInventory.purchase_price_per_unit), asc(batchInventory.purchase_date));
-          return batches;
+          const purchaseIds = Array.from(
+            new Set(batches.map((b) => b.transaction_id).filter(Boolean))
+          );
+          const purchaseQtyMap = /* @__PURE__ */ new Map();
+          if (purchaseIds.length > 0) {
+            const qtyRows = await db.select({
+              transaction_id: batchInventory.transaction_id,
+              total_qty: sql3`COALESCE(SUM(${batchInventory.original_quantity}::numeric), 0)`
+            }).from(batchInventory).where(inArray2(batchInventory.transaction_id, purchaseIds)).groupBy(batchInventory.transaction_id);
+            for (const row of qtyRows) {
+              purchaseQtyMap.set(row.transaction_id, Number(row.total_qty) || 0);
+            }
+          }
+          return batches.map((b) => {
+            const freightAmt = Number(b.purchase_freight_amount ?? 0) || 0;
+            const purchaseQty = purchaseQtyMap.get(b.transaction_id) || 0;
+            const batchQty = Number(b.original_quantity ?? 0) || 0;
+            const freightPerUnit = freightAmt > 0 && purchaseQty > 0 ? freightAmt / purchaseQty : 0;
+            const freightForBatch = freightAmt > 0 && purchaseQty > 0 ? freightAmt * (batchQty / purchaseQty) : 0;
+            const cost = Number(b.purchase_price_per_unit ?? 0) || 0;
+            const productTotal = Number(b.purchase_total_price ?? 0) || 0;
+            return {
+              ...b,
+              purchase_total_qty: purchaseQty.toFixed(2),
+              freight_per_unit: freightPerUnit.toFixed(4),
+              freight_amount: freightForBatch.toFixed(2),
+              cost_plus_freight_per_unit: (cost + freightPerUnit).toFixed(4),
+              total_with_freight: (productTotal + freightForBatch).toFixed(2)
+            };
+          });
         } catch (error) {
           console.error("Error in getBatchesByProduct service:", error);
           throw error;
@@ -2244,21 +2274,9 @@ var accountsService = {
       }).from(transactions).where(
         and(
           sql2`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
-          sql2`(
-              (
-                ${transactions.type} = 'dispatch_return_freight_settlement'
-                AND NOT (
-                  (
-                    COALESCE(CAST(${transactions.paid_amount} AS NUMERIC), 0) > 0
-                    OR ${transactions.freight_paid} = true
-                  )
-                  AND ${transactions.description} ~* 'vendor[[:space:]]+[1-9]'
-                )
-              )
-              OR (
-                ${transactions.type} = 'dispatch_outbound_freight_settlement'
-                AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
-              )
+          sql2`${transactions.type} IN (
+              'dispatch_return_freight_settlement',
+              'dispatch_outbound_freight_settlement'
             )`
         )
       );
@@ -2271,14 +2289,6 @@ var accountsService = {
           inArray(transactions.type, ["sale", "advance_sale_inventory"])
         )
       );
-      const settlementFreightRecoveredResult = await db.select({
-        total: sql2`COALESCE(SUM(CAST(${transactions.remaining_payment} AS NUMERIC)), 0)`
-      }).from(transactions).where(
-        and(
-          eq(transactions.type, "dispatch_return_freight_settlement"),
-          sql2`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
-        )
-      );
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
       const totalFixedUtility = parseFloat(String(fixedUtilityExpenses[0]?.total || 0));
       const totalFixedExpense = parseFloat(String(fixedExpenseExpenses[0]?.total || 0));
@@ -2286,7 +2296,9 @@ var accountsService = {
       const totalOtherExpense = parseFloat(String(otherExpenses[0]?.total || 0));
       const totalLostAndDamage = parseFloat(String(lostAndDamageExpenses[0]?.total || 0));
       const totalFreightPaidGross = parseFloat(String(freightPaidResult[0]?.total || 0)) + parseFloat(String(settlementFreightResult[0]?.total || 0));
-      const totalFreightRecovered = parseFloat(String(freightRecoveredResult[0]?.total || 0)) + parseFloat(String(settlementFreightRecoveredResult[0]?.total || 0));
+      const totalFreightRecovered = parseFloat(
+        String(freightRecoveredResult[0]?.total || 0)
+      );
       const totalFreightPaid = Math.max(0, totalFreightPaidGross - totalFreightRecovered);
       const totalExpenses = totalPayroll + totalFixedUtility + totalFixedExpense + totalMiscellaneous + totalOtherExpense + totalLostAndDamage + totalFreightPaid;
       const accountPayablesPositive = await db.select({
@@ -8454,21 +8466,9 @@ var transactionsService = {
       }).from(transactions).where(
         and11(
           sql13`CAST(${transactions.profit_loss} AS NUMERIC) < 0`,
-          sql13`(
-              (
-                ${transactions.type} = 'dispatch_return_freight_settlement'
-                AND NOT (
-                  (
-                    COALESCE(CAST(${transactions.paid_amount} AS NUMERIC), 0) > 0
-                    OR ${transactions.freight_paid} = true
-                  )
-                  AND ${transactions.description} ~* 'vendor[[:space:]]+[1-9]'
-                )
-              )
-              OR (
-                ${transactions.type} = 'dispatch_outbound_freight_settlement'
-                AND ${transactions.description} ~* 'residual AP only|cleared AR only|company expense recognized'
-              )
+          sql13`${transactions.type} IN (
+              'dispatch_return_freight_settlement',
+              'dispatch_outbound_freight_settlement'
             )`
         )
       );
@@ -8481,16 +8481,8 @@ var transactionsService = {
           inArray6(transactions.type, ["sale", "advance_sale_inventory"])
         )
       );
-      const [settlementFreightRecoveredResult] = await db.select({
-        totalAmount: sql13`COALESCE(SUM(CAST(${transactions.remaining_payment} AS NUMERIC)), 0)`
-      }).from(transactions).where(
-        and11(
-          eq12(transactions.type, "dispatch_return_freight_settlement"),
-          sql13`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
-        )
-      );
       const freightPaidGross = (Number(freightPaidGrossResult?.totalAmount) || 0) + (Number(settlementFreightResult?.totalAmount) || 0);
-      const freightRecovered = (Number(freightRecoveredResult?.totalAmount) || 0) + (Number(settlementFreightRecoveredResult?.totalAmount) || 0);
+      const freightRecovered = Number(freightRecoveredResult?.totalAmount) || 0;
       const freightPaidTotal = Math.max(0, freightPaidGross - freightRecovered);
       return {
         totalTransactions: totalCountResult.count,
@@ -9022,7 +9014,7 @@ ${transactionData.description}` : baseNote;
         auditTxn.sale_invoice_number = srNumber;
         saleReturnResult = auditTxn;
       }
-      const parseFreightSplit = (raw, label) => {
+      const parseFreightSplit = (raw, label, kind) => {
         if (!raw) return null;
         const amount = toNumber(raw.amount);
         if (!(amount > 0)) return null;
@@ -9039,6 +9031,11 @@ ${transactionData.description}` : baseNote;
         const source_account_id = raw.source_account_id || null;
         if (company > 1e-5 && company_pay === "bank" && !source_account_id) {
           throw new Error(`${label}: select bank/cash account for company share`);
+        }
+        if (kind === "return" && (client > 1e-5 || vendor > 1e-5) && !source_account_id) {
+          throw new Error(
+            `${label}: select bank/cash account \u2014 client/vendor shares are paid from company account and recovered on AR/AP`
+          );
         }
         return { amount, company, client, vendor, company_pay, source_account_id };
       };
@@ -9092,6 +9089,12 @@ ${transactionData.description}` : baseNote;
         if (split.company > 1e-5 && split.company_pay === "bank" && !skipOutboundCompanyCash) {
           bankDelta -= split.company;
         }
+        if (kind === "return" && split.client > 1e-5) {
+          bankDelta -= split.client;
+        }
+        if (kind === "return" && split.vendor > 1e-5) {
+          bankDelta -= split.vendor;
+        }
         if (kind === "outbound") {
           if (originalClientPaidFreight) {
             if (companyOnAp) apDelta += split.company;
@@ -9105,7 +9108,7 @@ ${transactionData.description}` : baseNote;
             if (split.vendor > 1e-5) apDelta -= split.vendor;
             arDelta = split.client - split.amount;
           } else {
-            apDelta = (companyOnAp ? split.company : 0) - split.amount;
+            apDelta = (companyOnAp ? split.company : 0) + (split.client > 1e-5 ? split.client : 0) - split.amount;
             arDelta = split.client - split.amount;
           }
         } else {
@@ -9153,7 +9156,7 @@ ${transactionData.description}` : baseNote;
           } else if (originalCompanyPaidFreight) {
             outboundNote = companyOnAp ? "cleared AR only (company paid original; residual AP; company on vendor bill)" : "cleared AR only (company paid original; residual AP; company expense recognized; no outbound cash)";
           } else {
-            outboundNote = `cleared ${split.amount.toFixed(2)} (form outbound; was on purchase/sale freight)`;
+            outboundNote = `cleared ${split.amount.toFixed(2)} (Case 1: remittance to vendor = company+client; vendor share absorbed)`;
           }
         }
         const desc16 = [
@@ -9197,8 +9200,16 @@ ${transactionData.description}` : baseNote;
         return row;
       };
       const vendorApId = await resolveVendorApId();
-      const outboundSplit = parseFreightSplit(payload.outbound_freight, "Outbound freight");
-      const returnSplit = parseFreightSplit(payload.return_freight, "Return freight");
+      const outboundSplit = parseFreightSplit(
+        payload.outbound_freight,
+        "Outbound freight",
+        "outbound"
+      );
+      const returnSplit = parseFreightSplit(
+        payload.return_freight,
+        "Return freight",
+        "return"
+      );
       let outboundSettlement = null;
       let returnSettlement = null;
       if (hasSaleReturns && (destination === "vendor" || destination === "warehouse_then_vendor")) {
