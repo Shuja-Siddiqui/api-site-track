@@ -19,6 +19,7 @@
     "flush:dispatch": "node scripts/flush-dispatch-test-data.mjs",
     "flush:ops": "node scripts/flush-ops-data.js",
     "case1:purchase": "node scripts/case1-vendor-freight-purchase.mjs",
+    "db:dispatch-goods-types": "node scripts/add-dispatch-goods-types-enum.js",
     "case1:matrix": "node scripts/case1-matrix-test.mjs",
     "case2:purchase": "node scripts/case2-company-freight-purchase.mjs",
     "case3:purchase": "node scripts/case3-client-freight-purchase.mjs",

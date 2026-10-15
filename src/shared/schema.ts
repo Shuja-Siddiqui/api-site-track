@@ -42,7 +42,11 @@ export const transactionTypeEnum = pgEnum("transaction_type", [
   "miscellaneous",
   "dispatch_freight_settlement",
   "dispatch_outbound_freight_settlement",
-  "dispatch_return_freight_settlement"
+  "dispatch_return_freight_settlement",
+  "dispatch_purchase",
+  "dispatch_sale",
+  "dispatch_purchase_return",
+  "dispatch_sale_return"
 ]);
 export const modeOfPaymentEnum = pgEnum("mode_of_payment", ["check", "cash", "bank_transfer", "pay_order"]);
 export const payableStatusEnum = pgEnum("payable_status", ["pending", "partial_pending", "paid"]);
@@ -571,7 +575,10 @@ const insertTransactionSchemaBase = createInsertSchema(transactions).omit({
     "advance_sale_inventory", "asset_purchase", "loan", "loan_return",
     "other_expense", "lost_and_damage", "pay_able", "receive_able",
     "payable_advance", "receivable_advance", "pay_able_client", "receive_able_vendor",
-    "payroll", "fixed_utility", "fixed_expense", "miscellaneous"
+    "payroll", "fixed_utility", "fixed_expense", "miscellaneous",
+    "dispatch_freight_settlement", "dispatch_outbound_freight_settlement",
+    "dispatch_return_freight_settlement",
+    "dispatch_purchase", "dispatch_sale", "dispatch_purchase_return", "dispatch_sale_return"
   ], { required_error: "Transaction type is required" }),
   source_account_id: z.string().nullable().optional(),
   destination_account_id: z.string().nullable().optional(),
