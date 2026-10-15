@@ -349,7 +349,10 @@ export const accountsService = {
           tx.receipt_invoice_number ||
           null;
         const parentLabel = String(tx.type || 'transaction').replace(/_/g, ' ');
-        const isSaleLike = tx.type === 'sale' || tx.type === 'advance_sale_inventory';
+        const isSaleLike =
+          tx.type === 'sale' ||
+          tx.type === 'advance_sale_inventory' ||
+          tx.type === 'dispatch_sale';
 
         // Sale + same-account company freight: 2 or 3 clear cash steps
         if (
@@ -607,14 +610,22 @@ export const accountsService = {
           total: sql<number>`COALESCE(SUM(CAST(${transactions.total_amount} AS NUMERIC)), 0)`,
         })
         .from(transactions)
-        .where(inArray(transactions.type, ['purchase', 'advance_purchase_inventory']));
+        .where(
+          inArray(transactions.type, [
+            'purchase',
+            'advance_purchase_inventory',
+            'dispatch_purchase',
+          ])
+        );
 
       const purchaseReturns = await db
         .select({
           total: sql<number>`COALESCE(SUM(CAST(${transactions.total_amount} AS NUMERIC)), 0)`,
         })
         .from(transactions)
-        .where(eq(transactions.type, 'purchase_return'));
+        .where(
+          inArray(transactions.type, ['purchase_return', 'dispatch_purchase_return'])
+        );
 
       const totalPurchases = parseFloat(String(purchases[0]?.total || 0));
       const totalPurchaseReturns = parseFloat(String(purchaseReturns[0]?.total || 0));
@@ -683,7 +694,7 @@ export const accountsService = {
               )
               OR (
                 ${transactions.freight_paid} = false
-                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory')
+                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory', 'dispatch_purchase')
               )
             )`
           )
@@ -707,9 +718,10 @@ export const accountsService = {
           )
         );
 
-      // Unpaid sale freight billed to client (on AR remaining).
-      // - Up to gross Freight Paid: treat as expense recovery (net freight expense down).
-      // - Excess over gross: freight income on CREDIT (AR↑ with no company cash out) so TB balances.
+      // Sale freight billed to client (expense recovery / billed income):
+      // - unpaid (freight_paid=false): on AR remaining
+      // - company-paid (paid + source): cash out already in Freight Paid; client still reimburses → recover
+      // Client-paid (paid, no source) is neither company expense nor recovery.
       // Return settlement remaining_payment is client AR (cash advance) — BS only, not recovery.
       const freightRecoveredResult = await db
         .select({
@@ -719,8 +731,18 @@ export const accountsService = {
         .where(
           and(
             sql`COALESCE(${transactions.freight_amount}, 0) > 0`,
-            sql`${transactions.freight_paid} = false`,
-            inArray(transactions.type, ['sale', 'advance_sale_inventory'])
+            inArray(transactions.type, [
+              'sale',
+              'advance_sale_inventory',
+              'dispatch_sale',
+            ]),
+            sql`(
+              ${transactions.freight_paid} = false
+              OR (
+                ${transactions.freight_paid} = true
+                AND ${transactions.freight_source_account_id} IS NOT NULL
+              )
+            )`
           )
         );
 
@@ -802,14 +824,20 @@ export const accountsService = {
           total: sql<number>`COALESCE(SUM(CAST(${transactions.total_amount} AS NUMERIC)), 0)`,
         })
         .from(transactions)
-        .where(inArray(transactions.type, ['sale', 'advance_sale_inventory']));
+        .where(
+          inArray(transactions.type, [
+            'sale',
+            'advance_sale_inventory',
+            'dispatch_sale',
+          ])
+        );
 
       const saleReturns = await db
         .select({
           total: sql<number>`COALESCE(SUM(CAST(${transactions.total_amount} AS NUMERIC)), 0)`,
         })
         .from(transactions)
-        .where(eq(transactions.type, 'sale_return'));
+        .where(inArray(transactions.type, ['sale_return', 'dispatch_sale_return']));
 
       const totalSales = parseFloat(String(sales[0]?.total || 0));
       const totalSaleReturns = parseFloat(String(saleReturns[0]?.total || 0));

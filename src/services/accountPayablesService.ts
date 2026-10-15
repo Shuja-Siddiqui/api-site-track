@@ -162,7 +162,7 @@ export const accountPayablesService = {
         totalRemaining: sql<number>`
           COALESCE(
             SUM(CASE 
-              WHEN ${transactions.type} IN ('purchase', 'payable_advance') 
+              WHEN ${transactions.type} IN ('purchase', 'payable_advance', 'dispatch_purchase') 
               THEN COALESCE(${transactions.remaining_payment}, 0) 
               ELSE 0 
             END) - 
@@ -172,7 +172,7 @@ export const accountPayablesService = {
               ELSE 0 
             END) -
             SUM(CASE 
-              WHEN ${transactions.type} = 'purchase_return' 
+              WHEN ${transactions.type} IN ('purchase_return', 'dispatch_purchase_return') 
               THEN COALESCE(${transactions.total_amount}, 0) 
               ELSE 0 
             END) +

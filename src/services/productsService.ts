@@ -302,7 +302,7 @@ export const productsService = {
       const purchaseTxnIds = [
         ...new Set(
           history
-            .filter((row) => row.type === 'purchase' && row.transaction_id)
+            .filter((row) => (row.type === 'purchase' || row.type === 'dispatch_purchase') && row.transaction_id)
             .map((row) => row.transaction_id as string)
         ),
       ];
@@ -318,7 +318,7 @@ export const productsService = {
           .where(
             and(
               inArray(transactionProductJunction.transaction_id, purchaseTxnIds),
-              eq(transactionProductJunction.type, 'purchase')
+              inArray(transactionProductJunction.type, ['purchase', 'dispatch_purchase'])
             )
           )
           .groupBy(transactionProductJunction.transaction_id);
@@ -338,7 +338,7 @@ export const productsService = {
 
         let freightPerUnit = 0;
         let freightForLine = 0;
-        if (row.type === 'purchase' && freightAmount > 0 && row.transaction_id) {
+        if ((row.type === 'purchase' || row.type === 'dispatch_purchase') && freightAmount > 0 && row.transaction_id) {
           const txnPurchaseQty = purchaseQtyByTxn.get(row.transaction_id) || 0;
           if (txnPurchaseQty > 0) {
             freightPerUnit = freightAmount / txnPurchaseQty;

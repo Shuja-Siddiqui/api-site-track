@@ -129,7 +129,11 @@ var init_schema = __esm({
       "miscellaneous",
       "dispatch_freight_settlement",
       "dispatch_outbound_freight_settlement",
-      "dispatch_return_freight_settlement"
+      "dispatch_return_freight_settlement",
+      "dispatch_purchase",
+      "dispatch_sale",
+      "dispatch_purchase_return",
+      "dispatch_sale_return"
     ]);
     modeOfPaymentEnum = pgEnum("mode_of_payment", ["check", "cash", "bank_transfer", "pay_order"]);
     payableStatusEnum = pgEnum("payable_status", ["pending", "partial_pending", "paid"]);
@@ -590,7 +594,14 @@ var init_schema = __esm({
         "payroll",
         "fixed_utility",
         "fixed_expense",
-        "miscellaneous"
+        "miscellaneous",
+        "dispatch_freight_settlement",
+        "dispatch_outbound_freight_settlement",
+        "dispatch_return_freight_settlement",
+        "dispatch_purchase",
+        "dispatch_sale",
+        "dispatch_purchase_return",
+        "dispatch_sale_return"
       ], { required_error: "Transaction type is required" }),
       source_account_id: z.string().nullable().optional(),
       destination_account_id: z.string().nullable().optional(),
@@ -2135,7 +2146,7 @@ var accountsService = {
         const paidTotal = Number(tx.paid_amount || 0) || 0;
         const invoice = tx.purchase_invoice_number || tx.sale_invoice_number || tx.payment_invoice_number || tx.receipt_invoice_number || null;
         const parentLabel = String(tx.type || "transaction").replace(/_/g, " ");
-        const isSaleLike = tx.type === "sale" || tx.type === "advance_sale_inventory";
+        const isSaleLike = tx.type === "sale" || tx.type === "advance_sale_inventory" || tx.type === "dispatch_sale";
         if (sameAccountFreight && isSaleLike && storedOpen !== null && !Number.isNaN(storedOpen) && storedClose !== null && !Number.isNaN(storedClose)) {
           const freightRecovered = Math.min(
             freightAmt,
@@ -2317,10 +2328,18 @@ var accountsService = {
       }));
       const purchases = await db.select({
         total: sql2`COALESCE(SUM(CAST(${transactions.total_amount} AS NUMERIC)), 0)`
-      }).from(transactions).where(inArray(transactions.type, ["purchase", "advance_purchase_inventory"]));
+      }).from(transactions).where(
+        inArray(transactions.type, [
+          "purchase",
+          "advance_purchase_inventory",
+          "dispatch_purchase"
+        ])
+      );
       const purchaseReturns = await db.select({
         total: sql2`COALESCE(SUM(CAST(${transactions.total_amount} AS NUMERIC)), 0)`
-      }).from(transactions).where(eq(transactions.type, "purchase_return"));
+      }).from(transactions).where(
+        inArray(transactions.type, ["purchase_return", "dispatch_purchase_return"])
+      );
       const totalPurchases = parseFloat(String(purchases[0]?.total || 0));
       const totalPurchaseReturns = parseFloat(String(purchaseReturns[0]?.total || 0));
       const totalInventory = totalPurchases - totalPurchaseReturns;
@@ -2354,7 +2373,7 @@ var accountsService = {
               )
               OR (
                 ${transactions.freight_paid} = false
-                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory')
+                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory', 'dispatch_purchase')
               )
             )`
         )
@@ -2375,8 +2394,18 @@ var accountsService = {
       }).from(transactions).where(
         and(
           sql2`COALESCE(${transactions.freight_amount}, 0) > 0`,
-          sql2`${transactions.freight_paid} = false`,
-          inArray(transactions.type, ["sale", "advance_sale_inventory"])
+          inArray(transactions.type, [
+            "sale",
+            "advance_sale_inventory",
+            "dispatch_sale"
+          ]),
+          sql2`(
+              ${transactions.freight_paid} = false
+              OR (
+                ${transactions.freight_paid} = true
+                AND ${transactions.freight_source_account_id} IS NOT NULL
+              )
+            )`
         )
       );
       const totalPayroll = parseFloat(String(payrollExpenses[0]?.total || 0));
@@ -2419,10 +2448,16 @@ var accountsService = {
       const totalDeposits = parseFloat(String(deposits[0]?.total || 0));
       const sales = await db.select({
         total: sql2`COALESCE(SUM(CAST(${transactions.total_amount} AS NUMERIC)), 0)`
-      }).from(transactions).where(inArray(transactions.type, ["sale", "advance_sale_inventory"]));
+      }).from(transactions).where(
+        inArray(transactions.type, [
+          "sale",
+          "advance_sale_inventory",
+          "dispatch_sale"
+        ])
+      );
       const saleReturns = await db.select({
         total: sql2`COALESCE(SUM(CAST(${transactions.total_amount} AS NUMERIC)), 0)`
-      }).from(transactions).where(eq(transactions.type, "sale_return"));
+      }).from(transactions).where(inArray(transactions.type, ["sale_return", "dispatch_sale_return"]));
       const totalSales = parseFloat(String(sales[0]?.total || 0));
       const totalSaleReturns = parseFloat(String(saleReturns[0]?.total || 0));
       const netSales = totalSales - totalSaleReturns;
@@ -3237,7 +3272,7 @@ var productsService = {
       }).from(transactionProductJunction2).leftJoin(transactions2, eq3(transactionProductJunction2.transaction_id, transactions2.id)).where(eq3(transactionProductJunction2.product_id, productId)).orderBy(desc3(transactionProductJunction2.created_at));
       const purchaseTxnIds = [
         ...new Set(
-          history.filter((row) => row.type === "purchase" && row.transaction_id).map((row) => row.transaction_id)
+          history.filter((row) => (row.type === "purchase" || row.type === "dispatch_purchase") && row.transaction_id).map((row) => row.transaction_id)
         )
       ];
       const purchaseQtyByTxn = /* @__PURE__ */ new Map();
@@ -3248,7 +3283,7 @@ var productsService = {
         }).from(transactionProductJunction2).where(
           and3(
             inArray3(transactionProductJunction2.transaction_id, purchaseTxnIds),
-            eq3(transactionProductJunction2.type, "purchase")
+            inArray3(transactionProductJunction2.type, ["purchase", "dispatch_purchase"])
           )
         ).groupBy(transactionProductJunction2.transaction_id);
         for (const row of qtyRows) {
@@ -3264,7 +3299,7 @@ var productsService = {
         const freightAmount = parseFloat(String(row.freight_amount ?? 0)) || 0;
         let freightPerUnit = 0;
         let freightForLine = 0;
-        if (row.type === "purchase" && freightAmount > 0 && row.transaction_id) {
+        if ((row.type === "purchase" || row.type === "dispatch_purchase") && freightAmount > 0 && row.transaction_id) {
           const txnPurchaseQty = purchaseQtyByTxn.get(row.transaction_id) || 0;
           if (txnPurchaseQty > 0) {
             freightPerUnit = freightAmount / txnPurchaseQty;
@@ -3593,7 +3628,7 @@ var accountPayablesService = {
       totalRemaining: sql5`
           COALESCE(
             SUM(CASE 
-              WHEN ${transactions.type} IN ('purchase', 'payable_advance') 
+              WHEN ${transactions.type} IN ('purchase', 'payable_advance', 'dispatch_purchase') 
               THEN COALESCE(${transactions.remaining_payment}, 0) 
               ELSE 0 
             END) - 
@@ -3603,7 +3638,7 @@ var accountPayablesService = {
               ELSE 0 
             END) -
             SUM(CASE 
-              WHEN ${transactions.type} = 'purchase_return' 
+              WHEN ${transactions.type} IN ('purchase_return', 'dispatch_purchase_return') 
               THEN COALESCE(${transactions.total_amount}, 0) 
               ELSE 0 
             END) +
@@ -4774,7 +4809,7 @@ var accountReceivablesService = {
       totalRemaining: sql8`
           COALESCE(
             SUM(CASE 
-              WHEN ${transactions.type} IN ('sale', 'receivable_advance') 
+              WHEN ${transactions.type} IN ('sale', 'receivable_advance', 'dispatch_sale') 
               THEN COALESCE(${transactions.remaining_payment}, 0) 
               ELSE 0 
             END) - 
@@ -4845,7 +4880,7 @@ var accountReceivablesService = {
       ).where(eq7(transactions.account_receivable_id, accountReceivableId)).orderBy(desc7(transactionProductJunction.created_at));
       const purchaseTxnIds = [
         ...new Set(
-          history.filter((row) => row.type === "purchase" && row.transaction_id).map((row) => row.transaction_id)
+          history.filter((row) => (row.type === "purchase" || row.type === "dispatch_purchase") && row.transaction_id).map((row) => row.transaction_id)
         )
       ];
       const purchaseQtyByTxn = /* @__PURE__ */ new Map();
@@ -4856,7 +4891,7 @@ var accountReceivablesService = {
         }).from(transactionProductJunction).where(
           and7(
             inArray4(transactionProductJunction.transaction_id, purchaseTxnIds),
-            eq7(transactionProductJunction.type, "purchase")
+            inArray4(transactionProductJunction.type, ["purchase", "dispatch_purchase"])
           )
         ).groupBy(transactionProductJunction.transaction_id);
         for (const row of qtyRows) {
@@ -4873,7 +4908,7 @@ var accountReceivablesService = {
         const freightAmount = parseFloat(String(row.freight_amount ?? 0)) || 0;
         let freightPerUnit = 0;
         let freightForLine = 0;
-        if (row.type === "purchase" && freightAmount > 0 && row.transaction_id) {
+        if ((row.type === "purchase" || row.type === "dispatch_purchase") && freightAmount > 0 && row.transaction_id) {
           const txnPurchaseQty = purchaseQtyByTxn.get(row.transaction_id) || 0;
           if (txnPurchaseQty > 0) {
             freightPerUnit = freightAmount / txnPurchaseQty;
@@ -6664,7 +6699,13 @@ var transactionsService = {
       }
       if (filters?.site_purchases === "true") {
         conditions.push(isNotNull(transactions.account_receivable_id));
-        conditions.push(inArray6(transactions.type, ["purchase", "advance_purchase_inventory"]));
+        conditions.push(
+          inArray6(transactions.type, [
+            "purchase",
+            "advance_purchase_inventory",
+            "dispatch_purchase"
+          ])
+        );
       }
       if (filters?.stock_destination) {
         if (filters.stock_destination === "client") {
@@ -6672,7 +6713,12 @@ var transactionsService = {
             or12(
               eq12(transactions.stock_destination, "client"),
               and11(
-                inArray6(transactions.type, ["sale_return", "purchase_return"]),
+                inArray6(transactions.type, [
+                  "sale_return",
+                  "purchase_return",
+                  "dispatch_sale_return",
+                  "dispatch_purchase_return"
+                ]),
                 sql13`(${transactions.description} ILIKE ${"%Client dispatch%"} OR ${transactions.description} ILIKE ${"%dispatch%"})`
               )
             )
@@ -6795,11 +6841,21 @@ var transactionsService = {
         const endIndex = offset + filters.limit;
         transactionsList = transactionsList.slice(startIndex, endIndex);
       }
-      const shouldFetchProductJunctions = filters?.type === "purchase" || filters?.type === "sale" || filters?.type === "advance_purchase_inventory" || filters?.type === "advance_sale_inventory" || !filters?.type && (transactionsList.some((t) => t.type === "purchase") || transactionsList.some((t) => t.type === "sale") || transactionsList.some((t) => t.type === "advance_purchase_inventory") || transactionsList.some((t) => t.type === "advance_sale_inventory"));
+      const goodsProductTypes = /* @__PURE__ */ new Set([
+        "purchase",
+        "sale",
+        "purchase_return",
+        "sale_return",
+        "advance_purchase_inventory",
+        "advance_sale_inventory",
+        "dispatch_purchase",
+        "dispatch_sale",
+        "dispatch_purchase_return",
+        "dispatch_sale_return"
+      ]);
+      const shouldFetchProductJunctions = filters?.type && String(filters.type).split(",").some((t) => goodsProductTypes.has(t.trim())) || !filters?.type && transactionsList.some((t) => goodsProductTypes.has(t.type));
       if (shouldFetchProductJunctions) {
-        const transactionIds = transactionsList.filter(
-          (t) => t.type === "purchase" || t.type === "sale" || t.type === "purchase_return" || t.type === "sale_return" || t.type === "advance_purchase_inventory" || t.type === "advance_sale_inventory"
-        ).map((t) => t.id);
+        const transactionIds = transactionsList.filter((t) => goodsProductTypes.has(t.type)).map((t) => t.id);
         if (transactionIds.length > 0) {
           const productJunctionsMap = /* @__PURE__ */ new Map();
           const allProductJunctions = await db.select({
@@ -6827,7 +6883,7 @@ var transactionsService = {
             productJunctionsMap.get(junction.transaction_id).push(junction);
           }
           transactionsList = transactionsList.map((transaction) => {
-            if (transaction.type === "purchase" || transaction.type === "sale" || transaction.type === "purchase_return" || transaction.type === "sale_return" || transaction.type === "advance_purchase_inventory" || transaction.type === "advance_sale_inventory") {
+            if (goodsProductTypes.has(transaction.type)) {
               return {
                 ...transaction,
                 productJunctions: productJunctionsMap.get(transaction.id) || []
@@ -6932,7 +6988,7 @@ var transactionsService = {
       if (!transaction) {
         return null;
       }
-      if (transaction.type === "purchase" || transaction.type === "sale" || transaction.type === "purchase_return" || transaction.type === "sale_return" || transaction.type === "advance_purchase_inventory" || transaction.type === "advance_sale_inventory") {
+      if (transaction.type === "purchase" || transaction.type === "sale" || transaction.type === "purchase_return" || transaction.type === "sale_return" || transaction.type === "advance_purchase_inventory" || transaction.type === "advance_sale_inventory" || transaction.type === "dispatch_purchase" || transaction.type === "dispatch_sale" || transaction.type === "dispatch_purchase_return" || transaction.type === "dispatch_sale_return") {
         const productJunctions = await db.select({
           id: transactionProductJunction.id,
           product_id: transactionProductJunction.product_id,
@@ -7965,7 +8021,8 @@ var transactionsService = {
           billFreightToClient: freightAmount > 0 && !clientPaidFreightDirect
         });
         const destinationAccountId = transactionData.destination_account_id || null;
-        const transactionType = transactionData.type === "advance_sale_inventory" || transactionData.type === "sale" ? transactionData.type : "sale";
+        const isDispatchSale = transactionData.stock_destination === "client";
+        const transactionType = isDispatchSale ? "dispatch_sale" : transactionData.type === "advance_sale_inventory" || transactionData.type === "sale" ? transactionData.type : "sale";
         const processedTransaction = await insertWithDefaults("transactions", {
           ...transactionData,
           type: transactionType,
@@ -8035,7 +8092,8 @@ var transactionsService = {
             and11(
               or12(
                 eq12(transactions.type, "sale"),
-                eq12(transactions.type, "advance_sale_inventory")
+                eq12(transactions.type, "advance_sale_inventory"),
+                eq12(transactions.type, "dispatch_sale")
               ),
               sql13`${transactions.sale_invoice_number} IS NOT NULL`
             )
@@ -8128,8 +8186,8 @@ var transactionsService = {
             // Store discounted price
             total_amount: product.total_amount,
             type: transactionType,
-            // Use the transaction type (sale or advance_sale_inventory)
-            notes: `${transactionType === "advance_sale_inventory" ? "Advance sale inventory" : "Sale"} transaction - ${newTransaction.id}`,
+            // sale | advance_sale_inventory | dispatch_sale
+            notes: `${transactionType === "dispatch_sale" ? "Dispatch sale" : transactionType === "advance_sale_inventory" ? "Advance sale inventory" : "Sale"} transaction - ${newTransaction.id}`,
             discount: product.discount || null,
             // NEW: Total discount amount
             discount_per_unit: product.discount_per_unit || null,
@@ -8283,7 +8341,9 @@ var transactionsService = {
           freightPaid
           // true for company/client → freight not added to AP remaining
         });
-        if (!advancePayment || advancePayment === 0) {
+        if (stockDestination === "client") {
+          processedTransaction.type = "dispatch_purchase";
+        } else if (!advancePayment || advancePayment === 0) {
           processedTransaction.type = "advance_purchase_inventory";
         } else {
           processedTransaction.type = "purchase";
@@ -8408,8 +8468,7 @@ var transactionsService = {
             // NEW
             notes: `Purchase transaction - ${newTransaction.id} - Batch: ${batchNumber}${stockDestination === "client" ? " - Dispatched to client" : ""}`,
             // NEW
-            type: "purchase",
-            // NEW
+            type: processedTransaction.type || "purchase",
             discount: productCalc.discount || null,
             // NEW: Total discount amount
             discount_per_unit: productCalc.discount_per_unit || null,
@@ -8563,7 +8622,7 @@ var transactionsService = {
               )
               OR (
                 ${transactions.freight_paid} = false
-                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory')
+                AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory', 'dispatch_purchase')
               )
             )`
         )
@@ -8585,8 +8644,18 @@ var transactionsService = {
       }).from(transactions).where(
         and11(
           sql13`COALESCE(${transactions.freight_amount}, 0) > 0`,
-          sql13`${transactions.freight_paid} = false`,
-          inArray6(transactions.type, ["sale", "advance_sale_inventory"])
+          inArray6(transactions.type, [
+            "sale",
+            "advance_sale_inventory",
+            "dispatch_sale"
+          ]),
+          sql13`(
+              ${transactions.freight_paid} = false
+              OR (
+                ${transactions.freight_paid} = true
+                AND ${transactions.freight_source_account_id} IS NOT NULL
+              )
+            )`
         )
       );
       const freightPaidGross = (Number(freightPaidGrossResult?.totalAmount) || 0) + (Number(settlementFreightResult?.totalAmount) || 0);
@@ -8646,7 +8715,7 @@ var transactionsService = {
         const persistedFreightAmount = isFreightSplit ? freightCashDebitPreview : freightAmount;
         const processedTransaction = await insertWithDefaults("transactions", {
           ...transactionDataForInsert,
-          type: "purchase_return",
+          type: isDispatchVendorLeg ? "dispatch_purchase_return" : "purchase_return",
           paid_amount: transactionData.paid_amount || "0.00",
           freight_amount: persistedFreightAmount.toFixed(2),
           freight_paid: freightAmount > 0 ? freightPaid : false,
@@ -8701,7 +8770,10 @@ var transactionsService = {
         if (!purchaseReturnInvoiceNumber || purchaseReturnInvoiceNumber === "") {
           const allPurchaseReturns = await tx.select({ purchase_invoice_number: transactions.purchase_invoice_number }).from(transactions).where(
             and11(
-              eq12(transactions.type, "purchase_return"),
+              or12(
+                eq12(transactions.type, "purchase_return"),
+                eq12(transactions.type, "dispatch_purchase_return")
+              ),
               sql13`${transactions.purchase_invoice_number} IS NOT NULL`,
               sql13`${transactions.purchase_invoice_number} != ''`
             )
@@ -8789,7 +8861,7 @@ var transactionsService = {
             total_amount: returnItem.total_amount,
             batch_id: returnItem.batch_id,
             notes: returnItem.discount || returnItem.discount_per_unit ? `Discount: ${returnItem.discount || "0"}, Per Unit: ${returnItem.discount_per_unit || "0"}` : null,
-            type: "purchase_return",
+            type: isDispatchVendorLeg ? "dispatch_purchase_return" : "purchase_return",
             discount: returnItem.discount || null,
             discount_per_unit: returnItem.discount_per_unit || null,
             company_id: product.company_id || null
@@ -8905,7 +8977,7 @@ ${lossNotes.join("\n")}`;
         const persistedFreightAmount = isFreightSplit ? freightCashDebitPreview : freightAmount;
         const processedTransaction = await insertWithDefaults("transactions", {
           ...transactionDataForInsert,
-          type: "sale_return",
+          type: isDispatchSaleReturnLeg ? "dispatch_sale_return" : "sale_return",
           paid_amount: transactionData.paid_amount || "0.00",
           freight_amount: allowTxnReturnFreight ? persistedFreightAmount.toFixed(2) : "0.00",
           freight_paid: allowTxnReturnFreight && freightAmount > 0 ? freightPaid : false,
@@ -8964,7 +9036,10 @@ ${lossNotes.join("\n")}`;
         if (!saleReturnInvoiceNumber || saleReturnInvoiceNumber === "") {
           const allSaleReturns = await tx.select({ sale_invoice_number: transactions.sale_invoice_number }).from(transactions).where(
             and11(
-              eq12(transactions.type, "sale_return"),
+              or12(
+                eq12(transactions.type, "sale_return"),
+                eq12(transactions.type, "dispatch_sale_return")
+              ),
               sql13`${transactions.sale_invoice_number} IS NOT NULL`
             )
           );
@@ -9047,7 +9122,7 @@ ${lossNotes.join("\n")}`;
             total_amount: returnItem.total_amount,
             batch_id: returnItem.batch_id,
             notes: returnItem.discount || returnItem.discount_per_unit ? `Discount: ${returnItem.discount || "0"}, Per Unit: ${returnItem.discount_per_unit || "0"}` : null,
-            type: "sale_return",
+            type: isDispatchSaleReturnLeg ? "dispatch_sale_return" : "sale_return",
             discount: returnItem.discount || null,
             discount_per_unit: returnItem.discount_per_unit || null,
             company_id: product.company_id || null
@@ -9067,7 +9142,7 @@ ${lossNotes.join("\n")}`;
             // Return price (what we're refunding)
             profit_loss: itemProfitLoss.toFixed(2),
             // Can be negative
-            type: "sale_return",
+            type: isDispatchSaleReturnLeg ? "dispatch_sale_return" : "sale_return",
             transaction_product_id: newJunction.id
           };
           const processedSaleReturnJunction = await insertWithDefaults("transaction_product_sale_junction", saleReturnJunctionData);
@@ -9166,7 +9241,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
       if (hasSaleReturns && payload.sale_return) {
         saleReturnResult = await this.createSaleReturnTransaction(
           {
-            type: "sale_return",
+            type: "dispatch_sale_return",
             account_receivable_id: payload.account_receivable_id,
             source_account_id: payload.sale_return.source_account_id,
             date: payload.date,
@@ -9231,7 +9306,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
         }));
         purchaseReturnResult = await this.createPurchaseReturnTransaction(
           {
-            type: "purchase_return",
+            type: "dispatch_purchase_return",
             destination_account_id: payload.purchase_return.destination_account_id,
             date: payload.date,
             total_amount: payload.purchase_return.total_amount,
@@ -9258,7 +9333,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
       }
       if (!saleReturnResult && !purchaseReturnResult && movedBatchIds.length > 0 && destination === "warehouse") {
         const processedAudit = await insertWithDefaults("transactions", {
-          type: "sale_return",
+          type: "dispatch_sale_return",
           account_receivable_id: payload.account_receivable_id,
           date: payload.date,
           total_amount: "0.00",
@@ -9274,7 +9349,10 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
         const [auditTxn] = await tx.insert(transactions).values(processedAudit).returning();
         const allSaleReturns = await tx.select({ sale_invoice_number: transactions.sale_invoice_number }).from(transactions).where(
           and11(
-            eq12(transactions.type, "sale_return"),
+            or12(
+              eq12(transactions.type, "sale_return"),
+              eq12(transactions.type, "dispatch_sale_return")
+            ),
             sql13`${transactions.sale_invoice_number} IS NOT NULL`
           )
         );
