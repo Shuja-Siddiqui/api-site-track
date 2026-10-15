@@ -38,11 +38,19 @@ const calculateOutstandingWithFreight = (params: {
   paidAmount: string | number | null | undefined;
   freightAmount: string | number | null | undefined;
   freightPaid: boolean | null | undefined;
+  /**
+   * Sale / company-paid freight: client still owes reimbursement even though
+   * freight_paid=true (company paid the carrier). Purchase AP must NOT set this.
+   */
+  billFreightToClient?: boolean;
 }): number => {
   const totalAmount = toNumber(params.totalAmount);
   const paidAmount = toNumber(params.paidAmount);
   const freightAmount = toNumber(params.freightAmount);
-  const includeFreightInOutstanding = params.freightPaid !== true;
+  const includeFreightInOutstanding =
+    params.billFreightToClient === true
+      ? freightAmount > 0
+      : params.freightPaid !== true;
   return (totalAmount - paidAmount) + (includeFreightInOutstanding ? freightAmount : 0);
 };
 
@@ -1588,13 +1596,40 @@ export const transactionsService = {
         transactionData.total_amount !== undefined ||
         transactionData.paid_amount !== undefined ||
         transactionData.freight_amount !== undefined ||
-        transactionData.freight_paid !== undefined
+        transactionData.freight_paid !== undefined ||
+        (transactionData as any).freight_source_account_id !== undefined
       ) {
+        const frAmt = toNumber(
+          transactionData.freight_amount ??
+            processedTransaction.freight_amount ??
+            existingTransaction.freight_amount
+        );
+        const frPaid =
+          (transactionData.freight_paid ??
+            processedTransaction.freight_paid ??
+            existingTransaction.freight_paid) === true;
+        const frSrc =
+          (transactionData as any).freight_source_account_id ??
+          (processedTransaction as any).freight_source_account_id ??
+          (existingTransaction as any).freight_source_account_id ??
+          null;
+        const txnType =
+          processedTransaction.type ?? existingTransaction.type;
+        const isSaleTxn = txnType === 'sale' || txnType === 'advance_sale_inventory';
+        const clientPaidFreightDirect = frPaid && frAmt > 0 && !frSrc;
         const remaining = calculateOutstandingWithFreight({
-          totalAmount: transactionData.total_amount ?? processedTransaction.total_amount ?? existingTransaction.total_amount,
-          paidAmount: transactionData.paid_amount ?? processedTransaction.paid_amount ?? existingTransaction.paid_amount,
-          freightAmount: transactionData.freight_amount ?? processedTransaction.freight_amount ?? existingTransaction.freight_amount,
-          freightPaid: transactionData.freight_paid ?? processedTransaction.freight_paid ?? existingTransaction.freight_paid,
+          totalAmount:
+            transactionData.total_amount ??
+            processedTransaction.total_amount ??
+            existingTransaction.total_amount,
+          paidAmount:
+            transactionData.paid_amount ??
+            processedTransaction.paid_amount ??
+            existingTransaction.paid_amount,
+          freightAmount: frAmt,
+          freightPaid: frPaid,
+          billFreightToClient:
+            isSaleTxn && frAmt > 0 && !clientPaidFreightDirect,
         });
         processedTransaction.remaining_payment = remaining.toFixed(2);
       }
@@ -2274,12 +2309,19 @@ export const transactionsService = {
         // Get total bill amount from transaction data or use calculated total
         const totalBillAmount = parseFloat(transactionData.total_amount?.toString() || totalSaleAmount.toString());
         
-        // Outstanding = (base bill - paid) + unpaid freight
+        // Outstanding = (base bill - paid) + freight owed by client
+        // Company-paid (source set): still bill client for reimbursement
+        // Client-paid (paid, no source): not on remaining
+        // Unpaid: on remaining
+        const clientPaidFreightDirect =
+          freightPaid && freightAmount > 0 && !freightSourceAccountId;
         const remainingPayment = calculateOutstandingWithFreight({
           totalAmount: totalBillAmount,
           paidAmount: advancePayment,
           freightAmount,
           freightPaid,
+          billFreightToClient:
+            freightAmount > 0 && !clientPaidFreightDirect,
         });
         
         // CRITICAL: Preserve destination_account_id before insertWithDefaults (it might convert empty strings to null)

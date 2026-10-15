@@ -23,6 +23,8 @@
     "case2:purchase": "node scripts/case2-company-freight-purchase.mjs",
     "case3:purchase": "node scripts/case3-client-freight-purchase.mjs",
     "case3:matrix": "node scripts/case3-matrix-test.mjs",
+    "sale-return:matrix": "node scripts/simple-sale-return-matrix-test.mjs",
+    "purchase-return:matrix": "node scripts/simple-purchase-return-matrix-test.mjs",
     "db:push": "drizzle-kit push --force",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",

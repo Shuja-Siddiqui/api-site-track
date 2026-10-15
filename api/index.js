@@ -1050,7 +1050,7 @@ var batchInventoryService_exports = {};
 __export(batchInventoryService_exports, {
   batchInventoryService: () => batchInventoryService
 });
-import { eq as eq2, desc as desc2, sql as sql3, and as and2, or as or2, gt as gt2, asc, inArray as inArray2 } from "drizzle-orm";
+import { eq as eq2, desc as desc2, sql as sql3, and as and2, or as or2, gt as gt2, asc as asc2, inArray as inArray2 } from "drizzle-orm";
 import { alias as alias2 } from "drizzle-orm/pg-core";
 var batchInventoryService;
 var init_batchInventoryService = __esm({
@@ -1141,7 +1141,7 @@ var init_batchInventoryService = __esm({
                 sql3`${transactionProductJunction.type} IS NULL`
               )
             )
-          ).where(and2(...conditions)).orderBy(asc(batchInventory.purchase_price_per_unit), asc(batchInventory.purchase_date));
+          ).where(and2(...conditions)).orderBy(asc2(batchInventory.purchase_price_per_unit), asc2(batchInventory.purchase_date));
           const purchaseIds = Array.from(
             new Set(batches.map((b) => b.transaction_id).filter(Boolean))
           );
@@ -1335,7 +1335,7 @@ var init_batchInventoryService = __esm({
             // Discount fields from transaction_product_junction
             discount: transactionProductJunction.discount,
             discount_per_unit: transactionProductJunction.discount_per_unit
-          }).from(transactionProductSaleJunction).innerJoin(transactions, eq2(transactionProductSaleJunction.transaction_id, transactions.id)).leftJoin(batchInventory, eq2(transactionProductSaleJunction.batch_id, batchInventory.id)).leftJoin(productsInventory, eq2(transactionProductSaleJunction.product_id, productsInventory.id)).leftJoin(transactionProductJunction, eq2(transactionProductSaleJunction.transaction_product_id, transactionProductJunction.id)).where(eq2(transactionProductSaleJunction.transaction_id, transaction.id)).orderBy(asc(productsInventory.name));
+          }).from(transactionProductSaleJunction).innerJoin(transactions, eq2(transactionProductSaleJunction.transaction_id, transactions.id)).leftJoin(batchInventory, eq2(transactionProductSaleJunction.batch_id, batchInventory.id)).leftJoin(productsInventory, eq2(transactionProductSaleJunction.product_id, productsInventory.id)).leftJoin(transactionProductJunction, eq2(transactionProductSaleJunction.transaction_product_id, transactionProductJunction.id)).where(eq2(transactionProductSaleJunction.transaction_id, transaction.id)).orderBy(asc2(productsInventory.name));
           return {
             transaction,
             batches
@@ -1703,8 +1703,8 @@ var init_batchInventoryService = __esm({
             purchase_freight_source_account_id: transactions.freight_source_account_id,
             purchase_stock_destination: transactions.stock_destination
           }).from(batchInventory).leftJoin(transactions, eq2(batchInventory.transaction_id, transactions.id)).where(and2(...conditions)).orderBy(
-            asc(batchInventory.purchase_price_per_unit),
-            asc(batchInventory.purchase_date)
+            asc2(batchInventory.purchase_price_per_unit),
+            asc2(batchInventory.purchase_date)
           );
           const purchaseIds = Array.from(
             new Set(batches.map((b) => b.transaction_id).filter(Boolean))
@@ -1892,7 +1892,7 @@ import { Router } from "express";
 // src/services/accountsService.ts
 init_schema();
 init_db();
-import { eq, desc, sql as sql2, count, and, or, like, inArray, gt, lt } from "drizzle-orm";
+import { eq, desc, asc, sql as sql2, count, and, or, like, inArray, gt, lt } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 var sourceAccounts = alias(accounts, "sourceAccounts");
 var destAccounts = alias(accounts, "destAccounts");
@@ -2112,7 +2112,7 @@ var accountsService = {
       }).from(transactions).leftJoin(sourceAccounts, eq(transactions.source_account_id, sourceAccounts.id)).leftJoin(destAccounts, eq(transactions.destination_account_id, destAccounts.id)).leftJoin(
         freightSourceAccounts,
         eq(transactions.freight_source_account_id, freightSourceAccounts.id)
-      ).where(and(...conditions)).orderBy(desc(transactions.created_at));
+      ).where(and(...conditions)).orderBy(asc(transactions.created_at), asc(transactions.id));
       const filteredTransactions = allTransactions.filter((transaction) => {
         const isFreightSource = transaction.freight_paid === true && Number(transaction.freight_amount || 0) > 0 && transaction.freight_source_account_id === accountId;
         if (transaction.type === "transfer_in") {
@@ -2128,17 +2128,59 @@ var accountsService = {
         const isPrimaryRole = tx.source_account_id === accountId || tx.destination_account_id === accountId;
         const freightAmt = Number(tx.freight_amount || 0) || 0;
         const isFreightRole = tx.freight_paid === true && freightAmt > 0 && tx.freight_source_account_id === accountId;
-        if (isPrimaryRole) {
+        const sameAccountFreight = isPrimaryRole && isFreightRole;
+        const storedOpen = tx.opening_balance !== null && tx.opening_balance !== void 0 ? parseFloat(String(tx.opening_balance)) : null;
+        const storedClose = tx.closing_balance !== null && tx.closing_balance !== void 0 ? parseFloat(String(tx.closing_balance)) : null;
+        const goodsTotal = Number(tx.total_amount || 0) || 0;
+        const paidTotal = Number(tx.paid_amount || 0) || 0;
+        const invoice = tx.purchase_invoice_number || tx.sale_invoice_number || tx.payment_invoice_number || tx.receipt_invoice_number || null;
+        const parentLabel = String(tx.type || "transaction").replace(/_/g, " ");
+        const isSaleLike = tx.type === "sale" || tx.type === "advance_sale_inventory";
+        if (sameAccountFreight && isSaleLike && storedOpen !== null && !Number.isNaN(storedOpen) && storedClose !== null && !Number.isNaN(storedClose)) {
+          const freightRecovered = Math.min(
+            freightAmt,
+            Math.max(0, paidTotal - goodsTotal)
+          );
+          const goodsCashIn = Math.min(paidTotal, goodsTotal);
+          let cursor = storedOpen;
+          const afterGoods = cursor + goodsCashIn;
           expanded.push({
             ...tx,
             row_kind: "primary",
-            row_key: tx.id
+            row_key: tx.id,
+            paid_amount: goodsCashIn.toFixed(2),
+            total_amount: goodsTotal.toFixed(2),
+            description: tx.description?.trim() || (invoice ? `Sale goods received (${invoice})` : "Sale goods received"),
+            opening_balance: cursor.toFixed(2),
+            closing_balance: afterGoods.toFixed(2)
           });
-        }
-        if (isFreightRole) {
-          const invoice = tx.purchase_invoice_number || tx.sale_invoice_number || tx.payment_invoice_number || tx.receipt_invoice_number || null;
-          const parentLabel = String(tx.type || "transaction").replace(/_/g, " ");
-          const freightOnly = !isPrimaryRole;
+          cursor = afterGoods;
+          if (freightRecovered > 1e-3) {
+            const afterRecovered = cursor + freightRecovered;
+            expanded.push({
+              ...tx,
+              row_kind: "freight_recovered",
+              row_key: `${tx.id}-freight-in`,
+              parent_transaction_id: tx.id,
+              type: "freight_recovered",
+              paid_amount: freightRecovered.toFixed(2),
+              total_amount: freightRecovered.toFixed(2),
+              remaining_payment: "0.00",
+              description: invoice ? `Freight recovered from client (${invoice})` : "Freight recovered from client",
+              source_account_id: null,
+              source_account_name: null,
+              source_account_number: null,
+              source_account_type: null,
+              destination_account_id: accountId,
+              destination_account_name: tx.destination_account_name || null,
+              destination_account_number: tx.destination_account_number || null,
+              destination_account_type: tx.destination_account_type || null,
+              opening_balance: cursor.toFixed(2),
+              closing_balance: afterRecovered.toFixed(2)
+            });
+            cursor = afterRecovered;
+          }
+          const afterFreightOut = cursor - freightAmt;
           expanded.push({
             ...tx,
             row_kind: "freight",
@@ -2148,8 +2190,7 @@ var accountsService = {
             paid_amount: freightAmt.toFixed(2),
             total_amount: freightAmt.toFixed(2),
             remaining_payment: "0.00",
-            description: invoice ? `Freight paid (${parentLabel} \xB7 ${invoice})` : `Freight paid (${parentLabel})`,
-            // Present as money leaving this account
+            description: invoice ? `Freight paid to transporter (${parentLabel} \xB7 ${invoice})` : `Freight paid to transporter (${parentLabel})`,
             source_account_id: accountId,
             source_account_name: tx.freight_source_account_name || null,
             source_account_number: tx.freight_source_account_number || null,
@@ -2158,8 +2199,55 @@ var accountsService = {
             destination_account_name: null,
             destination_account_number: null,
             destination_account_type: null,
-            opening_balance: freightOnly ? tx.opening_balance : null,
-            closing_balance: freightOnly ? tx.closing_balance : null
+            opening_balance: cursor.toFixed(2),
+            closing_balance: afterFreightOut.toFixed(2)
+          });
+          continue;
+        }
+        let primaryOpen = tx.opening_balance;
+        let primaryClose = tx.closing_balance;
+        let freightOpen = null;
+        let freightClose = null;
+        if (sameAccountFreight && storedOpen !== null && !Number.isNaN(storedOpen) && storedClose !== null && !Number.isNaN(storedClose)) {
+          const afterGoods = storedClose + freightAmt;
+          primaryOpen = storedOpen.toFixed(2);
+          primaryClose = afterGoods.toFixed(2);
+          freightOpen = afterGoods.toFixed(2);
+          freightClose = storedClose.toFixed(2);
+        } else if (!isPrimaryRole && isFreightRole) {
+          freightOpen = tx.opening_balance;
+          freightClose = tx.closing_balance;
+        }
+        if (isPrimaryRole) {
+          expanded.push({
+            ...tx,
+            row_kind: "primary",
+            row_key: tx.id,
+            opening_balance: primaryOpen,
+            closing_balance: primaryClose
+          });
+        }
+        if (isFreightRole) {
+          expanded.push({
+            ...tx,
+            row_kind: "freight",
+            row_key: `${tx.id}-freight`,
+            parent_transaction_id: tx.id,
+            type: "freight_paid",
+            paid_amount: freightAmt.toFixed(2),
+            total_amount: freightAmt.toFixed(2),
+            remaining_payment: "0.00",
+            description: invoice ? `Freight paid to transporter (${parentLabel} \xB7 ${invoice})` : `Freight paid to transporter (${parentLabel})`,
+            source_account_id: accountId,
+            source_account_name: tx.freight_source_account_name || null,
+            source_account_number: tx.freight_source_account_number || null,
+            source_account_type: tx.freight_source_account_type || null,
+            destination_account_id: null,
+            destination_account_name: null,
+            destination_account_number: null,
+            destination_account_type: null,
+            opening_balance: freightOpen,
+            closing_balance: freightClose
           });
         }
       }
@@ -2302,6 +2390,10 @@ var accountsService = {
         String(freightRecoveredResult[0]?.total || 0)
       );
       const totalFreightPaid = Math.max(0, totalFreightPaidGross - totalFreightRecovered);
+      const totalFreightBilledIncome = Math.max(
+        0,
+        totalFreightRecovered - totalFreightPaidGross
+      );
       const totalExpenses = totalPayroll + totalFixedUtility + totalFixedExpense + totalMiscellaneous + totalOtherExpense + totalLostAndDamage + totalFreightPaid;
       const accountPayablesPositive = await db.select({
         id: accountPayables.id,
@@ -2335,7 +2427,7 @@ var accountsService = {
       const totalSaleReturns = parseFloat(String(saleReturns[0]?.total || 0));
       const netSales = totalSales - totalSaleReturns;
       const totalDebit = totalBankCashDebit + totalARPositive + totalAdvanceToSuppliers + totalInventory + totalExpenses;
-      const totalCredit = totalAPPositive + totalARNegative + totalDeposits + netSales;
+      const totalCredit = totalAPPositive + totalARNegative + totalDeposits + netSales + totalFreightBilledIncome;
       const calculatedDifference = totalDebit - totalCredit;
       return {
         debit: {
@@ -2384,6 +2476,7 @@ var accountsService = {
           })),
           capital: totalDeposits,
           salesRevenue: netSales,
+          freightBilledIncome: totalFreightBilledIncome,
           total: totalCredit
         },
         difference: calculatedDifference,
@@ -2398,6 +2491,7 @@ var accountsService = {
           totalFreightPaid,
           totalFreightPaidGross,
           totalFreightRecovered,
+          totalFreightBilledIncome,
           breakdown: {
             debitComponents: {
               bankCash: totalBankCashDebit,
@@ -2419,7 +2513,8 @@ var accountsService = {
               apPositive: totalAPPositive,
               arNegative: totalARNegative,
               capital: totalDeposits,
-              sales: netSales
+              sales: netSales,
+              freightBilledIncome: totalFreightBilledIncome
             }
           }
         }
@@ -6528,7 +6623,7 @@ var calculateOutstandingWithFreight = (params) => {
   const totalAmount = toNumber(params.totalAmount);
   const paidAmount = toNumber(params.paidAmount);
   const freightAmount = toNumber(params.freightAmount);
-  const includeFreightInOutstanding = params.freightPaid !== true;
+  const includeFreightInOutstanding = params.billFreightToClient === true ? freightAmount > 0 : params.freightPaid !== true;
   return totalAmount - paidAmount + (includeFreightInOutstanding ? freightAmount : 0);
 };
 var transactionsService = {
@@ -7441,12 +7536,21 @@ var transactionsService = {
       }
       await this.reverseTransactionBalance(existingTransaction);
       const processedTransaction = await insertWithDefaults("transactions", transactionData);
-      if (transactionData.total_amount !== void 0 || transactionData.paid_amount !== void 0 || transactionData.freight_amount !== void 0 || transactionData.freight_paid !== void 0) {
+      if (transactionData.total_amount !== void 0 || transactionData.paid_amount !== void 0 || transactionData.freight_amount !== void 0 || transactionData.freight_paid !== void 0 || transactionData.freight_source_account_id !== void 0) {
+        const frAmt = toNumber(
+          transactionData.freight_amount ?? processedTransaction.freight_amount ?? existingTransaction.freight_amount
+        );
+        const frPaid = (transactionData.freight_paid ?? processedTransaction.freight_paid ?? existingTransaction.freight_paid) === true;
+        const frSrc = transactionData.freight_source_account_id ?? processedTransaction.freight_source_account_id ?? existingTransaction.freight_source_account_id ?? null;
+        const txnType = processedTransaction.type ?? existingTransaction.type;
+        const isSaleTxn = txnType === "sale" || txnType === "advance_sale_inventory";
+        const clientPaidFreightDirect = frPaid && frAmt > 0 && !frSrc;
         const remaining = calculateOutstandingWithFreight({
           totalAmount: transactionData.total_amount ?? processedTransaction.total_amount ?? existingTransaction.total_amount,
           paidAmount: transactionData.paid_amount ?? processedTransaction.paid_amount ?? existingTransaction.paid_amount,
-          freightAmount: transactionData.freight_amount ?? processedTransaction.freight_amount ?? existingTransaction.freight_amount,
-          freightPaid: transactionData.freight_paid ?? processedTransaction.freight_paid ?? existingTransaction.freight_paid
+          freightAmount: frAmt,
+          freightPaid: frPaid,
+          billFreightToClient: isSaleTxn && frAmt > 0 && !clientPaidFreightDirect
         });
         processedTransaction.remaining_payment = remaining.toFixed(2);
       }
@@ -7852,11 +7956,13 @@ var transactionsService = {
           freightSourceAccountId = null;
         }
         const totalBillAmount = parseFloat(transactionData.total_amount?.toString() || totalSaleAmount.toString());
+        const clientPaidFreightDirect = freightPaid && freightAmount > 0 && !freightSourceAccountId;
         const remainingPayment = calculateOutstandingWithFreight({
           totalAmount: totalBillAmount,
           paidAmount: advancePayment,
           freightAmount,
-          freightPaid
+          freightPaid,
+          billFreightToClient: freightAmount > 0 && !clientPaidFreightDirect
         });
         const destinationAccountId = transactionData.destination_account_id || null;
         const transactionType = transactionData.type === "advance_sale_inventory" || transactionData.type === "sale" ? transactionData.type : "sale";

@@ -1,6 +1,6 @@
 import { accounts, transactions, accountPayables, accountReceivables, batchInventory, type Account, type InsertAccount } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, count, and, or, like, inArray, gt, lt } from 'drizzle-orm';
+import { eq, desc, asc, sql, count, and, or, like, inArray, gt, lt } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 
 // Create aliases for accounts table
@@ -290,7 +290,8 @@ export const accountsService = {
           eq(transactions.freight_source_account_id, freightSourceAccounts.id)
         )
         .where(and(...conditions))
-        .orderBy(desc(transactions.created_at));
+        // Oldest first so Opening→Closing chains top-to-bottom like a cash book
+        .orderBy(asc(transactions.created_at), asc(transactions.id));
 
       // Filter based on transaction type and account role
       const filteredTransactions = allTransactions.filter(transaction => {
@@ -314,7 +315,11 @@ export const accountsService = {
       });
 
       // Expand freight cash-outs into their own history rows so the cash book is clear.
-      // Goods payment / receipt stays as the primary row when this account is source/dest.
+      // Same-account company freight on a sale (client reimbursed freight in paid_amount):
+      //   1) Sale — goods cash in only
+      //   2) Freight recovered — client reimbursement in (if paid > goods)
+      //   3) Freight paid — cash out to transporter
+      // So Paid/Total never look like "2800 paid on an 1800 sale" with a mystery freight line.
       const expanded: any[] = [];
       for (const tx of filteredTransactions) {
         const isPrimaryRole =
@@ -324,27 +329,93 @@ export const accountsService = {
           tx.freight_paid === true &&
           freightAmt > 0 &&
           tx.freight_source_account_id === accountId;
+        const sameAccountFreight = isPrimaryRole && isFreightRole;
 
-        if (isPrimaryRole) {
+        const storedOpen =
+          tx.opening_balance !== null && tx.opening_balance !== undefined
+            ? parseFloat(String(tx.opening_balance))
+            : null;
+        const storedClose =
+          tx.closing_balance !== null && tx.closing_balance !== undefined
+            ? parseFloat(String(tx.closing_balance))
+            : null;
+
+        const goodsTotal = Number(tx.total_amount || 0) || 0;
+        const paidTotal = Number(tx.paid_amount || 0) || 0;
+        const invoice =
+          tx.purchase_invoice_number ||
+          tx.sale_invoice_number ||
+          tx.payment_invoice_number ||
+          tx.receipt_invoice_number ||
+          null;
+        const parentLabel = String(tx.type || 'transaction').replace(/_/g, ' ');
+        const isSaleLike = tx.type === 'sale' || tx.type === 'advance_sale_inventory';
+
+        // Sale + same-account company freight: 2 or 3 clear cash steps
+        if (
+          sameAccountFreight &&
+          isSaleLike &&
+          storedOpen !== null &&
+          !Number.isNaN(storedOpen) &&
+          storedClose !== null &&
+          !Number.isNaN(storedClose)
+        ) {
+          const freightRecovered = Math.min(
+            freightAmt,
+            Math.max(0, paidTotal - goodsTotal)
+          );
+          const goodsCashIn = Math.min(paidTotal, goodsTotal);
+          let cursor = storedOpen;
+
+          // 1) Goods receipt
+          const afterGoods = cursor + goodsCashIn;
           expanded.push({
             ...tx,
             row_kind: 'primary',
             row_key: tx.id,
+            paid_amount: goodsCashIn.toFixed(2),
+            total_amount: goodsTotal.toFixed(2),
+            description:
+              tx.description?.trim() ||
+              (invoice
+                ? `Sale goods received (${invoice})`
+                : 'Sale goods received'),
+            opening_balance: cursor.toFixed(2),
+            closing_balance: afterGoods.toFixed(2),
           });
-        }
+          cursor = afterGoods;
 
-        if (isFreightRole) {
-          const invoice =
-            tx.purchase_invoice_number ||
-            tx.sale_invoice_number ||
-            tx.payment_invoice_number ||
-            tx.receipt_invoice_number ||
-            null;
-          const parentLabel = String(tx.type || 'transaction').replace(/_/g, ' ');
-          // When this account only paid freight (not goods), open/close on the parent txn
-          // already reflect the freight cash move — surface them on the freight row.
-          const freightOnly = !isPrimaryRole;
+          // 2) Freight recovered from client (portion of paid above goods)
+          if (freightRecovered > 0.001) {
+            const afterRecovered = cursor + freightRecovered;
+            expanded.push({
+              ...tx,
+              row_kind: 'freight_recovered',
+              row_key: `${tx.id}-freight-in`,
+              parent_transaction_id: tx.id,
+              type: 'freight_recovered',
+              paid_amount: freightRecovered.toFixed(2),
+              total_amount: freightRecovered.toFixed(2),
+              remaining_payment: '0.00',
+              description: invoice
+                ? `Freight recovered from client (${invoice})`
+                : 'Freight recovered from client',
+              source_account_id: null,
+              source_account_name: null,
+              source_account_number: null,
+              source_account_type: null,
+              destination_account_id: accountId,
+              destination_account_name: (tx as any).destination_account_name || null,
+              destination_account_number: (tx as any).destination_account_number || null,
+              destination_account_type: (tx as any).destination_account_type || null,
+              opening_balance: cursor.toFixed(2),
+              closing_balance: afterRecovered.toFixed(2),
+            });
+            cursor = afterRecovered;
+          }
 
+          // 3) Freight paid to transporter
+          const afterFreightOut = cursor - freightAmt;
           expanded.push({
             ...tx,
             row_kind: 'freight',
@@ -355,9 +426,8 @@ export const accountsService = {
             total_amount: freightAmt.toFixed(2),
             remaining_payment: '0.00',
             description: invoice
-              ? `Freight paid (${parentLabel} · ${invoice})`
-              : `Freight paid (${parentLabel})`,
-            // Present as money leaving this account
+              ? `Freight paid to transporter (${parentLabel} · ${invoice})`
+              : `Freight paid to transporter (${parentLabel})`,
             source_account_id: accountId,
             source_account_name: (tx as any).freight_source_account_name || null,
             source_account_number: (tx as any).freight_source_account_number || null,
@@ -366,13 +436,73 @@ export const accountsService = {
             destination_account_name: null,
             destination_account_number: null,
             destination_account_type: null,
-            opening_balance: freightOnly ? tx.opening_balance : null,
-            closing_balance: freightOnly ? tx.closing_balance : null,
+            opening_balance: cursor.toFixed(2),
+            closing_balance: afterFreightOut.toFixed(2),
+          });
+          continue;
+        }
+
+        let primaryOpen: string | number | null = tx.opening_balance;
+        let primaryClose: string | number | null = tx.closing_balance;
+        let freightOpen: string | number | null = null;
+        let freightClose: string | number | null = null;
+
+        if (
+          sameAccountFreight &&
+          storedOpen !== null &&
+          !Number.isNaN(storedOpen) &&
+          storedClose !== null &&
+          !Number.isNaN(storedClose)
+        ) {
+          // Non-sale (e.g. purchase): goods/payment step then freight out
+          const afterGoods = storedClose + freightAmt;
+          primaryOpen = storedOpen.toFixed(2);
+          primaryClose = afterGoods.toFixed(2);
+          freightOpen = afterGoods.toFixed(2);
+          freightClose = storedClose.toFixed(2);
+        } else if (!isPrimaryRole && isFreightRole) {
+          freightOpen = tx.opening_balance;
+          freightClose = tx.closing_balance;
+        }
+
+        if (isPrimaryRole) {
+          expanded.push({
+            ...tx,
+            row_kind: 'primary',
+            row_key: tx.id,
+            opening_balance: primaryOpen,
+            closing_balance: primaryClose,
+          });
+        }
+
+        if (isFreightRole) {
+          expanded.push({
+            ...tx,
+            row_kind: 'freight',
+            row_key: `${tx.id}-freight`,
+            parent_transaction_id: tx.id,
+            type: 'freight_paid',
+            paid_amount: freightAmt.toFixed(2),
+            total_amount: freightAmt.toFixed(2),
+            remaining_payment: '0.00',
+            description: invoice
+              ? `Freight paid to transporter (${parentLabel} · ${invoice})`
+              : `Freight paid to transporter (${parentLabel})`,
+            source_account_id: accountId,
+            source_account_name: (tx as any).freight_source_account_name || null,
+            source_account_number: (tx as any).freight_source_account_number || null,
+            source_account_type: (tx as any).freight_source_account_type || null,
+            destination_account_id: null,
+            destination_account_name: null,
+            destination_account_number: null,
+            destination_account_type: null,
+            opening_balance: freightOpen,
+            closing_balance: freightClose,
           });
         }
       }
 
-      // Keep newest first (freight row shares created_at with parent — keep freight after primary)
+      // Oldest first: Deposit → Sale goods → Freight recovered → Freight paid (balances chain)
       return expanded;
     } catch (error) {
       console.error('Error in getAccountTransactions service:', error);
@@ -577,10 +707,10 @@ export const accountsService = {
           )
         );
 
-      // Freight billed to client for reimbursement (sale freight unpaid on AR).
-      // Net Freight Paid = gross − recovered so TB does not keep reimbursed freight as expense.
-      // Return settlement remaining_payment is client AR (cash advance / receivable) — BS only,
-      // not an expense recovery (company expense stays on profit_loss).
+      // Unpaid sale freight billed to client (on AR remaining).
+      // - Up to gross Freight Paid: treat as expense recovery (net freight expense down).
+      // - Excess over gross: freight income on CREDIT (AR↑ with no company cash out) so TB balances.
+      // Return settlement remaining_payment is client AR (cash advance) — BS only, not recovery.
       const freightRecoveredResult = await db
         .select({
           total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
@@ -607,6 +737,11 @@ export const accountsService = {
         String(freightRecoveredResult[0]?.total || 0)
       );
       const totalFreightPaid = Math.max(0, totalFreightPaidGross - totalFreightRecovered);
+      // Unpaid sale freight with no matching company/vendor freight expense → credit income
+      const totalFreightBilledIncome = Math.max(
+        0,
+        totalFreightRecovered - totalFreightPaidGross
+      );
       
       const totalExpenses =
         totalPayroll +
@@ -684,8 +819,13 @@ export const accountsService = {
       // DEBIT SIDE: Assets + Expenses
       const totalDebit = totalBankCashDebit + totalARPositive + totalAdvanceToSuppliers + totalInventory + totalExpenses;
 
-      // CREDIT SIDE: Liabilities + Equity + Revenue
-      const totalCredit = totalAPPositive + totalARNegative + totalDeposits + netSales;
+      // CREDIT SIDE: Liabilities + Equity + Revenue (+ unpaid sale freight income when not recovering expense)
+      const totalCredit =
+        totalAPPositive +
+        totalARNegative +
+        totalDeposits +
+        netSales +
+        totalFreightBilledIncome;
 
       // Difference (should be zero or very close to zero)
       const calculatedDifference = totalDebit - totalCredit;
@@ -735,6 +875,7 @@ export const accountsService = {
           })),
           capital: totalDeposits,
           salesRevenue: netSales,
+          freightBilledIncome: totalFreightBilledIncome,
           total: totalCredit,
         },
         difference: calculatedDifference,
@@ -749,6 +890,7 @@ export const accountsService = {
           totalFreightPaid,
           totalFreightPaidGross,
           totalFreightRecovered,
+          totalFreightBilledIncome,
           breakdown: {
             debitComponents: {
               bankCash: totalBankCashDebit,
@@ -771,6 +913,7 @@ export const accountsService = {
               arNegative: totalARNegative,
               capital: totalDeposits,
               sales: netSales,
+              freightBilledIncome: totalFreightBilledIncome,
             },
           },
         },
