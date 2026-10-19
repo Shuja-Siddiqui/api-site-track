@@ -97,6 +97,9 @@ export const batchInventoryService = {
           available_quantity: batchInventory.available_quantity,
           purchase_price_per_unit: batchInventory.purchase_price_per_unit,
           purchase_total_price: batchInventory.purchase_total_price,
+          discount_per_unit: batchInventory.discount_per_unit,
+          freight_per_unit: batchInventory.freight_per_unit,
+          freight_amount: batchInventory.freight_amount,
           transaction_id: batchInventory.transaction_id,
           purchaser_id: batchInventory.purchaser_id,
           purchase_date: batchInventory.purchase_date,
@@ -108,9 +111,9 @@ export const batchInventoryService = {
           created_at: batchInventory.created_at,
           updated_at: batchInventory.updated_at,
           product_name: productsInventory.name,
-          // From purchase line — batch price is after discount
-          discount: transactionProductJunction.discount,
-          discount_per_unit: transactionProductJunction.discount_per_unit,
+          // Fallback sources for pre-migration rows
+          junction_discount: transactionProductJunction.discount,
+          junction_discount_per_unit: transactionProductJunction.discount_per_unit,
           purchase_freight_amount: transactions.freight_amount,
         })
         .from(batchInventory)
@@ -128,6 +131,7 @@ export const batchInventoryService = {
             or(
               eq(transactionProductJunction.type, 'purchase'),
               eq(transactionProductJunction.type, 'advance_purchase_inventory'),
+              eq(transactionProductJunction.type, 'dispatch_purchase'),
               sql`${transactionProductJunction.type} IS NULL`
             )
           )
@@ -135,7 +139,7 @@ export const batchInventoryService = {
         .where(and(...conditions))
         .orderBy(asc(batchInventory.purchase_price_per_unit), asc(batchInventory.purchase_date));
 
-      // Allocate purchase freight across batches by original quantity (same purchase txn)
+      // Fallback allocation for rows not yet backfilled (stored freight 0 but txn has freight)
       const purchaseIds = Array.from(
         new Set(batches.map((b) => b.transaction_id).filter(Boolean))
       ) as string[];
@@ -155,20 +159,28 @@ export const batchInventoryService = {
       }
 
       return batches.map((b) => {
-        const freightAmt = Number(b.purchase_freight_amount ?? 0) || 0;
         const purchaseQty = purchaseQtyMap.get(b.transaction_id) || 0;
         const batchQty = Number(b.original_quantity ?? 0) || 0;
-        const freightPerUnit =
-          freightAmt > 0 && purchaseQty > 0 ? freightAmt / purchaseQty : 0;
-        const freightForBatch =
-          freightAmt > 0 && purchaseQty > 0
-            ? freightAmt * (batchQty / purchaseQty)
-            : 0;
         const cost = Number(b.purchase_price_per_unit ?? 0) || 0;
         const productTotal = Number(b.purchase_total_price ?? 0) || 0;
 
+        let discountPerUnit = Number(b.discount_per_unit ?? 0) || 0;
+        if (discountPerUnit <= 0 && b.junction_discount_per_unit != null) {
+          discountPerUnit = Number(b.junction_discount_per_unit) || 0;
+        }
+
+        let freightPerUnit = Number(b.freight_per_unit ?? 0) || 0;
+        let freightForBatch = Number(b.freight_amount ?? 0) || 0;
+        const txnFreight = Number(b.purchase_freight_amount ?? 0) || 0;
+        if (freightPerUnit <= 0 && freightForBatch <= 0 && txnFreight > 0 && purchaseQty > 0) {
+          freightPerUnit = txnFreight / purchaseQty;
+          freightForBatch = txnFreight * (batchQty / purchaseQty);
+        }
+
         return {
           ...b,
+          discount: b.junction_discount,
+          discount_per_unit: discountPerUnit.toFixed(2),
           purchase_total_qty: purchaseQty.toFixed(2),
           freight_per_unit: freightPerUnit.toFixed(4),
           freight_amount: freightForBatch.toFixed(2),
@@ -540,16 +552,20 @@ export const batchInventoryService = {
 
       // Partial: keep remainder at client, split returned qty to a warehouse batch
       const remain = available - qty;
+      const unitPrice = parseFloat(batch.purchase_price_per_unit.toString());
+      const discountPerUnit = parseFloat(String((batch as any).discount_per_unit ?? 0)) || 0;
+      const freightPerUnit = parseFloat(String((batch as any).freight_per_unit ?? 0)) || 0;
+      const movedFreightAmount = freightPerUnit * qty;
+      const remainFreightAmount = freightPerUnit * remain;
       await dbClient
         .update(batchInventory)
         .set({
           available_quantity: remain.toFixed(2),
+          freight_amount: remainFreightAmount.toFixed(2),
           status: remain > 0 ? ('active' as any) : ('exhausted' as any),
           updated_at: sql`now()`,
         })
         .where(eq(batchInventory.id, batchId));
-
-      const unitPrice = parseFloat(batch.purchase_price_per_unit.toString());
       let warehouseBatchNumber = `${batch.batch_number}-R`;
       const existingWithPrefix = await dbClient
         .select({ batch_number: batchInventory.batch_number })
@@ -566,6 +582,9 @@ export const batchInventoryService = {
         available_quantity: qty.toFixed(2),
         purchase_price_per_unit: batch.purchase_price_per_unit,
         purchase_total_price: (unitPrice * qty).toFixed(2),
+        discount_per_unit: discountPerUnit.toFixed(2),
+        freight_per_unit: freightPerUnit.toFixed(4),
+        freight_amount: movedFreightAmount.toFixed(2),
         transaction_id: batch.transaction_id,
         purchaser_id: batch.purchaser_id || undefined,
         purchase_date: batch.purchase_date,
@@ -868,6 +887,9 @@ export const batchInventoryService = {
           available_quantity: batchInventory.available_quantity,
           purchase_price_per_unit: batchInventory.purchase_price_per_unit,
           purchase_total_price: batchInventory.purchase_total_price,
+          discount_per_unit: batchInventory.discount_per_unit,
+          freight_per_unit: batchInventory.freight_per_unit,
+          freight_amount: batchInventory.freight_amount,
           transaction_id: batchInventory.transaction_id,
           purchaser_id: batchInventory.purchaser_id,
           purchase_date: batchInventory.purchase_date,
@@ -890,7 +912,7 @@ export const batchInventoryService = {
           asc(batchInventory.purchase_date)
         );
 
-      // Purchase total qty = sum of original_quantity across all batches of that purchase
+      // Fallback qty map when stored freight_per_unit is still 0
       const purchaseIds = Array.from(
         new Set(batches.map((b) => b.transaction_id).filter(Boolean))
       ) as string[];
@@ -919,10 +941,14 @@ export const batchInventoryService = {
         // Vendor or company freight is recoverable from client; client-paid is not
         const billableFreight =
           freightAmt > 0 && !clientPaidFreight ? freightAmt : 0;
-        const freightPerUnit =
-          billableFreight > 0 && purchaseQty > 0
-            ? billableFreight / purchaseQty
-            : 0;
+
+        let freightPerUnit = Number(b.freight_per_unit ?? 0) || 0;
+        if (clientPaidFreight || billableFreight <= 0) {
+          freightPerUnit = 0;
+        } else if (freightPerUnit <= 0 && purchaseQty > 0) {
+          freightPerUnit = billableFreight / purchaseQty;
+        }
+
         const cost = Number(b.purchase_price_per_unit ?? 0) || 0;
 
         return {

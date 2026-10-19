@@ -436,6 +436,12 @@ var init_schema = __esm({
       available_quantity: decimal("available_quantity", { precision: 15, scale: 2 }).notNull().default("0.00"),
       purchase_price_per_unit: decimal("purchase_price_per_unit", { precision: 15, scale: 2 }).notNull(),
       purchase_total_price: decimal("purchase_total_price", { precision: 15, scale: 2 }).notNull(),
+      /** Line discount per unit (original = purchase_price_per_unit + discount_per_unit). */
+      discount_per_unit: decimal("discount_per_unit", { precision: 15, scale: 2 }).default("0.00").notNull(),
+      /** Purchase freight allocated to this batch, per unit. */
+      freight_per_unit: decimal("freight_per_unit", { precision: 15, scale: 4 }).default("0.00").notNull(),
+      /** Purchase freight allocated to this batch (total). */
+      freight_amount: decimal("freight_amount", { precision: 15, scale: 2 }).default("0.00").notNull(),
       transaction_id: varchar("transaction_id").notNull().references(() => transactions.id),
       purchaser_id: varchar("purchaser_id").references(() => purchasers.id),
       purchase_date: timestamp("purchase_date").notNull(),
@@ -677,6 +683,9 @@ var init_schema = __esm({
       available_quantity: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid available quantity format").optional(),
       purchase_price_per_unit: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid purchase price format"),
       purchase_total_price: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid total price format"),
+      discount_per_unit: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid discount per unit format").optional(),
+      freight_per_unit: z.string().regex(/^\d+(\.\d{1,4})?$/, "Invalid freight per unit format").optional(),
+      freight_amount: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid freight amount format").optional(),
       transaction_id: z.string().min(1, "Transaction ID is required"),
       purchaser_id: z.string().optional().nullable(),
       status: z.enum(["active", "exhausted", "expired"]).optional(),
@@ -1015,6 +1024,9 @@ var init_db = __esm({
           },
           batch_inventory: {
             quantity: "0.00",
+            discount_per_unit: "0.00",
+            freight_per_unit: "0.00",
+            freight_amount: "0.00",
             created_at: /* @__PURE__ */ new Date(),
             updated_at: /* @__PURE__ */ new Date()
           },
@@ -1124,6 +1136,9 @@ var init_batchInventoryService = __esm({
             available_quantity: batchInventory.available_quantity,
             purchase_price_per_unit: batchInventory.purchase_price_per_unit,
             purchase_total_price: batchInventory.purchase_total_price,
+            discount_per_unit: batchInventory.discount_per_unit,
+            freight_per_unit: batchInventory.freight_per_unit,
+            freight_amount: batchInventory.freight_amount,
             transaction_id: batchInventory.transaction_id,
             purchaser_id: batchInventory.purchaser_id,
             purchase_date: batchInventory.purchase_date,
@@ -1135,9 +1150,9 @@ var init_batchInventoryService = __esm({
             created_at: batchInventory.created_at,
             updated_at: batchInventory.updated_at,
             product_name: productsInventory.name,
-            // From purchase line — batch price is after discount
-            discount: transactionProductJunction.discount,
-            discount_per_unit: transactionProductJunction.discount_per_unit,
+            // Fallback sources for pre-migration rows
+            junction_discount: transactionProductJunction.discount,
+            junction_discount_per_unit: transactionProductJunction.discount_per_unit,
             purchase_freight_amount: transactions.freight_amount
           }).from(batchInventory).leftJoin(productsInventory, eq2(batchInventory.product_id, productsInventory.id)).leftJoin(
             accountReceivables,
@@ -1149,6 +1164,7 @@ var init_batchInventoryService = __esm({
               or2(
                 eq2(transactionProductJunction.type, "purchase"),
                 eq2(transactionProductJunction.type, "advance_purchase_inventory"),
+                eq2(transactionProductJunction.type, "dispatch_purchase"),
                 sql3`${transactionProductJunction.type} IS NULL`
               )
             )
@@ -1167,15 +1183,25 @@ var init_batchInventoryService = __esm({
             }
           }
           return batches.map((b) => {
-            const freightAmt = Number(b.purchase_freight_amount ?? 0) || 0;
             const purchaseQty = purchaseQtyMap.get(b.transaction_id) || 0;
             const batchQty = Number(b.original_quantity ?? 0) || 0;
-            const freightPerUnit = freightAmt > 0 && purchaseQty > 0 ? freightAmt / purchaseQty : 0;
-            const freightForBatch = freightAmt > 0 && purchaseQty > 0 ? freightAmt * (batchQty / purchaseQty) : 0;
             const cost = Number(b.purchase_price_per_unit ?? 0) || 0;
             const productTotal = Number(b.purchase_total_price ?? 0) || 0;
+            let discountPerUnit = Number(b.discount_per_unit ?? 0) || 0;
+            if (discountPerUnit <= 0 && b.junction_discount_per_unit != null) {
+              discountPerUnit = Number(b.junction_discount_per_unit) || 0;
+            }
+            let freightPerUnit = Number(b.freight_per_unit ?? 0) || 0;
+            let freightForBatch = Number(b.freight_amount ?? 0) || 0;
+            const txnFreight = Number(b.purchase_freight_amount ?? 0) || 0;
+            if (freightPerUnit <= 0 && freightForBatch <= 0 && txnFreight > 0 && purchaseQty > 0) {
+              freightPerUnit = txnFreight / purchaseQty;
+              freightForBatch = txnFreight * (batchQty / purchaseQty);
+            }
             return {
               ...b,
+              discount: b.junction_discount,
+              discount_per_unit: discountPerUnit.toFixed(2),
               purchase_total_qty: purchaseQty.toFixed(2),
               freight_per_unit: freightPerUnit.toFixed(4),
               freight_amount: freightForBatch.toFixed(2),
@@ -1451,12 +1477,17 @@ var init_batchInventoryService = __esm({
             return { sourceBatch: warehouseBatch2, warehouseBatch: warehouseBatch2 };
           }
           const remain = available - qty;
+          const unitPrice = parseFloat(batch.purchase_price_per_unit.toString());
+          const discountPerUnit = parseFloat(String(batch.discount_per_unit ?? 0)) || 0;
+          const freightPerUnit = parseFloat(String(batch.freight_per_unit ?? 0)) || 0;
+          const movedFreightAmount = freightPerUnit * qty;
+          const remainFreightAmount = freightPerUnit * remain;
           await dbClient.update(batchInventory).set({
             available_quantity: remain.toFixed(2),
+            freight_amount: remainFreightAmount.toFixed(2),
             status: remain > 0 ? "active" : "exhausted",
             updated_at: sql3`now()`
           }).where(eq2(batchInventory.id, batchId));
-          const unitPrice = parseFloat(batch.purchase_price_per_unit.toString());
           let warehouseBatchNumber = `${batch.batch_number}-R`;
           const existingWithPrefix = await dbClient.select({ batch_number: batchInventory.batch_number }).from(batchInventory).where(sql3`${batchInventory.batch_number} LIKE ${`${batch.batch_number}-R%`}`);
           if (existingWithPrefix.length > 0) {
@@ -1469,6 +1500,9 @@ var init_batchInventoryService = __esm({
             available_quantity: qty.toFixed(2),
             purchase_price_per_unit: batch.purchase_price_per_unit,
             purchase_total_price: (unitPrice * qty).toFixed(2),
+            discount_per_unit: discountPerUnit.toFixed(2),
+            freight_per_unit: freightPerUnit.toFixed(4),
+            freight_amount: movedFreightAmount.toFixed(2),
             transaction_id: batch.transaction_id,
             purchaser_id: batch.purchaser_id || void 0,
             purchase_date: batch.purchase_date,
@@ -1700,6 +1734,9 @@ var init_batchInventoryService = __esm({
             available_quantity: batchInventory.available_quantity,
             purchase_price_per_unit: batchInventory.purchase_price_per_unit,
             purchase_total_price: batchInventory.purchase_total_price,
+            discount_per_unit: batchInventory.discount_per_unit,
+            freight_per_unit: batchInventory.freight_per_unit,
+            freight_amount: batchInventory.freight_amount,
             transaction_id: batchInventory.transaction_id,
             purchaser_id: batchInventory.purchaser_id,
             purchase_date: batchInventory.purchase_date,
@@ -1735,7 +1772,12 @@ var init_batchInventoryService = __esm({
             const purchaseQty = purchaseQtyMap.get(b.transaction_id) || 0;
             const clientPaidFreight = freightAmt > 0 && b.purchase_freight_paid === true && !b.purchase_freight_source_account_id;
             const billableFreight = freightAmt > 0 && !clientPaidFreight ? freightAmt : 0;
-            const freightPerUnit = billableFreight > 0 && purchaseQty > 0 ? billableFreight / purchaseQty : 0;
+            let freightPerUnit = Number(b.freight_per_unit ?? 0) || 0;
+            if (clientPaidFreight || billableFreight <= 0) {
+              freightPerUnit = 0;
+            } else if (freightPerUnit <= 0 && purchaseQty > 0) {
+              freightPerUnit = billableFreight / purchaseQty;
+            }
             const cost = Number(b.purchase_price_per_unit ?? 0) || 0;
             return {
               ...b,
@@ -8307,6 +8349,7 @@ var transactionsService = {
           totalDiscountedAmount += discountedTotalAmount;
           return {
             ...product,
+            discountPerUnit: discountPerUnit > 0 ? discountPerUnit : purchaseQuantity > 0 && discountAmount > 0 ? discountAmount / purchaseQuantity : 0,
             discountedPerUnitRate,
             discountedTotalAmount
           };
@@ -8422,6 +8465,11 @@ var transactionsService = {
         }
         const productJunctions = [];
         const createdBatches = [];
+        const purchaseTotalQty = productDiscountCalculations.reduce(
+          (sum, p) => sum + parseFloat(p.quantity || "0"),
+          0
+        );
+        const freightPerUnitAll = freightAmount > 0 && purchaseTotalQty > 0 ? freightAmount / purchaseTotalQty : 0;
         for (const productCalc of productDiscountCalculations) {
           const [currentProduct] = await tx.select().from(productsInventory).where(eq12(productsInventory.id, productCalc.product_id));
           if (!currentProduct) {
@@ -8431,6 +8479,8 @@ var transactionsService = {
           const purchaseQuantity = parseFloat(productCalc.quantity);
           const discountedPerUnitRate = productCalc.discountedPerUnitRate;
           const discountedTotalAmount = productCalc.discountedTotalAmount;
+          const lineDiscountPerUnit = Number(productCalc.discountPerUnit) || 0;
+          const lineFreightAmount = freightPerUnitAll * purchaseQuantity;
           const newQuantity = stockDestination === "warehouse" ? currentQuantity + purchaseQuantity : currentQuantity;
           const batchNumber = await batchInventoryService.generateBatchNumber(productCalc.product_id);
           const batchData = {
@@ -8440,6 +8490,9 @@ var transactionsService = {
             available_quantity: purchaseQuantity.toString(),
             purchase_price_per_unit: discountedPerUnitRate.toFixed(2),
             purchase_total_price: discountedTotalAmount.toFixed(2),
+            discount_per_unit: lineDiscountPerUnit.toFixed(2),
+            freight_per_unit: freightPerUnitAll.toFixed(4),
+            freight_amount: lineFreightAmount.toFixed(2),
             transaction_id: newTransaction.id,
             purchaser_id: processedTransaction.purchaser_id || null,
             purchase_date: processedTransaction.date || (/* @__PURE__ */ new Date()).toISOString(),

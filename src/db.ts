@@ -133,6 +133,9 @@ export const dbConfig = {
       },
       batch_inventory: {
         quantity: '0.00',
+        discount_per_unit: '0.00',
+        freight_per_unit: '0.00',
+        freight_amount: '0.00',
         created_at: new Date(),
         updated_at: new Date(),
       },

@@ -2805,6 +2805,12 @@ export const transactionsService = {
 
           return {
             ...product,
+            discountPerUnit:
+              discountPerUnit > 0
+                ? discountPerUnit
+                : purchaseQuantity > 0 && discountAmount > 0
+                  ? discountAmount / purchaseQuantity
+                  : 0,
             discountedPerUnitRate,
             discountedTotalAmount
           };
@@ -3008,6 +3014,14 @@ export const transactionsService = {
         const productJunctions = [];
         const createdBatches = [];
 
+        // Allocate purchase freight across all lines by quantity (persisted on each batch)
+        const purchaseTotalQty = productDiscountCalculations.reduce(
+          (sum, p) => sum + parseFloat(p.quantity || '0'),
+          0
+        );
+        const freightPerUnitAll =
+          freightAmount > 0 && purchaseTotalQty > 0 ? freightAmount / purchaseTotalQty : 0;
+
         for (const productCalc of productDiscountCalculations) {
           // Get current product inventory (warehouse on-hand)
           const [currentProduct] = await tx
@@ -3023,6 +3037,8 @@ export const transactionsService = {
           const purchaseQuantity = parseFloat(productCalc.quantity);
           const discountedPerUnitRate = productCalc.discountedPerUnitRate;
           const discountedTotalAmount = productCalc.discountedTotalAmount;
+          const lineDiscountPerUnit = Number(productCalc.discountPerUnit) || 0;
+          const lineFreightAmount = freightPerUnitAll * purchaseQuantity;
           // Warehouse qty only increases when destination is warehouse
           const newQuantity =
             stockDestination === 'warehouse'
@@ -3040,6 +3056,9 @@ export const transactionsService = {
             available_quantity: purchaseQuantity.toString(),
             purchase_price_per_unit: discountedPerUnitRate.toFixed(2),
             purchase_total_price: discountedTotalAmount.toFixed(2),
+            discount_per_unit: lineDiscountPerUnit.toFixed(2),
+            freight_per_unit: freightPerUnitAll.toFixed(4),
+            freight_amount: lineFreightAmount.toFixed(2),
             transaction_id: newTransaction.id,
             purchaser_id: processedTransaction.purchaser_id || null,
             purchase_date: processedTransaction.date || new Date().toISOString(),
