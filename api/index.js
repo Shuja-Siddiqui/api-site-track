@@ -6788,6 +6788,100 @@ async function allocateApPaymentToInvoices(params) {
     for (const bill of bills) await applyFreight(bill);
   }
 }
+var AR_BILL_TYPES = [
+  "sale",
+  "advance_sale_inventory",
+  "dispatch_sale"
+];
+var AR_FREIGHT_SETTLEMENT_TYPES = [
+  "dispatch_outbound_freight_settlement",
+  "dispatch_return_freight_settlement"
+];
+async function allocateArReceiptToInvoices(params) {
+  const dbCtx = params.tx || db;
+  let pool2 = Math.round(params.receiptAmount * 100) / 100;
+  if (pool2 <= 0) return;
+  const bills = await dbCtx.select({
+    id: transactions.id,
+    total_amount: transactions.total_amount,
+    paid_amount: transactions.paid_amount,
+    remaining_payment: transactions.remaining_payment,
+    freight_amount: transactions.freight_amount,
+    freight_paid: transactions.freight_paid,
+    created_at: transactions.created_at
+  }).from(transactions).where(
+    and11(
+      eq12(transactions.account_receivable_id, params.accountReceivableId),
+      inArray6(transactions.type, [...AR_BILL_TYPES]),
+      sql13`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+    )
+  ).orderBy(asc3(transactions.created_at), asc3(transactions.id));
+  const settlements = await dbCtx.select({
+    id: transactions.id,
+    remaining_payment: transactions.remaining_payment,
+    created_at: transactions.created_at
+  }).from(transactions).where(
+    and11(
+      eq12(transactions.account_receivable_id, params.accountReceivableId),
+      inArray6(transactions.type, [...AR_FREIGHT_SETTLEMENT_TYPES]),
+      sql13`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+    )
+  ).orderBy(asc3(transactions.created_at), asc3(transactions.id));
+  const applySaleFreight = async (bill) => {
+    if (pool2 <= 1e-5) return;
+    if (bill.freight_paid === true) return;
+    const freight = toNumber(bill.freight_amount);
+    if (freight <= 0) return;
+    const remaining = toNumber(bill.remaining_payment);
+    const unpaidFrt = Math.min(freight, remaining);
+    if (unpaidFrt <= 0) return;
+    if (pool2 + 1e-5 < unpaidFrt) return;
+    const newRemaining = Math.round((remaining - unpaidFrt) * 100) / 100;
+    await dbCtx.update(transactions).set({
+      remaining_payment: newRemaining.toFixed(2),
+      updated_at: sql13`now()`
+    }).where(eq12(transactions.id, bill.id));
+    bill.remaining_payment = newRemaining.toFixed(2);
+    pool2 = Math.round((pool2 - unpaidFrt) * 100) / 100;
+  };
+  const applySaleGoods = async (bill) => {
+    if (pool2 <= 1e-5) return;
+    const remaining = toNumber(bill.remaining_payment);
+    const freightOpen = bill.freight_paid === true ? 0 : Math.min(toNumber(bill.freight_amount), remaining);
+    const goodsOpen = Math.max(0, remaining - freightOpen);
+    if (goodsOpen <= 0) return;
+    const apply = Math.min(goodsOpen, pool2);
+    const newRemaining = Math.round((remaining - apply) * 100) / 100;
+    await dbCtx.update(transactions).set({
+      remaining_payment: newRemaining.toFixed(2),
+      updated_at: sql13`now()`
+    }).where(eq12(transactions.id, bill.id));
+    bill.remaining_payment = newRemaining.toFixed(2);
+    pool2 = Math.round((pool2 - apply) * 100) / 100;
+  };
+  const applySettlementFreight = async (row) => {
+    if (pool2 <= 1e-5) return;
+    const remaining = toNumber(row.remaining_payment);
+    if (remaining <= 0) return;
+    const apply = Math.min(remaining, pool2);
+    const newRemaining = Math.round((remaining - apply) * 100) / 100;
+    await dbCtx.update(transactions).set({
+      remaining_payment: newRemaining.toFixed(2),
+      updated_at: sql13`now()`
+    }).where(eq12(transactions.id, row.id));
+    row.remaining_payment = newRemaining.toFixed(2);
+    pool2 = Math.round((pool2 - apply) * 100) / 100;
+  };
+  if (params.clearFreightFirst) {
+    for (const bill of bills) await applySaleFreight(bill);
+    for (const row of settlements) await applySettlementFreight(row);
+    for (const bill of bills) await applySaleGoods(bill);
+  } else {
+    for (const bill of bills) await applySaleGoods(bill);
+    for (const bill of bills) await applySaleFreight(bill);
+    for (const row of settlements) await applySettlementFreight(row);
+  }
+}
 var calculateOutstandingWithFreight = (params) => {
   const totalAmount = toNumber(params.totalAmount);
   const paidAmount = toNumber(params.paidAmount);
@@ -7471,6 +7565,11 @@ var transactionsService = {
           balance: remainingAfterReceipt.toFixed(2),
           updated_at: sql13`now()`
         }).where(eq12(accountReceivables.id, processedTransaction.account_receivable_id));
+        await allocateArReceiptToInvoices({
+          accountReceivableId: processedTransaction.account_receivable_id,
+          receiptAmount,
+          clearFreightFirst: options?.clearFreightFirst === true
+        });
         return newTransaction2;
       }
       if (processedTransaction.type === "receive_able_vendor" && processedTransaction.destination_account_id && processedTransaction.account_payable_id && processedTransaction.paid_amount) {

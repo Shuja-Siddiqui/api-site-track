@@ -132,6 +132,140 @@ async function allocateApPaymentToInvoices(params: {
   }
 }
 
+const AR_BILL_TYPES = [
+  'sale',
+  'advance_sale_inventory',
+  'dispatch_sale',
+] as const;
+
+const AR_FREIGHT_SETTLEMENT_TYPES = [
+  'dispatch_outbound_freight_settlement',
+  'dispatch_return_freight_settlement',
+] as const;
+
+/**
+ * Apply a client receipt onto open sale invoices / freight settlements (oldest first).
+ * Same freight-first vs goods-first choice as vendor payments.
+ * Does not bump sale paid_amount (receipt rows handle cash; remaining_payment tracks open).
+ */
+async function allocateArReceiptToInvoices(params: {
+  accountReceivableId: string;
+  receiptAmount: number;
+  clearFreightFirst: boolean;
+  tx?: any;
+}) {
+  const dbCtx = params.tx || db;
+  let pool = Math.round(params.receiptAmount * 100) / 100;
+  if (pool <= 0) return;
+
+  const bills = await dbCtx
+    .select({
+      id: transactions.id,
+      total_amount: transactions.total_amount,
+      paid_amount: transactions.paid_amount,
+      remaining_payment: transactions.remaining_payment,
+      freight_amount: transactions.freight_amount,
+      freight_paid: transactions.freight_paid,
+      created_at: transactions.created_at,
+    })
+    .from(transactions)
+    .where(
+      and(
+        eq(transactions.account_receivable_id, params.accountReceivableId),
+        inArray(transactions.type, [...AR_BILL_TYPES]),
+        sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+      )
+    )
+    .orderBy(asc(transactions.created_at), asc(transactions.id));
+
+  const settlements = await dbCtx
+    .select({
+      id: transactions.id,
+      remaining_payment: transactions.remaining_payment,
+      created_at: transactions.created_at,
+    })
+    .from(transactions)
+    .where(
+      and(
+        eq(transactions.account_receivable_id, params.accountReceivableId),
+        inArray(transactions.type, [...AR_FREIGHT_SETTLEMENT_TYPES]),
+        sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+      )
+    )
+    .orderBy(asc(transactions.created_at), asc(transactions.id));
+
+  const applySaleFreight = async (bill: (typeof bills)[0]) => {
+    if (pool <= 0.00001) return;
+    if (bill.freight_paid === true) return;
+    const freight = toNumber(bill.freight_amount);
+    if (freight <= 0) return;
+    const remaining = toNumber(bill.remaining_payment);
+    const unpaidFrt = Math.min(freight, remaining);
+    if (unpaidFrt <= 0) return;
+    if (pool + 0.00001 < unpaidFrt) return;
+
+    const newRemaining = Math.round((remaining - unpaidFrt) * 100) / 100;
+    await dbCtx
+      .update(transactions)
+      .set({
+        remaining_payment: newRemaining.toFixed(2),
+        updated_at: sql`now()`,
+      })
+      .where(eq(transactions.id, bill.id));
+    bill.remaining_payment = newRemaining.toFixed(2);
+    pool = Math.round((pool - unpaidFrt) * 100) / 100;
+  };
+
+  const applySaleGoods = async (bill: (typeof bills)[0]) => {
+    if (pool <= 0.00001) return;
+    const remaining = toNumber(bill.remaining_payment);
+    const freightOpen =
+      bill.freight_paid === true ? 0 : Math.min(toNumber(bill.freight_amount), remaining);
+    const goodsOpen = Math.max(0, remaining - freightOpen);
+    if (goodsOpen <= 0) return;
+
+    const apply = Math.min(goodsOpen, pool);
+    const newRemaining = Math.round((remaining - apply) * 100) / 100;
+    await dbCtx
+      .update(transactions)
+      .set({
+        remaining_payment: newRemaining.toFixed(2),
+        updated_at: sql`now()`,
+      })
+      .where(eq(transactions.id, bill.id));
+    bill.remaining_payment = newRemaining.toFixed(2);
+    pool = Math.round((pool - apply) * 100) / 100;
+  };
+
+  /** Settlement remaining is client freight share only. */
+  const applySettlementFreight = async (row: (typeof settlements)[0]) => {
+    if (pool <= 0.00001) return;
+    const remaining = toNumber(row.remaining_payment);
+    if (remaining <= 0) return;
+    const apply = Math.min(remaining, pool);
+    const newRemaining = Math.round((remaining - apply) * 100) / 100;
+    await dbCtx
+      .update(transactions)
+      .set({
+        remaining_payment: newRemaining.toFixed(2),
+        updated_at: sql`now()`,
+      })
+      .where(eq(transactions.id, row.id));
+    row.remaining_payment = newRemaining.toFixed(2);
+    pool = Math.round((pool - apply) * 100) / 100;
+  };
+
+  if (params.clearFreightFirst) {
+    for (const bill of bills) await applySaleFreight(bill);
+    for (const row of settlements) await applySettlementFreight(row);
+    for (const bill of bills) await applySaleGoods(bill);
+  } else {
+    for (const bill of bills) await applySaleGoods(bill);
+    for (const bill of bills) await applySaleFreight(bill);
+    for (const row of settlements) await applySettlementFreight(row);
+  }
+}
+
 const calculateOutstandingWithFreight = (params: {
   totalAmount: string | number | null | undefined;
   paidAmount: string | number | null | undefined;
@@ -1217,6 +1351,13 @@ export const transactionsService = {
             updated_at: sql`now()`,
           })
           .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+        // Apply receipt onto open sale invoices / freight settlements (freight-first or goods-first)
+        await allocateArReceiptToInvoices({
+          accountReceivableId: processedTransaction.account_receivable_id,
+          receiptAmount,
+          clearFreightFirst: options?.clearFreightFirst === true,
+        });
 
         return newTransaction;
       }
