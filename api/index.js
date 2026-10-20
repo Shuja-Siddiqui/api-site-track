@@ -1584,11 +1584,19 @@ var init_batchInventoryService = __esm({
             kind: sql3`'sold'`.as("kind")
           }).from(transactionProductSaleJunction).innerJoin(transactions, eq2(transactionProductSaleJunction.transaction_id, transactions.id)).innerJoin(batchInventory, eq2(transactionProductSaleJunction.batch_id, batchInventory.id)).leftJoin(productsInventory, eq2(transactionProductSaleJunction.product_id, productsInventory.id)).leftJoin(purchaseTx, eq2(batchInventory.transaction_id, purchaseTx.id)).leftJoin(accountPayables, eq2(purchaseTx.account_payable_id, accountPayables.id)).where(
             and2(
-              // Client-dispatch "record sale now" often creates advance_sale_inventory when purchase is unpaid
-              inArray2(transactions.type, ["sale", "advance_sale_inventory"]),
+              // Client dispatch writes dispatch_sale; legacy unpaid path used advance_sale_inventory
+              inArray2(transactions.type, [
+                "sale",
+                "advance_sale_inventory",
+                "dispatch_sale"
+              ]),
               eq2(transactions.account_receivable_id, accountReceivableId),
               or2(
-                inArray2(transactionProductSaleJunction.type, ["sale", "advance_sale_inventory"]),
+                inArray2(transactionProductSaleJunction.type, [
+                  "sale",
+                  "advance_sale_inventory",
+                  "dispatch_sale"
+                ]),
                 sql3`${transactionProductSaleJunction.type} IS NULL`
               ),
               or2(
@@ -1620,7 +1628,7 @@ var init_batchInventoryService = __esm({
             }).from(transactionProductSaleJunction).innerJoin(transactions, eq2(transactionProductSaleJunction.transaction_id, transactions.id)).where(
               and2(
                 eq2(transactionProductSaleJunction.batch_id, line.batch_id),
-                eq2(transactions.type, "sale_return"),
+                inArray2(transactions.type, ["sale_return", "dispatch_sale_return"]),
                 eq2(transactions.account_receivable_id, accountReceivableId)
               )
             );
@@ -3334,7 +3342,7 @@ var productsService = {
           }
         }
       }
-      return history.map((row) => {
+      const enriched = history.map((row) => {
         const unitPrice = parseFloat(String(row.unit_price ?? row.per_unit_rate ?? 0)) || 0;
         const lineQty = Math.abs(parseFloat(String(row.quantity ?? 0)) || 0);
         const lineTotal = parseFloat(String(row.total_amount ?? 0)) || unitPrice * lineQty;
@@ -3362,6 +3370,26 @@ var productsService = {
           total_with_freight: round2(totalWithFreight).toFixed(2)
         };
       });
+      const dispatchRank = (type) => {
+        const t = String(type || "").toLowerCase();
+        if (t.includes("sale") && !t.includes("return")) return 0;
+        if (t.includes("purchase") && !t.includes("return")) return 1;
+        if (t.includes("return")) return 2;
+        return 3;
+      };
+      const isClientDispatchRow = (row) => row.stock_destination === "client" || String(row.type || "").toLowerCase().startsWith("dispatch_");
+      enriched.sort((a, b) => {
+        const ta = new Date(a.created_at).getTime() || 0;
+        const tb = new Date(b.created_at).getTime() || 0;
+        const sameMoment = Math.abs(ta - tb) <= 12e4;
+        if (sameMoment && isClientDispatchRow(a) && isClientDispatchRow(b)) {
+          const ra = dispatchRank(a.type);
+          const rb = dispatchRank(b.type);
+          if (ra !== rb) return ra - rb;
+        }
+        return tb - ta;
+      });
+      return enriched;
     } catch (error) {
       console.error("Error in getProductInventoryHistory service:", error);
       throw error;
@@ -6687,7 +6715,7 @@ init_schema();
 init_batchInventoryService();
 init_db();
 import { alias as alias3 } from "drizzle-orm/pg-core";
-import { eq as eq12, desc as desc12, sql as sql13, count as count11, and as and11, or as or12, like as like7, gte as gte2, lte, inArray as inArray6, isNotNull } from "drizzle-orm";
+import { eq as eq12, desc as desc12, asc as asc3, sql as sql13, count as count11, and as and11, or as or12, like as like7, gte as gte2, lte, inArray as inArray6, isNotNull } from "drizzle-orm";
 var sourceAccounts2 = alias3(accounts, "sourceAccounts");
 var destAccounts2 = alias3(accounts, "destAccounts");
 var freightSourceAccounts2 = alias3(accounts, "freightSourceAccounts");
@@ -6696,6 +6724,70 @@ var toNumber = (value) => {
   const parsed = parseFloat(value.toString());
   return Number.isFinite(parsed) ? parsed : 0;
 };
+var AP_BILL_TYPES = [
+  "purchase",
+  "advance_purchase_inventory",
+  "dispatch_purchase"
+];
+async function allocateApPaymentToInvoices(params) {
+  const dbCtx = params.tx || db;
+  let pool2 = Math.round(params.paymentAmount * 100) / 100;
+  if (pool2 <= 0) return;
+  const bills = await dbCtx.select({
+    id: transactions.id,
+    total_amount: transactions.total_amount,
+    paid_amount: transactions.paid_amount,
+    remaining_payment: transactions.remaining_payment,
+    freight_amount: transactions.freight_amount,
+    freight_paid: transactions.freight_paid,
+    created_at: transactions.created_at
+  }).from(transactions).where(
+    and11(
+      eq12(transactions.account_payable_id, params.accountPayableId),
+      inArray6(transactions.type, [...AP_BILL_TYPES]),
+      sql13`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+    )
+  ).orderBy(asc3(transactions.created_at), asc3(transactions.id));
+  const applyFreight = async (bill) => {
+    if (pool2 <= 1e-5) return;
+    if (bill.freight_paid === true) return;
+    const freight = toNumber(bill.freight_amount);
+    if (freight <= 0) return;
+    const remaining = toNumber(bill.remaining_payment);
+    const unpaidFrt = Math.min(freight, remaining);
+    if (unpaidFrt <= 0) return;
+    if (pool2 + 1e-5 < unpaidFrt) return;
+    const newRemaining = Math.round((remaining - unpaidFrt) * 100) / 100;
+    await dbCtx.update(transactions).set({
+      remaining_payment: newRemaining.toFixed(2),
+      updated_at: sql13`now()`
+    }).where(eq12(transactions.id, bill.id));
+    bill.remaining_payment = newRemaining.toFixed(2);
+    pool2 = Math.round((pool2 - unpaidFrt) * 100) / 100;
+  };
+  const applyGoods = async (bill) => {
+    if (pool2 <= 1e-5) return;
+    const remaining = toNumber(bill.remaining_payment);
+    const freightOpen = bill.freight_paid === true ? 0 : Math.min(toNumber(bill.freight_amount), remaining);
+    const goodsOpen = Math.max(0, remaining - freightOpen);
+    if (goodsOpen <= 0) return;
+    const apply = Math.min(goodsOpen, pool2);
+    const newRemaining = Math.round((remaining - apply) * 100) / 100;
+    await dbCtx.update(transactions).set({
+      remaining_payment: newRemaining.toFixed(2),
+      updated_at: sql13`now()`
+    }).where(eq12(transactions.id, bill.id));
+    bill.remaining_payment = newRemaining.toFixed(2);
+    pool2 = Math.round((pool2 - apply) * 100) / 100;
+  };
+  if (params.clearFreightFirst) {
+    for (const bill of bills) await applyFreight(bill);
+    for (const bill of bills) await applyGoods(bill);
+  } else {
+    for (const bill of bills) await applyGoods(bill);
+    for (const bill of bills) await applyFreight(bill);
+  }
+}
 var calculateOutstandingWithFreight = (params) => {
   const totalAmount = toNumber(params.totalAmount);
   const paidAmount = toNumber(params.paidAmount);
@@ -7060,7 +7152,7 @@ var transactionsService = {
     }
   },
   // Create new transaction
-  async createTransaction(transactionData) {
+  async createTransaction(transactionData, options) {
     try {
       const processedTransaction = await insertWithDefaults("transactions", transactionData);
       if (processedTransaction.total_amount && processedTransaction.paid_amount !== null && processedTransaction.paid_amount !== void 0) {
@@ -7234,6 +7326,11 @@ var transactionsService = {
           balance: newPayableBalance.toFixed(2),
           updated_at: sql13`now()`
         }).where(eq12(accountPayables.id, processedTransaction.account_payable_id));
+        await allocateApPaymentToInvoices({
+          accountPayableId: processedTransaction.account_payable_id,
+          paymentAmount,
+          clearFreightFirst: options?.clearFreightFirst === true
+        });
         return newTransaction2;
       }
       if (processedTransaction.type === "pay_able_client" && processedTransaction.source_account_id && processedTransaction.account_receivable_id && processedTransaction.paid_amount) {
@@ -8246,10 +8343,12 @@ var transactionsService = {
               throw new Error(`Batch with ID ${allocation.batch_id} not found`);
             }
             const quantitySold = parseFloat(allocation.quantity);
-            const purchasePrice = parseFloat(batch.purchase_price_per_unit.toString());
+            const goodsCost = parseFloat(batch.purchase_price_per_unit.toString());
+            const freightPerUnit = parseFloat(String(batch.freight_per_unit ?? 0)) || 0;
+            const landedCost = goodsCost + freightPerUnit;
             const batchQBefore = parseFloat(batch.available_quantity.toString());
             const batchQAfter = batchQBefore - quantitySold;
-            const profitLoss = (discountedUnitPrice - purchasePrice) * quantitySold;
+            const profitLoss = (discountedUnitPrice - landedCost) * quantitySold;
             productProfitLoss += profitLoss;
             await batchInventoryService.updateBatchQuantity(batch.id, -quantitySold, tx);
             const saleJunctionData = {
@@ -8259,7 +8358,7 @@ var transactionsService = {
               quantity: quantitySold.toFixed(2),
               q_before: batchQBefore.toFixed(2),
               q_after: batchQAfter.toFixed(2),
-              purchase_price: purchasePrice.toFixed(2),
+              purchase_price: landedCost.toFixed(2),
               sale_price: discountedUnitPrice.toFixed(2),
               // Store discounted price
               profit_loss: profitLoss.toFixed(2),
@@ -9139,8 +9238,10 @@ ${lossNotes.join("\n")}`;
             throw new Error(`Return quantity (${returnQty}) cannot exceed sold quantity (${soldQty}) for batch ${batch.batch_number}`);
           }
           const returnPricePerUnit = parseFloat(returnItem.price_per_unit);
-          const purchasePricePerUnit = parseFloat(batch.purchase_price_per_unit.toString());
-          const itemProfitLoss = (purchasePricePerUnit - returnPricePerUnit) * returnQty;
+          const goodsCost = parseFloat(batch.purchase_price_per_unit.toString());
+          const freightPerUnit = parseFloat(String(batch.freight_per_unit ?? 0)) || 0;
+          const landedCost = goodsCost + freightPerUnit;
+          const itemProfitLoss = (landedCost - returnPricePerUnit) * returnQty;
           totalProfitLoss += itemProfitLoss;
           const [product] = await tx.select().from(productsInventory).where(eq12(productsInventory.id, batch.product_id));
           if (!product) {
@@ -9190,7 +9291,7 @@ ${lossNotes.join("\n")}`;
             quantity: returnQty.toFixed(2),
             q_before: currentBatchQty.toFixed(2),
             q_after: newBatchQty.toFixed(2),
-            purchase_price: purchasePricePerUnit.toFixed(2),
+            purchase_price: landedCost.toFixed(2),
             sale_price: returnPricePerUnit.toFixed(2),
             // Return price (what we're refunding)
             profit_loss: itemProfitLoss.toFixed(2),
@@ -9755,8 +9856,11 @@ var transactionsController = {
   // Create new transaction
   async createTransaction(req, res) {
     try {
+      const clearFreightFirst = req.body?.clear_freight_first === true;
       const validatedData = insertTransactionSchema.parse(req.body);
-      const transaction = await transactionsService.createTransaction(validatedData);
+      const transaction = await transactionsService.createTransaction(validatedData, {
+        clearFreightFirst
+      });
       res.status(201).json({
         success: true,
         message: "Transaction created successfully",

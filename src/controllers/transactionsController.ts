@@ -117,8 +117,11 @@ export const transactionsController = {
   // Create new transaction
   async createTransaction(req: Request, res: Response) {
     try {
+      const clearFreightFirst = req.body?.clear_freight_first === true;
       const validatedData = insertTransactionSchema.parse(req.body);
-      const transaction = await transactionsService.createTransaction(validatedData);
+      const transaction = await transactionsService.createTransaction(validatedData, {
+        clearFreightFirst,
+      });
       
       res.status(201).json({
         success: true,

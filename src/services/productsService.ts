@@ -330,7 +330,7 @@ export const productsService = {
         }
       }
 
-      return history.map((row) => {
+      const enriched = history.map((row) => {
         const unitPrice = parseFloat(String(row.unit_price ?? row.per_unit_rate ?? 0)) || 0;
         const lineQty = Math.abs(parseFloat(String(row.quantity ?? 0)) || 0);
         const lineTotal = parseFloat(String(row.total_amount ?? 0)) || unitPrice * lineQty;
@@ -362,6 +362,35 @@ export const productsService = {
           total_with_freight: round2(totalWithFreight).toFixed(2),
         };
       });
+
+      // Newest first; Client Dispatch: sale above purchase (purchase happens first in time).
+      const dispatchRank = (type: string | null | undefined) => {
+        const t = String(type || '').toLowerCase();
+        if (t.includes('sale') && !t.includes('return')) return 0;
+        if (t.includes('purchase') && !t.includes('return')) return 1;
+        if (t.includes('return')) return 2;
+        return 3;
+      };
+      const isClientDispatchRow = (row: {
+        type?: string | null;
+        stock_destination?: string | null;
+      }) =>
+        row.stock_destination === 'client' ||
+        String(row.type || '').toLowerCase().startsWith('dispatch_');
+
+      enriched.sort((a, b) => {
+        const ta = new Date(a.created_at as any).getTime() || 0;
+        const tb = new Date(b.created_at as any).getTime() || 0;
+        const sameMoment = Math.abs(ta - tb) <= 120_000;
+        if (sameMoment && isClientDispatchRow(a) && isClientDispatchRow(b)) {
+          const ra = dispatchRank(a.type);
+          const rb = dispatchRank(b.type);
+          if (ra !== rb) return ra - rb;
+        }
+        return tb - ta;
+      });
+
+      return enriched;
     } catch (error) {
       console.error('Error in getProductInventoryHistory service:', error);
       throw error;

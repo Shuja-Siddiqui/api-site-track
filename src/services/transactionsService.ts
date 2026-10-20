@@ -24,7 +24,7 @@ const sourceAccounts = alias(accounts, 'sourceAccounts');
 const destAccounts = alias(accounts, 'destAccounts');
 const freightSourceAccounts = alias(accounts, 'freightSourceAccounts');
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, count, and, or, like, gte, lte, inArray, isNotNull } from 'drizzle-orm';
+import { eq, desc, asc, sql, count, and, or, like, gte, lte, inArray, isNotNull } from 'drizzle-orm';
 // payablesService and receivablesService removed - functionality moved to transactionsService
 
 const toNumber = (value: string | number | null | undefined): number => {
@@ -32,6 +32,105 @@ const toNumber = (value: string | number | null | undefined): number => {
   const parsed = parseFloat(value.toString());
   return Number.isFinite(parsed) ? parsed : 0;
 };
+
+const AP_BILL_TYPES = [
+  'purchase',
+  'advance_purchase_inventory',
+  'dispatch_purchase',
+] as const;
+
+/**
+ * Apply a vendor payment onto open purchase invoices (oldest first).
+ * clearFreightFirst=true → clear unpaid freight on each bill before goods.
+ * clearFreightFirst=false → reduce goods paid_amount first, then freight.
+ * Freight clear is all-or-nothing per invoice (freight_paid flag).
+ */
+async function allocateApPaymentToInvoices(params: {
+  accountPayableId: string;
+  paymentAmount: number;
+  clearFreightFirst: boolean;
+  tx?: any;
+}) {
+  const dbCtx = params.tx || db;
+  let pool = Math.round(params.paymentAmount * 100) / 100;
+  if (pool <= 0) return;
+
+  const bills = await dbCtx
+    .select({
+      id: transactions.id,
+      total_amount: transactions.total_amount,
+      paid_amount: transactions.paid_amount,
+      remaining_payment: transactions.remaining_payment,
+      freight_amount: transactions.freight_amount,
+      freight_paid: transactions.freight_paid,
+      created_at: transactions.created_at,
+    })
+    .from(transactions)
+    .where(
+      and(
+        eq(transactions.account_payable_id, params.accountPayableId),
+        inArray(transactions.type, [...AP_BILL_TYPES]),
+        sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+      )
+    )
+    .orderBy(asc(transactions.created_at), asc(transactions.id));
+
+  const applyFreight = async (bill: (typeof bills)[0]) => {
+    if (pool <= 0.00001) return;
+    // Vendor freight stays freight_paid=false so TB "Freight Paid" still counts it.
+    // Only remaining_payment is reduced when pay_able clears that freight.
+    if (bill.freight_paid === true) return;
+    const freight = toNumber(bill.freight_amount);
+    if (freight <= 0) return;
+    const remaining = toNumber(bill.remaining_payment);
+    const unpaidFrt = Math.min(freight, remaining);
+    if (unpaidFrt <= 0) return;
+    // All-or-nothing: only clear freight slice when payment covers full unpaid freight
+    if (pool + 0.00001 < unpaidFrt) return;
+
+    const newRemaining = Math.round((remaining - unpaidFrt) * 100) / 100;
+    await dbCtx
+      .update(transactions)
+      .set({
+        remaining_payment: newRemaining.toFixed(2),
+        updated_at: sql`now()`,
+      })
+      .where(eq(transactions.id, bill.id));
+    bill.remaining_payment = newRemaining.toFixed(2);
+    pool = Math.round((pool - unpaidFrt) * 100) / 100;
+  };
+
+  const applyGoods = async (bill: (typeof bills)[0]) => {
+    if (pool <= 0.00001) return;
+    const remaining = toNumber(bill.remaining_payment);
+    const freightOpen =
+      bill.freight_paid === true ? 0 : Math.min(toNumber(bill.freight_amount), remaining);
+    const goodsOpen = Math.max(0, remaining - freightOpen);
+    if (goodsOpen <= 0) return;
+
+    const apply = Math.min(goodsOpen, pool);
+    const newRemaining = Math.round((remaining - apply) * 100) / 100;
+    // Do NOT bump paid_amount — that field is "paid at purchase" for the AP ledger.
+    // Later vendor payments live on pay_able rows; only remaining_payment tracks settlement.
+    await dbCtx
+      .update(transactions)
+      .set({
+        remaining_payment: newRemaining.toFixed(2),
+        updated_at: sql`now()`,
+      })
+      .where(eq(transactions.id, bill.id));
+    bill.remaining_payment = newRemaining.toFixed(2);
+    pool = Math.round((pool - apply) * 100) / 100;
+  };
+
+  if (params.clearFreightFirst) {
+    for (const bill of bills) await applyFreight(bill);
+    for (const bill of bills) await applyGoods(bill);
+  } else {
+    for (const bill of bills) await applyGoods(bill);
+    for (const bill of bills) await applyFreight(bill);
+  }
+}
 
 const calculateOutstandingWithFreight = (params: {
   totalAmount: string | number | null | undefined;
@@ -559,7 +658,10 @@ export const transactionsService = {
   },
 
   // Create new transaction
-  async createTransaction(transactionData: InsertTransaction): Promise<Transaction> {
+  async createTransaction(
+    transactionData: InsertTransaction,
+    options?: { clearFreightFirst?: boolean }
+  ): Promise<Transaction> {
     try {
       const processedTransaction = await insertWithDefaults('transactions', transactionData);
       
@@ -841,6 +943,13 @@ export const transactionsService = {
             updated_at: sql`now()`,
           })
           .where(eq(accountPayables.id, processedTransaction.account_payable_id));
+
+        // Apply payment onto open purchase invoices (freight-first or goods-first)
+        await allocateApPaymentToInvoices({
+          accountPayableId: processedTransaction.account_payable_id,
+          paymentAmount,
+          clearFreightFirst: options?.clearFreightFirst === true,
+        });
 
         return newTransaction;
       }
@@ -2625,12 +2734,16 @@ export const transactionsService = {
           }
 
           const quantitySold = parseFloat(allocation.quantity);
-          const purchasePrice = parseFloat(batch.purchase_price_per_unit.toString());
+          const goodsCost = parseFloat(batch.purchase_price_per_unit.toString());
+          const freightPerUnit =
+            parseFloat(String((batch as any).freight_per_unit ?? 0)) || 0;
+          // Landed cost = goods net + inbound freight allocated to this batch
+          const landedCost = goodsCost + freightPerUnit;
           const batchQBefore = parseFloat(batch.available_quantity.toString());
           const batchQAfter = batchQBefore - quantitySold;
           
-          // Calculate profit/loss using discounted price (can be negative)
-          const profitLoss = (discountedUnitPrice - purchasePrice) * quantitySold;
+          // profit_loss = (sale_price − landed_cost) × qty
+          const profitLoss = (discountedUnitPrice - landedCost) * quantitySold;
           productProfitLoss += profitLoss;
 
           // Update batch quantity - pass transaction context to avoid lock conflicts
@@ -2644,7 +2757,7 @@ export const transactionsService = {
             quantity: quantitySold.toFixed(2),
             q_before: batchQBefore.toFixed(2),
             q_after: batchQAfter.toFixed(2),
-            purchase_price: purchasePrice.toFixed(2),
+            purchase_price: landedCost.toFixed(2),
             sale_price: discountedUnitPrice.toFixed(2), // Store discounted price
             profit_loss: profitLoss.toFixed(2), // Can be negative
             type: transactionType, // Use the transaction type (sale or advance_sale_inventory)
@@ -4138,11 +4251,15 @@ export const transactionsService = {
           }
 
           // Calculate profit/loss for this return item
-          // profit_loss = (purchase_price_per_unit - return_price_per_unit) * quantity
+          // profit_loss = (landed_cost − return_price) × qty
+          // landed_cost = purchase_price_per_unit + freight_per_unit
           // Negative value = loss, Positive value = profit
           const returnPricePerUnit = parseFloat(returnItem.price_per_unit);
-          const purchasePricePerUnit = parseFloat(batch.purchase_price_per_unit.toString());
-          const itemProfitLoss = (purchasePricePerUnit - returnPricePerUnit) * returnQty;
+          const goodsCost = parseFloat(batch.purchase_price_per_unit.toString());
+          const freightPerUnit =
+            parseFloat(String((batch as any).freight_per_unit ?? 0)) || 0;
+          const landedCost = goodsCost + freightPerUnit;
+          const itemProfitLoss = (landedCost - returnPricePerUnit) * returnQty;
           totalProfitLoss += itemProfitLoss;
 
           // Get product details
@@ -4222,7 +4339,7 @@ export const transactionsService = {
             quantity: returnQty.toFixed(2),
             q_before: currentBatchQty.toFixed(2),
             q_after: newBatchQty.toFixed(2),
-            purchase_price: purchasePricePerUnit.toFixed(2),
+            purchase_price: landedCost.toFixed(2),
             sale_price: returnPricePerUnit.toFixed(2), // Return price (what we're refunding)
             profit_loss: itemProfitLoss.toFixed(2), // Can be negative
             type: isDispatchSaleReturnLeg ? 'dispatch_sale_return' : 'sale_return',

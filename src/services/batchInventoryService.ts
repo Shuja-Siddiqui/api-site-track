@@ -693,11 +693,19 @@ export const batchInventoryService = {
         .leftJoin(accountPayables, eq(purchaseTx.account_payable_id, accountPayables.id))
         .where(
           and(
-            // Client-dispatch "record sale now" often creates advance_sale_inventory when purchase is unpaid
-            inArray(transactions.type, ['sale', 'advance_sale_inventory']),
+            // Client dispatch writes dispatch_sale; legacy unpaid path used advance_sale_inventory
+            inArray(transactions.type, [
+              'sale',
+              'advance_sale_inventory',
+              'dispatch_sale',
+            ]),
             eq(transactions.account_receivable_id, accountReceivableId),
             or(
-              inArray(transactionProductSaleJunction.type, ['sale', 'advance_sale_inventory']),
+              inArray(transactionProductSaleJunction.type, [
+                'sale',
+                'advance_sale_inventory',
+                'dispatch_sale',
+              ]),
               sql`${transactionProductSaleJunction.type} IS NULL`
             ),
             or(
@@ -744,7 +752,7 @@ export const batchInventoryService = {
           .where(
             and(
               eq(transactionProductSaleJunction.batch_id, line.batch_id),
-              eq(transactions.type, 'sale_return'),
+              inArray(transactions.type, ['sale_return', 'dispatch_sale_return']),
               eq(transactions.account_receivable_id, accountReceivableId)
             )
           );
