@@ -387,6 +387,11 @@ export const transactions = pgTable("transactions", {
   freight_amount: decimal("freight_amount", { precision: 15, scale: 2 }).default("0.00").notNull(),
   // When true, freight is considered fully paid and should NOT be added to AP/AR outstanding.
   freight_paid: boolean("freight_paid").default(false).notNull(),
+  /**
+   * Freight slice still unpaid on this bill (payment/receipt allocation).
+   * Separate from freight_amount so TB can still count vendor freight via freight_paid=false.
+   */
+  freight_remaining: decimal("freight_remaining", { precision: 15, scale: 2 }).default("0.00").notNull(),
   /** Cash/bank account that paid freight when freight_paid is true */
   freight_source_account_id: varchar("freight_source_account_id").references(() => accounts.id),
   purchase_invoice_number: varchar("purchase_invoice_number", { length: 50 }),
@@ -591,6 +596,7 @@ const insertTransactionSchemaBase = createInsertSchema(transactions).omit({
   total_amount: z.string().optional(),
   freight_amount: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid freight amount format").optional(),
   freight_paid: z.boolean().optional(),
+  freight_remaining: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid freight remaining format").optional(),
   freight_source_account_id: z.string().nullable().optional(),
   opening_balance: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid opening balance format").optional(),
   closing_balance: z.string().regex(/^\d+(\.\d{1,2})?$/, "Invalid closing balance format").optional(),

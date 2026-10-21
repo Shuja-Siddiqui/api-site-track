@@ -63,6 +63,7 @@ async function allocateApPaymentToInvoices(params: {
       remaining_payment: transactions.remaining_payment,
       freight_amount: transactions.freight_amount,
       freight_paid: transactions.freight_paid,
+      freight_remaining: transactions.freight_remaining,
       created_at: transactions.created_at,
     })
     .from(transactions)
@@ -75,16 +76,23 @@ async function allocateApPaymentToInvoices(params: {
     )
     .orderBy(asc(transactions.created_at), asc(transactions.id));
 
+  const freightOpenOnBill = (bill: (typeof bills)[0]) => {
+    if (bill.freight_paid === true) return 0;
+    const frRem = toNumber(bill.freight_remaining);
+    // Explicit 0 means freight slice already cleared (even if freight_amount > 0 for TB).
+    if (bill.freight_remaining != null && String(bill.freight_remaining) !== '') {
+      return Math.max(0, frRem);
+    }
+    return Math.min(toNumber(bill.freight_amount), toNumber(bill.remaining_payment));
+  };
+
   const applyFreight = async (bill: (typeof bills)[0]) => {
     if (pool <= 0.00001) return;
     // Vendor freight stays freight_paid=false so TB "Freight Paid" still counts it.
-    // Only remaining_payment is reduced when pay_able clears that freight.
-    if (bill.freight_paid === true) return;
-    const freight = toNumber(bill.freight_amount);
-    if (freight <= 0) return;
-    const remaining = toNumber(bill.remaining_payment);
-    const unpaidFrt = Math.min(freight, remaining);
+    // Track open freight on freight_remaining; only remaining_payment + freight_remaining drop.
+    const unpaidFrt = freightOpenOnBill(bill);
     if (unpaidFrt <= 0) return;
+    const remaining = toNumber(bill.remaining_payment);
     // All-or-nothing: only clear freight slice when payment covers full unpaid freight
     if (pool + 0.00001 < unpaidFrt) return;
 
@@ -93,18 +101,19 @@ async function allocateApPaymentToInvoices(params: {
       .update(transactions)
       .set({
         remaining_payment: newRemaining.toFixed(2),
+        freight_remaining: '0.00',
         updated_at: sql`now()`,
       })
       .where(eq(transactions.id, bill.id));
     bill.remaining_payment = newRemaining.toFixed(2);
+    bill.freight_remaining = '0.00';
     pool = Math.round((pool - unpaidFrt) * 100) / 100;
   };
 
   const applyGoods = async (bill: (typeof bills)[0]) => {
     if (pool <= 0.00001) return;
     const remaining = toNumber(bill.remaining_payment);
-    const freightOpen =
-      bill.freight_paid === true ? 0 : Math.min(toNumber(bill.freight_amount), remaining);
+    const freightOpen = freightOpenOnBill(bill);
     const goodsOpen = Math.max(0, remaining - freightOpen);
     if (goodsOpen <= 0) return;
 
@@ -166,6 +175,7 @@ async function allocateArReceiptToInvoices(params: {
       remaining_payment: transactions.remaining_payment,
       freight_amount: transactions.freight_amount,
       freight_paid: transactions.freight_paid,
+      freight_remaining: transactions.freight_remaining,
       created_at: transactions.created_at,
     })
     .from(transactions)
@@ -194,14 +204,20 @@ async function allocateArReceiptToInvoices(params: {
     )
     .orderBy(asc(transactions.created_at), asc(transactions.id));
 
+  const freightOpenOnSale = (bill: (typeof bills)[0]) => {
+    if (bill.freight_paid === true) return 0;
+    const frRem = toNumber(bill.freight_remaining);
+    if (bill.freight_remaining != null && String(bill.freight_remaining) !== '') {
+      return Math.max(0, frRem);
+    }
+    return Math.min(toNumber(bill.freight_amount), toNumber(bill.remaining_payment));
+  };
+
   const applySaleFreight = async (bill: (typeof bills)[0]) => {
     if (pool <= 0.00001) return;
-    if (bill.freight_paid === true) return;
-    const freight = toNumber(bill.freight_amount);
-    if (freight <= 0) return;
-    const remaining = toNumber(bill.remaining_payment);
-    const unpaidFrt = Math.min(freight, remaining);
+    const unpaidFrt = freightOpenOnSale(bill);
     if (unpaidFrt <= 0) return;
+    const remaining = toNumber(bill.remaining_payment);
     if (pool + 0.00001 < unpaidFrt) return;
 
     const newRemaining = Math.round((remaining - unpaidFrt) * 100) / 100;
@@ -209,18 +225,19 @@ async function allocateArReceiptToInvoices(params: {
       .update(transactions)
       .set({
         remaining_payment: newRemaining.toFixed(2),
+        freight_remaining: '0.00',
         updated_at: sql`now()`,
       })
       .where(eq(transactions.id, bill.id));
     bill.remaining_payment = newRemaining.toFixed(2);
+    bill.freight_remaining = '0.00';
     pool = Math.round((pool - unpaidFrt) * 100) / 100;
   };
 
   const applySaleGoods = async (bill: (typeof bills)[0]) => {
     if (pool <= 0.00001) return;
     const remaining = toNumber(bill.remaining_payment);
-    const freightOpen =
-      bill.freight_paid === true ? 0 : Math.min(toNumber(bill.freight_amount), remaining);
+    const freightOpen = freightOpenOnSale(bill);
     const goodsOpen = Math.max(0, remaining - freightOpen);
     if (goodsOpen <= 0) return;
 
@@ -425,6 +442,7 @@ export const transactionsService = {
           remaining_payment: transactions.remaining_payment,
           freight_amount: transactions.freight_amount,
           freight_paid: transactions.freight_paid,
+          freight_remaining: transactions.freight_remaining,
           freight_source_account_id: transactions.freight_source_account_id,
           profit_loss: transactions.profit_loss, // NEW
           user_id: transactions.user_id, // NEW
@@ -2597,6 +2615,8 @@ export const transactionsService = {
             ? transactionData.type
             : 'sale';
         
+        const saleFreightRemaining =
+          freightAmount > 0 && freightPaid !== true ? freightAmount : 0;
         const processedTransaction = await insertWithDefaults('transactions', {
           ...transactionData,
           type: transactionType as 'sale' | 'advance_sale_inventory' | 'dispatch_sale',
@@ -2606,6 +2626,7 @@ export const transactionsService = {
           destination_account_id: destinationAccountId, // CRITICAL: Preserve destination_account_id
           freight_amount: freightAmount.toFixed(2),
           freight_paid: freightPaid,
+          freight_remaining: saleFreightRemaining.toFixed(2),
           freight_source_account_id: freightSourceAccountId,
         });
         
@@ -3131,6 +3152,10 @@ export const transactionsService = {
         processedTransaction.paid_amount = advancePayment.toString();
         processedTransaction.remaining_payment = remainingPayment.toFixed(2);
         processedTransaction.remaining = remainingPayment.toFixed(2); // NEW: Auto-calculate remaining
+        // Open freight slice for allocation/hints (TB still uses freight_amount + freight_paid)
+        (processedTransaction as any).freight_remaining = (
+          freightAmount > 0 && !freightPaid ? freightAmount : 0
+        ).toFixed(2);
         
         // Only fetch and update account if advance payment > 0 AND source_account_id is provided
         let currentBalance = 0;
