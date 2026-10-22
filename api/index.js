@@ -8469,10 +8469,10 @@ var transactionsService = {
             const quantitySold = parseFloat(allocation.quantity);
             const goodsCost = parseFloat(batch.purchase_price_per_unit.toString());
             const freightPerUnit = parseFloat(String(batch.freight_per_unit ?? 0)) || 0;
-            const landedCost = goodsCost + freightPerUnit;
+            const costBasis = transactionType === "dispatch_sale" ? goodsCost : goodsCost + freightPerUnit;
             const batchQBefore = parseFloat(batch.available_quantity.toString());
             const batchQAfter = batchQBefore - quantitySold;
-            const profitLoss = (discountedUnitPrice - landedCost) * quantitySold;
+            const profitLoss = (discountedUnitPrice - costBasis) * quantitySold;
             productProfitLoss += profitLoss;
             await batchInventoryService.updateBatchQuantity(batch.id, -quantitySold, tx);
             const saleJunctionData = {
@@ -8482,7 +8482,7 @@ var transactionsService = {
               quantity: quantitySold.toFixed(2),
               q_before: batchQBefore.toFixed(2),
               q_after: batchQAfter.toFixed(2),
-              purchase_price: landedCost.toFixed(2),
+              purchase_price: costBasis.toFixed(2),
               sale_price: discountedUnitPrice.toFixed(2),
               // Store discounted price
               profit_loss: profitLoss.toFixed(2),
@@ -9365,8 +9365,8 @@ ${lossNotes.join("\n")}`;
           const returnPricePerUnit = parseFloat(returnItem.price_per_unit);
           const goodsCost = parseFloat(batch.purchase_price_per_unit.toString());
           const freightPerUnit = parseFloat(String(batch.freight_per_unit ?? 0)) || 0;
-          const landedCost = goodsCost + freightPerUnit;
-          const itemProfitLoss = (landedCost - returnPricePerUnit) * returnQty;
+          const costBasis = isDispatchSaleReturnLeg ? goodsCost : goodsCost + freightPerUnit;
+          const itemProfitLoss = (costBasis - returnPricePerUnit) * returnQty;
           totalProfitLoss += itemProfitLoss;
           const [product] = await tx.select().from(productsInventory).where(eq12(productsInventory.id, batch.product_id));
           if (!product) {
@@ -9416,7 +9416,7 @@ ${lossNotes.join("\n")}`;
             quantity: returnQty.toFixed(2),
             q_before: currentBatchQty.toFixed(2),
             q_after: newBatchQty.toFixed(2),
-            purchase_price: landedCost.toFixed(2),
+            purchase_price: costBasis.toFixed(2),
             sale_price: returnPricePerUnit.toFixed(2),
             // Return price (what we're refunding)
             profit_loss: itemProfitLoss.toFixed(2),
