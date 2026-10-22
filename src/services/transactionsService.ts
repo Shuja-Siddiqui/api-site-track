@@ -2899,13 +2899,17 @@ export const transactionsService = {
           const goodsCost = parseFloat(batch.purchase_price_per_unit.toString());
           const freightPerUnit =
             parseFloat(String((batch as any).freight_per_unit ?? 0)) || 0;
-          // Landed cost = goods net + inbound freight allocated to this batch
-          const landedCost = goodsCost + freightPerUnit;
+          // Client dispatch: goods-only COGS (freight is TB Paid/Recovered).
+          // Simple sale / advance: landed = goods + inbound freight.
+          const costBasis =
+            transactionType === 'dispatch_sale'
+              ? goodsCost
+              : goodsCost + freightPerUnit;
           const batchQBefore = parseFloat(batch.available_quantity.toString());
           const batchQAfter = batchQBefore - quantitySold;
           
-          // profit_loss = (sale_price − landed_cost) × qty
-          const profitLoss = (discountedUnitPrice - landedCost) * quantitySold;
+          // profit_loss = (sale_price − cost_basis) × qty
+          const profitLoss = (discountedUnitPrice - costBasis) * quantitySold;
           productProfitLoss += profitLoss;
 
           // Update batch quantity - pass transaction context to avoid lock conflicts
@@ -2919,7 +2923,7 @@ export const transactionsService = {
             quantity: quantitySold.toFixed(2),
             q_before: batchQBefore.toFixed(2),
             q_after: batchQAfter.toFixed(2),
-            purchase_price: landedCost.toFixed(2),
+            purchase_price: costBasis.toFixed(2),
             sale_price: discountedUnitPrice.toFixed(2), // Store discounted price
             profit_loss: profitLoss.toFixed(2), // Can be negative
             type: transactionType, // Use the transaction type (sale or advance_sale_inventory)
@@ -3599,7 +3603,9 @@ export const transactionsService = {
 
       // Freight Paid (dashboard + trial balance) — net of client reimbursement:
       // Gross: company-direct OR vendor freight on purchase bill + settlement company loss.
-      // Recovered: sale freight billed unpaid to client + return-settlement client share.
+      // Recovered: sale / dispatch_sale freight billed to client (unpaid OR company+source).
+      // Must stay in lockstep with accountsService.getTrialBalance freight formulas.
+      // Client dispatch goods profit is separate (goods-only); freight wash lives here.
       const [freightPaidGrossResult] = await db
         .select({
           count: count(),
@@ -4417,15 +4423,16 @@ export const transactionsService = {
           }
 
           // Calculate profit/loss for this return item
-          // profit_loss = (landed_cost − return_price) × qty
-          // landed_cost = purchase_price_per_unit + freight_per_unit
-          // Negative value = loss, Positive value = profit
+          // profit_loss = (cost_basis − return_price) × qty
+          // Dispatch return: goods-only (matches dispatch_sale). Plain sale_return: landed.
           const returnPricePerUnit = parseFloat(returnItem.price_per_unit);
           const goodsCost = parseFloat(batch.purchase_price_per_unit.toString());
           const freightPerUnit =
             parseFloat(String((batch as any).freight_per_unit ?? 0)) || 0;
-          const landedCost = goodsCost + freightPerUnit;
-          const itemProfitLoss = (landedCost - returnPricePerUnit) * returnQty;
+          const costBasis = isDispatchSaleReturnLeg
+            ? goodsCost
+            : goodsCost + freightPerUnit;
+          const itemProfitLoss = (costBasis - returnPricePerUnit) * returnQty;
           totalProfitLoss += itemProfitLoss;
 
           // Get product details
@@ -4505,7 +4512,7 @@ export const transactionsService = {
             quantity: returnQty.toFixed(2),
             q_before: currentBatchQty.toFixed(2),
             q_after: newBatchQty.toFixed(2),
-            purchase_price: landedCost.toFixed(2),
+            purchase_price: costBasis.toFixed(2),
             sale_price: returnPricePerUnit.toFixed(2), // Return price (what we're refunding)
             profit_loss: itemProfitLoss.toFixed(2), // Can be negative
             type: isDispatchSaleReturnLeg ? 'dispatch_sale_return' : 'sale_return',

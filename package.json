@@ -27,6 +27,7 @@
     "case3:matrix": "node scripts/case3-matrix-test.mjs",
     "sale-return:matrix": "node scripts/simple-sale-return-matrix-test.mjs",
     "purchase-return:matrix": "node scripts/simple-purchase-return-matrix-test.mjs",
+    "dispatch:profit": "node scripts/test-dispatch-goods-only-profit.mjs",
     "db:push": "drizzle-kit push --force",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",

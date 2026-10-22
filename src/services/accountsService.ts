@@ -632,6 +632,8 @@ export const accountsService = {
 
       // Inventory = goods only (purchases − returns). Vendor freight on the bill
       // is counted under Freight Paid (same as dashboard), not capitalized here.
+      // Client dispatch profit_loss is also goods-only; inbound freight stays on
+      // Freight Paid / Recovered (not embedded in dispatch sale margin).
       const totalInventory = totalPurchases - totalPurchaseReturns;
 
       // 5. Expenses - DEBIT (Operating Expenses)
@@ -723,6 +725,7 @@ export const accountsService = {
       // - company-paid (paid + source): cash out already in Freight Paid; client still reimburses → recover
       // Client-paid (paid, no source) is neither company expense nor recovery.
       // Return settlement remaining_payment is client AR (cash advance) — BS only, not recovery.
+      // Includes dispatch_sale: dispatch goods margin is separate; this is the freight wash.
       const freightRecoveredResult = await db
         .select({
           total: sql<number>`COALESCE(SUM(CAST(${transactions.freight_amount} AS NUMERIC)), 0)`,
