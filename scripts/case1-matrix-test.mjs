@@ -2,9 +2,13 @@
  * Case 1 matrix: vendor-paid outbound freight on purchase/sale, then full
  * client-dispatch return across outbound × return split possibilities.
  *
- * Asserts balances + trial-balance difference ≈ 0 for each scenario.
+ * Pricing: unit buy/sell only (not landed). Dispatch sale profit must be
+ * goods-only (SELL−BUY)×QTY — freight wash is AP/AR/TB, not in COGS.
+ *
+ * Asserts: goods PL, freight-settlement PL, AP/AR/cash, TB Δ ≈ 0.
  *
  * Usage (API must be running):
+ *   CONFIRM_FLUSH=YES npm run case1:matrix
  *   CONFIRM_FLUSH=YES node scripts/case1-matrix-test.mjs
  */
 import 'dotenv/config';
@@ -82,11 +86,14 @@ function flush() {
   }
 }
 
+/** Goods-only dispatch PL (unit prices — freight never in COGS). */
+function expectGoodsPl() {
+  return (SELL - BUY) * QTY;
+}
+
 /** Expected post-return state for Case 1 (vendor freight). */
 function expectCase1(out, ret) {
-  const goodsP = QTY * BUY;
-  const goodsS = QTY * SELL;
-  // After purchase+sale+goods returns (freight still on AP/AR):
+  // After purchase+sale+full goods returns (freight still on AP/AR = OUT):
   let ap = OUT;
   let ar = OUT;
   let cash = CASH0;
@@ -294,8 +301,20 @@ async function setupCase1Purchase(fx) {
   const saleTxn = purchaseRes.data?.sale?.transaction;
   assert(saleTxn?.id, 'sale created');
   assert(
+    saleTxn.type === 'dispatch_sale',
+    `sale type must be dispatch_sale (got ${saleTxn.type})`
+  );
+  assert(
     Number(saleTxn.freight_amount || 0) === OUT && saleTxn.freight_paid !== true,
     'sale must bill unpaid freight (Case 1)'
+  );
+  // Unit-price COGS: must NOT embed outbound freight into purchase_price / PL
+  const goodsPl = Number(saleTxn.profit_loss || 0);
+  const landedWrong = (SELL - (BUY + OUT / QTY)) * QTY;
+  near(goodsPl, expectGoodsPl(), 'dispatch goods-only PL');
+  assert(
+    Math.abs(goodsPl - landedWrong) > 1,
+    `PL looks landed (${goodsPl}) — expected goods-only ${expectGoodsPl()}`
   );
   return saleTxn;
 }

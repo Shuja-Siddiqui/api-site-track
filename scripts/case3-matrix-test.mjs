@@ -5,9 +5,13 @@
  * Case 3 encode: freight_paid=true, NO freight_source_account_id
  * → freight never on AP / AR remaining; outbound settlement is residual AP only.
  *
- * Asserts balances + trial-balance difference ≈ 0 for each scenario.
+ * Pricing: unit buy/sell only (not landed). Dispatch sale profit must be
+ * goods-only (SELL−BUY)×QTY — client freight is not on books / not in COGS.
+ *
+ * Asserts: goods PL, Case 3 freight encode, settlement PL, AP/AR/cash, TB Δ ≈ 0.
  *
  * Usage (API must be running):
+ *   CONFIRM_FLUSH=YES npm run case3:matrix
  *   CONFIRM_FLUSH=YES node scripts/case3-matrix-test.mjs
  */
 import 'dotenv/config';
@@ -83,6 +87,11 @@ function flush() {
   if (r.status !== 0) {
     throw new Error(`flush failed: ${r.stderr || r.stdout}`);
   }
+}
+
+/** Goods-only dispatch PL (unit prices — freight never in COGS). */
+function expectGoodsPl() {
+  return (SELL - BUY) * QTY;
 }
 
 /**
@@ -328,9 +337,29 @@ async function setupCase3Purchase(fx) {
     'purchase must be client-paid freight (paid=true, no source)'
   );
   assert(
+    (purchaseTxn.type === 'dispatch_purchase' ||
+      purchaseRes.data?.purchase?.transaction?.type === 'dispatch_purchase'),
+    `purchase type must be dispatch_purchase (got ${purchaseTxn.type})`
+  );
+  assert(
+    saleTxn.type === 'dispatch_sale',
+    `sale type must be dispatch_sale (got ${saleTxn.type})`
+  );
+  assert(
     Number(saleTxn.freight_amount || 0) === OUT && saleTxn.freight_paid === true,
     `sale must mirror freight ${OUT} as paid (got amt=${saleTxn.freight_amount} paid=${saleTxn.freight_paid})`
   );
+  // Unit-price COGS: client freight must not land into purchase_price / PL
+  const goodsPl = Number(saleTxn.profit_loss || 0);
+  const landedWrong = (SELL - (BUY + OUT / QTY)) * QTY;
+  near(goodsPl, expectGoodsPl(), 'dispatch goods-only PL');
+  assert(
+    Math.abs(goodsPl - landedWrong) > 1,
+    `PL looks landed (${goodsPl}) — expected goods-only ${expectGoodsPl()}`
+  );
+  // Client freight not on AP/AR remaining (goods only)
+  near(purchaseTxn.remaining_payment ?? 0, goodsP, 'purchase remaining (goods only)');
+  near(saleTxn.remaining_payment ?? 0, goodsS, 'sale remaining (goods only)');
 
   return saleTxn;
 }
