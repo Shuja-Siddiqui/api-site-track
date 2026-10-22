@@ -6,9 +6,10 @@
  *        purchasers_product_junction, purchaser_account_payable_junction,
  *        account_payable_production_junction
  *
- * Wipes: sale/purchase junctions, batches, transactions, invoices, refresh_tokens
+ * Wipes: sale/purchase junctions, batches, transactions, invoices
  * Resets: product quantities, AR/AP balances → initial_balance (or 0),
  *         cash/bank account balances → 0
+ * Keeps: refresh_tokens (so an open browser session is not force-logged-out)
  *
  * Usage: CONFIRM_FLUSH=YES npm run flush:ops
  */
@@ -44,7 +45,6 @@ const DELETE_TABLES = [
   'invoice_product_junction',
   'invoices',
   'transactions',
-  'refresh_tokens',
 ];
 
 async function countRows(client, table) {
@@ -90,7 +90,7 @@ async function main() {
     console.log(`  RESET accounts.balance → 0: ${accts.rowCount} row(s)`);
 
     await client.query('COMMIT');
-    console.log('\n✅ Ops flush complete. Users and master data were not deleted.');
+    console.log('\n✅ Ops flush complete. Users, sessions, and master data were not deleted.');
     console.log('   Optional: npm run seed:dispatch if you need Dispatch Test fixtures again.');
   } catch (err) {
     await client.query('ROLLBACK');

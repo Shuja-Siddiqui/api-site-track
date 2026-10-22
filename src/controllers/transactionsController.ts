@@ -685,15 +685,38 @@ export const transactionsController = {
 
   async getClientDispatchReturnable(req: Request, res: Response) {
     try {
-      const accountReceivableId = req.query.account_receivable_id as string;
-      if (!accountReceivableId) {
+      const accountReceivableId = req.query.account_receivable_id as
+        | string
+        | undefined;
+      const saleInvoiceNumber = req.query.sale_invoice_number as
+        | string
+        | undefined;
+      const saleTransactionId = req.query.sale_transaction_id as
+        | string
+        | undefined;
+
+      if (!accountReceivableId && !saleInvoiceNumber && !saleTransactionId) {
         return res.status(400).json({
           success: false,
-          message: 'account_receivable_id is required',
+          message:
+            'sale_invoice_number (preferred) or account_receivable_id is required',
         });
       }
+
       const { batchInventoryService } = await import('../services/batchInventoryService');
-      const data = await batchInventoryService.getClientDispatchReturnable(accountReceivableId);
+      const data = await batchInventoryService.getClientDispatchReturnable({
+        accountReceivableId,
+        saleInvoiceNumber,
+        saleTransactionId,
+      });
+
+      if (data.notFound) {
+        return res.status(404).json({
+          success: false,
+          message: 'No dispatch sale found for this invoice number',
+        });
+      }
+
       res.json({ success: true, data });
     } catch (error) {
       console.error('Error fetching client dispatch returnable:', error);

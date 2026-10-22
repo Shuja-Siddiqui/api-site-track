@@ -613,9 +613,107 @@ export const batchInventoryService = {
     }
   },
 
-  /** Batches / sold lines returnable for a client-dispatch return wizard. */
-  async getClientDispatchReturnable(accountReceivableId: string) {
+  /**
+   * Batches / sold lines returnable for a client-dispatch return wizard.
+   * Prefer sale_invoice_number (or sale_transaction_id) so the UI loads one invoice,
+   * not every open line for a client.
+   */
+  async getClientDispatchReturnable(options: {
+    accountReceivableId?: string;
+    saleInvoiceNumber?: string;
+    saleTransactionId?: string;
+  }) {
     try {
+      const invoice = (options.saleInvoiceNumber || '').trim();
+      let accountReceivableId = options.accountReceivableId || '';
+      let saleTransactionId = options.saleTransactionId || '';
+      let saleSummary: {
+        id: string;
+        type: string;
+        date: string | null;
+        sale_invoice_number: string | null;
+        total_amount: string | null;
+        account_receivable_id: string | null;
+        customer_name: string | null;
+        customer_city: string | null;
+        customer_number: string | null;
+      } | null = null;
+
+      if (invoice || saleTransactionId) {
+        const saleWhere = invoice
+          ? and(
+              eq(transactions.sale_invoice_number, invoice),
+              inArray(transactions.type, [
+                'dispatch_sale',
+                'advance_sale_inventory',
+                'sale',
+              ])
+            )
+          : and(
+              eq(transactions.id, saleTransactionId),
+              inArray(transactions.type, [
+                'dispatch_sale',
+                'advance_sale_inventory',
+                'sale',
+              ])
+            );
+
+        const [saleRow] = await db
+          .select({
+            id: transactions.id,
+            type: transactions.type,
+            date: transactions.date,
+            sale_invoice_number: transactions.sale_invoice_number,
+            total_amount: transactions.total_amount,
+            account_receivable_id: transactions.account_receivable_id,
+            customer_name: accountReceivables.name,
+            customer_city: accountReceivables.city,
+            customer_number: accountReceivables.number,
+          })
+          .from(transactions)
+          .leftJoin(
+            accountReceivables,
+            eq(transactions.account_receivable_id, accountReceivables.id)
+          )
+          .where(saleWhere!)
+          .orderBy(
+            // Prefer dedicated dispatch_sale when invoice collides with legacy types
+            sql`CASE WHEN ${transactions.type} = 'dispatch_sale' THEN 0 ELSE 1 END`,
+            desc(transactions.date)
+          )
+          .limit(1);
+
+        if (!saleRow?.id || !saleRow.account_receivable_id) {
+          return {
+            consign: [],
+            sold: [],
+            sale: null,
+            notFound: true as const,
+          };
+        }
+        accountReceivableId = saleRow.account_receivable_id;
+        saleTransactionId = saleRow.id;
+        saleSummary = {
+          id: saleRow.id,
+          type: saleRow.type,
+          date: saleRow.date ? String(saleRow.date) : null,
+          sale_invoice_number: saleRow.sale_invoice_number,
+          total_amount: saleRow.total_amount
+            ? String(saleRow.total_amount)
+            : null,
+          account_receivable_id: saleRow.account_receivable_id,
+          customer_name: saleRow.customer_name,
+          customer_city: saleRow.customer_city,
+          customer_number: saleRow.customer_number,
+        };
+      }
+
+      if (!accountReceivableId) {
+        throw new Error(
+          'account_receivable_id or sale_invoice_number is required'
+        );
+      }
+
       const consignBatches = await db
         .select({
           id: batchInventory.id,
@@ -655,6 +753,34 @@ export const batchInventoryService = {
         .orderBy(desc(batchInventory.purchase_date));
 
       const purchaseTx = alias(transactions, 'purchase_tx');
+      const soldFilters = [
+        // Client dispatch writes dispatch_sale; legacy unpaid path used advance_sale_inventory
+        inArray(transactions.type, [
+          'sale',
+          'advance_sale_inventory',
+          'dispatch_sale',
+        ]),
+        eq(transactions.account_receivable_id, accountReceivableId),
+        or(
+          inArray(transactionProductSaleJunction.type, [
+            'sale',
+            'advance_sale_inventory',
+            'dispatch_sale',
+          ]),
+          sql`${transactionProductSaleJunction.type} IS NULL`
+        ),
+        or(
+          eq(batchInventory.location, 'at_client'),
+          eq(batchInventory.location_account_receivable_id, accountReceivableId),
+          eq(purchaseTx.stock_destination, 'client')
+        )!,
+      ];
+      if (saleTransactionId) {
+        soldFilters.push(
+          eq(transactionProductSaleJunction.transaction_id, saleTransactionId)
+        );
+      }
+
       const soldLines = await db
         .select({
           id: transactionProductSaleJunction.id,
@@ -691,30 +817,7 @@ export const batchInventoryService = {
         .leftJoin(productsInventory, eq(transactionProductSaleJunction.product_id, productsInventory.id))
         .leftJoin(purchaseTx, eq(batchInventory.transaction_id, purchaseTx.id))
         .leftJoin(accountPayables, eq(purchaseTx.account_payable_id, accountPayables.id))
-        .where(
-          and(
-            // Client dispatch writes dispatch_sale; legacy unpaid path used advance_sale_inventory
-            inArray(transactions.type, [
-              'sale',
-              'advance_sale_inventory',
-              'dispatch_sale',
-            ]),
-            eq(transactions.account_receivable_id, accountReceivableId),
-            or(
-              inArray(transactionProductSaleJunction.type, [
-                'sale',
-                'advance_sale_inventory',
-                'dispatch_sale',
-              ]),
-              sql`${transactionProductSaleJunction.type} IS NULL`
-            ),
-            or(
-              eq(batchInventory.location, 'at_client'),
-              eq(batchInventory.location_account_receivable_id, accountReceivableId),
-              eq(purchaseTx.stock_destination, 'client')
-            )!
-          )
-        )
+        .where(and(...soldFilters))
         .orderBy(desc(transactions.date));
 
       // Purchase total qty for outbound freight-per-unit defaults
@@ -779,6 +882,9 @@ export const batchInventoryService = {
       return {
         consign: consignBatches,
         sold: soldWithRemaining,
+        sale: saleSummary,
+        account_receivable_id: accountReceivableId,
+        notFound: false as const,
       };
     } catch (error) {
       console.error('Error in getClientDispatchReturnable service:', error);
