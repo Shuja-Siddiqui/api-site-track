@@ -9817,6 +9817,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
             if (companyOnAp) apDelta += split.company;
             if (split.vendor > 1e-5) apDelta -= split.vendor;
             arDelta = split.client - split.amount;
+            if (companyOnAp) arDelta += split.company;
           } else {
             apDelta = (companyOnAp ? split.company : 0) + (split.client > 1e-5 ? split.client : 0) - split.amount;
             arDelta = split.client - split.amount;
