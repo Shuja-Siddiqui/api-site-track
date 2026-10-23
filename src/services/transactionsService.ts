@@ -176,6 +176,7 @@ async function allocateArReceiptToInvoices(params: {
       freight_amount: transactions.freight_amount,
       freight_paid: transactions.freight_paid,
       freight_remaining: transactions.freight_remaining,
+      freight_source_account_id: transactions.freight_source_account_id,
       created_at: transactions.created_at,
     })
     .from(transactions)
@@ -205,7 +206,10 @@ async function allocateArReceiptToInvoices(params: {
     .orderBy(asc(transactions.created_at), asc(transactions.id));
 
   const freightOpenOnSale = (bill: (typeof bills)[0]) => {
-    if (bill.freight_paid === true) return 0;
+    // Client paid carrier (paid, no source) — not on AR. Company-paid still open.
+    const clientPaidDirect =
+      bill.freight_paid === true && !bill.freight_source_account_id;
+    if (clientPaidDirect) return 0;
     const frRem = toNumber(bill.freight_remaining);
     if (bill.freight_remaining != null && String(bill.freight_remaining) !== '') {
       return Math.max(0, frRem);
@@ -2615,8 +2619,11 @@ export const transactionsService = {
             ? transactionData.type
             : 'sale';
         
+        // Open AR freight slice: client still owes when vendor-unpaid OR company-paid
+        // (reimbursement). Client-paid (paid, no source) stays off freight_remaining.
+        // Do NOT gate on freight_paid alone — company uses paid=true + source.
         const saleFreightRemaining =
-          freightAmount > 0 && freightPaid !== true ? freightAmount : 0;
+          freightAmount > 0 && !clientPaidFreightDirect ? freightAmount : 0;
         const processedTransaction = await insertWithDefaults('transactions', {
           ...transactionData,
           type: transactionType as 'sale' | 'advance_sale_inventory' | 'dispatch_sale',

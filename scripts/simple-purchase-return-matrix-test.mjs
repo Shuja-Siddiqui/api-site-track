@@ -1,10 +1,12 @@
 /**
- * Simple warehouse purchase → purchase return matrix (freight variants).
- * Asserts: trial balance Δ ≈ 0, cash, AP master, and AP ledger walk
- * (debit/credit + freight sub-rows) closing == master.
+ * Simple warehouse purchase matrix (freight variants).
+ * - Happy: purchase only (no return) — goods (+ vendor freight) on Payables card
+ * - Return: full purchase return freight variants
+ *
+ * Asserts: TB Δ ≈ 0, cash, AP master, AP ledger, Freight (AP), ACTUAL split.
  *
  * Purchase freight: none | vendor | company | client
- * Return freight:   none | company | vendor | split
+ * Return freight:   none | company | vendor | split | null (happy)
  *
  *   CONFIRM_FLUSH=YES npm run purchase-return:matrix
  *   CONFIRM_FLUSH=YES node scripts/simple-purchase-return-matrix-test.mjs
@@ -120,9 +122,16 @@ async function fixtures() {
 }
 
 /** purchaseFr: 'none' | 'vendor' | 'company' | 'client'
- *  retFr:      'none' | 'company' | 'vendor' | 'split'
+ *  retFr:      'none' | 'company' | 'vendor' | 'split' | null (happy)
  */
 const SCENARIOS = [];
+for (const purchaseFr of ['none', 'vendor', 'company', 'client']) {
+  SCENARIOS.push({
+    name: `Happy purchase ${purchaseFr} (no return)`,
+    purchaseFr,
+    retFr: null,
+  });
+}
 for (const purchaseFr of ['none', 'vendor', 'company', 'client']) {
   for (const retFr of ['none', 'company', 'vendor', 'split']) {
     SCENARIOS.push({
@@ -245,6 +254,32 @@ async function setupPurchase(fx, purchaseFr) {
   const purchaseTxn = purchaseData?.transaction;
   assert(batch?.id, 'warehouse batch created');
   assert(purchaseTxn?.id, 'purchase created');
+
+  // Vendor unpaid freight must keep freight_remaining open (Freight AP card).
+  // Company/client paid carrier → freight_remaining 0 (not on AP).
+  if (purchaseFr === 'vendor') {
+    near(
+      purchaseTxn.freight_remaining ?? 0,
+      PUR_FR,
+      'purchase freight_remaining (vendor unpaid)'
+    );
+    assert(purchaseTxn.freight_paid !== true, 'vendor freight must be freight_paid=false');
+  } else if (purchaseFr === 'company') {
+    near(purchaseTxn.freight_remaining ?? 0, 0, 'purchase freight_remaining (company paid)');
+    assert(
+      purchaseTxn.freight_paid === true && !!purchaseTxn.freight_source_account_id,
+      'company freight encode (paid + source)'
+    );
+  } else if (purchaseFr === 'client') {
+    near(purchaseTxn.freight_remaining ?? 0, 0, 'purchase freight_remaining (client paid)');
+    assert(
+      purchaseTxn.freight_paid === true && !purchaseTxn.freight_source_account_id,
+      'client freight encode (paid, no source)'
+    );
+  } else {
+    near(purchaseTxn.freight_remaining ?? 0, 0, 'purchase freight_remaining (none)');
+  }
+
   return { purchaseTxn, batch, goodsP };
 }
 
@@ -279,16 +314,53 @@ function expectedCash(purchaseFr, retFr) {
   return cash;
 }
 
-/** Master AP after full goods return: unpaid vendor purchase freight remains. */
-function expectedAp(purchaseFr) {
+/** Happy: goods (+ vendor freight). After return: unpaid vendor freight only. */
+function expectedAp(purchaseFr, happy) {
+  const goodsP = QTY * BUY;
+  if (happy) return goodsP + (purchaseFr === 'vendor' ? PUR_FR : 0);
   return purchaseFr === 'vendor' ? PUR_FR : 0;
+}
+
+function expectedOpenApFreight(purchaseFr) {
+  return purchaseFr === 'vendor' ? PUR_FR : 0;
+}
+
+/** Mirrors dashboard Freight (AP) open bill logic for purchase rows. */
+function openApFreightFromTxs(txs) {
+  let open = 0;
+  for (const tx of txs || []) {
+    if (
+      tx.type !== 'purchase' &&
+      tx.type !== 'advance_purchase_inventory' &&
+      tx.type !== 'dispatch_purchase' &&
+      tx.type !== 'payable_advance'
+    ) {
+      continue;
+    }
+    const remaining = num(tx.remaining_payment);
+    if (remaining <= 0) continue;
+    if (tx.freight_paid === true) continue;
+    const freight = num(tx.freight_amount);
+    if (freight <= 0) continue;
+    if (tx.freight_remaining != null && String(tx.freight_remaining) !== '') {
+      open += Math.max(0, num(tx.freight_remaining));
+    } else {
+      open += Math.min(freight, remaining);
+    }
+  }
+  return open;
 }
 
 async function runScenario(fx, scenario) {
   const { name, purchaseFr, retFr } = scenario;
-  const { batch, goodsP } = await setupPurchase(fx, purchaseFr);
-  const retRes = await postPurchaseReturn(fx, batch, goodsP, retFr);
-  assert(retRes?.data?.id || retRes?.success, `${name}: purchase return created`);
+  const happy = retFr == null;
+  const goodsP = QTY * BUY;
+  const { batch } = await setupPurchase(fx, purchaseFr);
+
+  if (!happy) {
+    const retRes = await postPurchaseReturn(fx, batch, goodsP, retFr);
+    assert(retRes?.data?.id || retRes?.success, `${name}: purchase return created`);
+  }
 
   const [cashAfter, tbRes, apAfter, apTxRes] = await Promise.all([
     api('GET', `/api/accounts/${fx.bank.id}`),
@@ -305,38 +377,55 @@ async function runScenario(fx, scenario) {
   const apInitial = num(apAfter.data?.initial_balance ?? apAfter.initial_balance);
   const diff = num(tbRes.data?.difference ?? tbRes.difference);
   const expCash = expectedCash(purchaseFr, retFr);
-  const expAp = expectedAp(purchaseFr);
+  const expAp = expectedAp(purchaseFr, happy);
+  const expFr = expectedOpenApFreight(purchaseFr);
 
   near(cash, expCash, `${name}: cash`);
   if (Math.abs(diff) > EPS) {
     throw new Error(`${name}: TB difference ${diff.toFixed(2)} (want 0)`);
   }
 
+  const requireTypes = happy
+    ? ['advance_purchase_inventory']
+    : ['advance_purchase_inventory', 'purchase_return'];
   const ledger = assertApLedger({
     label: name,
     transactions: apTxRes.data || [],
     masterBalance: ap,
     initialBalance: apInitial,
     expectedClosing: expAp,
-    requireTypes: ['advance_purchase_inventory', 'purchase_return'],
+    requireTypes,
   });
+
+  const openFr = openApFreightFromTxs(apTxRes.data || []);
+  near(openFr, expFr, `${name}: Freight (AP) open`);
+  // Happy: ACTUAL = goods. After full return: only freight left → ACTUAL 0.
+  near(
+    Math.max(0, ap - openFr),
+    happy ? goodsP : 0,
+    `${name}: Payables ACTUAL (AP − Freight)`
+  );
 
   return {
     name,
     cash,
     ap,
     ledgerClosing: ledger.closing,
+    openFreightAp: openFr,
     tbDiff: diff,
+    happy,
     ok: true,
   };
 }
 
 async function main() {
-  console.log(`\n═══ Simple purchase → purchase return matrix @ ${API_BASE} ═══\n`);
+  console.log(`\n═══ Simple purchase matrix (happy + return) @ ${API_BASE} ═══\n`);
   console.log(
     `  qty=${QTY} buy=${BUY} purchaseFr=${PUR_FR} retFr=${RET_FR} cash0=${CASH0}`
   );
-  console.log(`  scenarios=${SCENARIOS.length}\n`);
+  console.log(
+    `  happy=${SCENARIOS.filter((s) => s.retFr == null).length} return=${SCENARIOS.filter((s) => s.retFr != null).length} total=${SCENARIOS.length}\n`
+  );
 
   if (process.env.CONFIRM_FLUSH !== 'YES') {
     console.error('Set CONFIRM_FLUSH=YES');
@@ -357,7 +446,8 @@ async function main() {
       const row = await runScenario(fx, s);
       console.log(
         `PASS  cash=${row.cash.toFixed(2)} AP=${row.ap.toFixed(2)} ` +
-          `ledger=${row.ledgerClosing.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
+          `FrAP=${row.openFreightAp.toFixed(2)} ledger=${row.ledgerClosing.toFixed(2)} ` +
+          `TBΔ=${row.tbDiff.toFixed(2)}${row.happy ? ' [happy]' : ''}`
       );
       results.push(row);
     } catch (e) {
@@ -375,7 +465,7 @@ async function main() {
     for (const f of failures) console.log(`    - ${f.name}: ${f.error}`);
     process.exit(1);
   }
-  console.log('\n✅ All simple purchase→purchase-return scenarios passed.\n');
+  console.log('\n✅ All simple purchase matrix scenarios passed (happy + return).\n');
 }
 
 main().catch((e) => {

@@ -1,7 +1,9 @@
 /**
- * Simple warehouse sale → sale return matrix (freight variants).
- * Asserts: trial balance Δ ≈ 0, cash, AR master, and AR ledger walk
- * (debit/credit + freight sub-rows) closing == master.
+ * Simple warehouse sale matrix (freight variants).
+ * - Happy: purchase + sale only (no return) — in profit, Receivables card split
+ * - Return: full sale return freight variants
+ *
+ * Asserts: TB Δ ≈ 0, cash, AR master, AR ledger, Freight (AR), goods PL (happy).
  *
  *   CONFIRM_FLUSH=YES npm run sale-return:matrix
  *   CONFIRM_FLUSH=YES node scripts/simple-sale-return-matrix-test.mjs
@@ -122,9 +124,14 @@ async function fixtures() {
 }
 
 /** saleFreight: 'none' | 'company' | 'client'
- *  retFreight:  'none' | 'company' | 'client' | 'split'
+ *  retFreight:  'none' | 'company' | 'client' | 'split' | null (happy = no return)
  */
 const SCENARIOS = [
+  // Happy path — sale booked, no return (profit on books)
+  { name: 'Happy sale none (no return)', saleFr: 'none', retFr: null },
+  { name: 'Happy sale company (no return)', saleFr: 'company', retFr: null },
+  { name: 'Happy sale client (no return)', saleFr: 'client', retFr: null },
+  // Return path
   { name: 'Sale none / Return none', saleFr: 'none', retFr: 'none' },
   { name: 'Sale none / Return company', saleFr: 'none', retFr: 'company' },
   { name: 'Sale none / Return client', saleFr: 'none', retFr: 'client' },
@@ -266,6 +273,16 @@ async function setupPurchaseAndSale(fx, saleFr) {
 
   const saleTxn = saleRes.data?.transaction || saleRes.data;
   assert(saleTxn?.id, 'sale created');
+  // Company freight billed to client must keep freight_remaining open (Freight AR card).
+  if (saleFr === 'company') {
+    near(saleTxn.freight_remaining ?? 0, SALE_FR, 'sale freight_remaining (company→client)');
+    assert(
+      saleTxn.freight_paid === true && !!saleTxn.freight_source_account_id,
+      'sale company freight encode (paid + source)'
+    );
+  } else if (saleFr === 'client') {
+    near(saleTxn.freight_remaining ?? 0, 0, 'sale freight_remaining (client-paid)');
+  }
   return { saleTxn, batch, goodsS };
 }
 
@@ -302,16 +319,58 @@ function expectedCash(saleFr, retFr) {
   return cash;
 }
 
-/** Master AR after full goods return: only unreimbursed sale company freight remains. */
-function expectedAr(saleFr) {
+function expectGoodsPl() {
+  return (SELL - BUY) * QTY;
+}
+
+/** Happy (no return): goods + company freight still on AR. After return: company freight only. */
+function expectedAr(saleFr, happy) {
+  const goodsS = QTY * SELL;
+  if (happy) return goodsS + (saleFr === 'company' ? SALE_FR : 0);
   return saleFr === 'company' ? SALE_FR : 0;
+}
+
+function expectedOpenArFreight(saleFr) {
+  return saleFr === 'company' ? SALE_FR : 0;
+}
+
+/** Mirrors dashboard Freight (AR) open bill logic for sale rows. */
+function openArFreightFromTxs(txs) {
+  let open = 0;
+  for (const tx of txs || []) {
+    if (
+      tx.type !== 'sale' &&
+      tx.type !== 'advance_sale_inventory' &&
+      tx.type !== 'dispatch_sale'
+    ) {
+      continue;
+    }
+    const remaining = num(tx.remaining_payment);
+    if (remaining <= 0) continue;
+    const freight = num(tx.freight_amount);
+    if (freight <= 0) continue;
+    if (tx.freight_paid === true && !tx.freight_source_account_id) continue;
+    if (tx.freight_remaining != null && String(tx.freight_remaining) !== '') {
+      open += Math.max(0, num(tx.freight_remaining));
+    } else {
+      open += Math.min(freight, remaining);
+    }
+  }
+  return open;
 }
 
 async function runScenario(fx, scenario) {
   const { name, saleFr, retFr } = scenario;
-  const { saleTxn, batch, goodsS } = await setupPurchaseAndSale(fx, saleFr);
-  const retRes = await postSaleReturn(fx, saleTxn, batch, goodsS, retFr);
-  assert(retRes?.data?.id || retRes?.success, `${name}: sale return created`);
+  const happy = retFr == null;
+  const goodsS = QTY * SELL;
+  const { saleTxn, batch } = await setupPurchaseAndSale(fx, saleFr);
+
+  if (happy) {
+    near(saleTxn.profit_loss ?? 0, expectGoodsPl(), `${name}: goods PL (in profit)`);
+  } else {
+    const retRes = await postSaleReturn(fx, saleTxn, batch, goodsS, retFr);
+    assert(retRes?.data?.id || retRes?.success, `${name}: sale return created`);
+  }
 
   const [cashAfter, tbRes, arAfter, arTxRes] = await Promise.all([
     api('GET', `/api/accounts/${fx.bank.id}`),
@@ -328,38 +387,54 @@ async function runScenario(fx, scenario) {
   const arInitial = num(arAfter.data?.initial_balance ?? arAfter.initial_balance);
   const diff = num(tbRes.data?.difference ?? tbRes.difference);
   const expCash = expectedCash(saleFr, retFr);
-  const expAr = expectedAr(saleFr);
+  const expAr = expectedAr(saleFr, happy);
+  const expFr = expectedOpenArFreight(saleFr);
 
   near(cash, expCash, `${name}: cash`);
   if (Math.abs(diff) > EPS) {
     throw new Error(`${name}: TB difference ${diff.toFixed(2)} (want 0)`);
   }
 
+  const requireTypes = happy
+    ? ['advance_sale_inventory']
+    : ['advance_sale_inventory', 'sale_return'];
   const ledger = assertArLedger({
     label: name,
     transactions: arTxRes.data || [],
     masterBalance: ar,
     initialBalance: arInitial,
     expectedClosing: expAr,
-    requireTypes: ['advance_sale_inventory', 'sale_return'],
+    requireTypes,
   });
+
+  const openFr = openArFreightFromTxs(arTxRes.data || []);
+  near(openFr, expFr, `${name}: Freight (AR) open`);
+  near(
+    Math.max(0, ar - openFr),
+    happy ? goodsS : 0,
+    `${name}: Receivables ACTUAL (AR − Freight)`
+  );
 
   return {
     name,
     cash,
     ar,
     ledgerClosing: ledger.closing,
+    openFreightAr: openFr,
     tbDiff: diff,
+    happy,
     ok: true,
   };
 }
 
 async function main() {
-  console.log(`\n═══ Simple sale → sale return matrix @ ${API_BASE} ═══\n`);
+  console.log(`\n═══ Simple sale matrix (happy + return) @ ${API_BASE} ═══\n`);
   console.log(
     `  qty=${QTY} buy=${BUY} sell=${SELL} saleFr=${SALE_FR} retFr=${RET_FR} cash0=${CASH0}`
   );
-  console.log(`  scenarios=${SCENARIOS.length}\n`);
+  console.log(
+    `  happy=${SCENARIOS.filter((s) => s.retFr == null).length} return=${SCENARIOS.filter((s) => s.retFr != null).length} total=${SCENARIOS.length}\n`
+  );
 
   if (process.env.CONFIRM_FLUSH !== 'YES') {
     console.error('Set CONFIRM_FLUSH=YES');
@@ -380,7 +455,8 @@ async function main() {
       const row = await runScenario(fx, s);
       console.log(
         `PASS  cash=${row.cash.toFixed(2)} AR=${row.ar.toFixed(2)} ` +
-          `ledger=${row.ledgerClosing.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
+          `FrAR=${row.openFreightAr.toFixed(2)} ledger=${row.ledgerClosing.toFixed(2)} ` +
+          `TBΔ=${row.tbDiff.toFixed(2)}${row.happy ? ' [happy]' : ''}`
       );
       results.push(row);
     } catch (e) {
@@ -398,7 +474,7 @@ async function main() {
     for (const f of failures) console.log(`    - ${f.name}: ${f.error}`);
     process.exit(1);
   }
-  console.log('\n✅ All simple sale→sale-return scenarios passed.\n');
+  console.log('\n✅ All simple sale matrix scenarios passed (happy + return).\n');
 }
 
 main().catch((e) => {
