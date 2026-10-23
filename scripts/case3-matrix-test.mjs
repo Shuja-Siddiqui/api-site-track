@@ -1,15 +1,14 @@
 /**
- * Case 3 matrix: client-paid outbound freight on purchase→client + sale, then full
- * client-dispatch return across outbound × return split possibilities.
+ * Case 3 matrix: client-paid outbound freight on purchase→client + sale.
+ *
+ * - Happy: purchase + sale only (no return) — in profit; Payables/Receivables cards
+ * - Unhappy: full client-dispatch return across outbound × return splits
  *
  * Case 3 encode: freight_paid=true, NO freight_source_account_id
  * → freight never on AP / AR remaining; outbound settlement is residual AP only.
  *
- * Pricing: unit buy/sell only (not landed). Dispatch sale profit must be
- * goods-only (SELL−BUY)×QTY — client freight is not on books / not in COGS.
- *
- * Asserts: goods PL, Case 3 freight encode, settlement PL, AP/AR/cash, TB Δ ≈ 0,
- * and AP/AR ledger walks (closing == master).
+ * Asserts: goods PL, Case 3 encode, settlement PL, AP/AR/cash, TB Δ ≈ 0,
+ * AP/AR ledgers, and Payables/Receivables ACTUAL vs Freight cards.
  *
  * Usage (API must be running):
  *   CONFIRM_FLUSH=YES npm run case3:matrix
@@ -107,21 +106,26 @@ function expectGoodsPl() {
   return (SELL - BUY) * QTY;
 }
 
+/** Happy: client freight off books — AP/AR are goods only. */
+function expectCase3Happy() {
+  const goodsP = QTY * BUY;
+  const goodsS = QTY * SELL;
+  return {
+    ap: goodsP,
+    ar: goodsS,
+    cash: CASH0,
+    frAp: 0,
+    frAr: 0,
+    apActual: goodsP,
+    arActual: goodsS,
+  };
+}
+
 /**
  * Expected post-return state for Case 3 (client paid original outbound freight).
  *
  * After purchase+sale+goods returns: AP=0, AR=0, cash=CASH0
  * (freight never sat on AP/AR remaining).
- *
- * Outbound settlement (residual AP only):
- *   AP += company-on-AP − vendor
- *   AR += client − OUT  (+ company if company pays bank — cash settles that slice)
- *   cash −= company bank
- *
- * Return settlement (same as Case 1/2 — new trip cost):
- *   AP += company-on-AP − vendor
- *   AR += client
- *   cash −= company bank + client advance + vendor advance
  */
 function expectCase3(out, ret) {
   let ap = 0;
@@ -134,7 +138,6 @@ function expectCase3(out, ret) {
   if (outCoAp) ap += out.company;
   if (out.vendor > 0) ap -= out.vendor;
   ar = ar + out.client - OUT;
-  // Company slice of client refund settled via bank cash or AP bill — not double-refunded on AR
   if (out.company > 0 && (out.company_pay === 'bank' || out.company_pay === 'ap')) {
     ar += out.company;
   }
@@ -149,6 +152,15 @@ function expectCase3(out, ret) {
   ar += ret.client;
   cash = cash - retBankCo - retBankCl - retBankVe;
 
+  // Card open freight (raw); UI caps by positive AP/AR.
+  // Case 3: no purchase bill freight. Company-on-AP + settlement remainings only.
+  const frApRaw = (outCoAp ? out.company : 0) + (retCoAp ? ret.company : 0);
+  const frArRaw = out.client + ret.client;
+  const posAp = Math.max(0, ap);
+  const posAr = Math.max(0, ar);
+  const frAp = Math.min(frApRaw, posAp);
+  const frAr = Math.min(frArRaw, posAr);
+
   return {
     ap,
     ar,
@@ -157,10 +169,161 @@ function expectCase3(out, ret) {
     retPl: ret.company > 0 ? -ret.company : 0,
     retPaid: retBankCo + retBankCl + retBankVe,
     retRemaining: ret.client,
+    frAp,
+    frAr,
+    apActual: Math.max(0, posAp - frAp),
+    arActual: Math.max(0, posAr - frAr),
   };
 }
 
-const SCENARIOS = [
+/** Mirrors dashboard Freight (AP) open — Case 3 residual AP settlements. */
+function openApFreightFromTxs(txs) {
+  const AP_TYPES = new Set([
+    'purchase',
+    'advance_purchase_inventory',
+    'dispatch_purchase',
+    'payable_advance',
+  ]);
+  const vendorIds = new Set();
+  for (const tx of txs || []) {
+    if (!tx.account_payable_id) continue;
+    if (
+      AP_TYPES.has(tx.type) ||
+      tx.type === 'dispatch_outbound_freight_settlement' ||
+      tx.type === 'dispatch_return_freight_settlement'
+    ) {
+      vendorIds.add(tx.account_payable_id);
+    }
+  }
+  let openFreight = 0;
+  for (const apId of vendorIds) {
+    let billOpen = 0;
+    for (const tx of txs || []) {
+      if (tx.account_payable_id !== apId || !AP_TYPES.has(tx.type)) continue;
+      const remaining = num(tx.remaining_payment);
+      if (remaining <= 0) continue;
+      if (tx.freight_paid === true) continue;
+      if (tx.freight_remaining != null && String(tx.freight_remaining) !== '') {
+        billOpen += Math.max(0, num(tx.freight_remaining));
+      } else {
+        const freight = num(tx.freight_amount);
+        if (freight > 0) billOpen += Math.min(freight, remaining);
+      }
+    }
+    let debitTotal = 0;
+    let companyOnBill = 0;
+    let openClientRemit = 0;
+    for (const tx of txs || []) {
+      if (tx.account_payable_id !== apId) continue;
+      if (
+        tx.type !== 'dispatch_outbound_freight_settlement' &&
+        tx.type !== 'dispatch_return_freight_settlement'
+      ) {
+        continue;
+      }
+      const company = (() => {
+        const m = String(tx.description || '').match(/company\s+([\d.]+)/i);
+        return m ? parseFloat(m[1]) || 0 : 0;
+      })();
+      const vendor = (() => {
+        const m = String(tx.description || '').match(/vendor\s+([\d.]+)/i);
+        return m ? parseFloat(m[1]) || 0 : 0;
+      })();
+      const client = num(tx.remaining_payment);
+      const companyOnBillShare = tx.freight_paid === true ? 0 : company;
+      if (tx.type === 'dispatch_outbound_freight_settlement') {
+        const residual = /residual AP only/i.test(tx.description || '');
+        debitTotal += residual ? (vendor > 0 ? vendor : 0) : num(tx.total_amount);
+        companyOnBill += companyOnBillShare;
+        // Case 3 residual: client remittance is not an AP freight open (never on bill)
+        if (!residual) openClientRemit += Math.max(0, client);
+      } else {
+        debitTotal += vendor > 0 ? vendor : 0;
+        companyOnBill += companyOnBillShare;
+        openClientRemit += Math.max(0, client);
+      }
+    }
+    openFreight += Math.max(0, billOpen - debitTotal) + companyOnBill + openClientRemit;
+  }
+  return Math.round(openFreight * 100) / 100;
+}
+
+/** Mirrors dashboard Freight (AR) open — Case 3 residual outbound credits. */
+function openArFreightFromTxs(txs) {
+  const AR_TYPES = new Set([
+    'sale',
+    'advance_sale_inventory',
+    'dispatch_sale',
+    'receivable_advance',
+  ]);
+  const clientIds = new Set();
+  for (const tx of txs || []) {
+    if (!tx.account_receivable_id) continue;
+    if (
+      AR_TYPES.has(tx.type) ||
+      tx.type === 'dispatch_outbound_freight_settlement' ||
+      tx.type === 'dispatch_return_freight_settlement'
+    ) {
+      clientIds.add(tx.account_receivable_id);
+    }
+  }
+  let openFreight = 0;
+  for (const arId of clientIds) {
+    let billOpen = 0;
+    for (const tx of txs || []) {
+      if (tx.account_receivable_id !== arId || !AR_TYPES.has(tx.type)) continue;
+      const remaining = num(tx.remaining_payment);
+      if (remaining <= 0) continue;
+      const freight = num(tx.freight_amount);
+      if (freight <= 0) continue;
+      // Client-paid (paid, no source) — not on AR
+      if (tx.freight_paid === true && !tx.freight_source_account_id) continue;
+      if (tx.freight_remaining != null && String(tx.freight_remaining) !== '') {
+        billOpen += Math.max(0, num(tx.freight_remaining));
+      } else {
+        billOpen += Math.min(freight, remaining);
+      }
+    }
+    let creditTotal = 0;
+    let openSettlementClient = 0;
+    for (const tx of txs || []) {
+      if (tx.account_receivable_id !== arId) continue;
+      if (
+        tx.type !== 'dispatch_outbound_freight_settlement' &&
+        tx.type !== 'dispatch_return_freight_settlement'
+      ) {
+        continue;
+      }
+      if (tx.type === 'dispatch_outbound_freight_settlement') {
+        const residual = /residual AP only \(client paid original/i.test(
+          tx.description || ''
+        );
+        const companyOnBill = /company on vendor bill/i.test(tx.description || '');
+        if (
+          residual &&
+          (tx.freight_paid === true || companyOnBill)
+        ) {
+          const client = (() => {
+            const m = String(tx.description || '').match(/client\s+([\d.]+)/i);
+            return m ? parseFloat(m[1]) || 0 : num(tx.remaining_payment);
+          })();
+          const vendor = (() => {
+            const m = String(tx.description || '').match(/vendor\s+([\d.]+)/i);
+            return m ? parseFloat(m[1]) || 0 : 0;
+          })();
+          creditTotal += client + vendor;
+        } else {
+          creditTotal += num(tx.total_amount);
+        }
+      }
+      openSettlementClient += Math.max(0, num(tx.remaining_payment));
+    }
+    openFreight += Math.max(0, billOpen - creditTotal) + openSettlementClient;
+  }
+  return Math.round(openFreight * 100) / 100;
+}
+
+const RETURN_SCENARIOS = [
   {
     name: 'OB vendor-full / RET company-bank',
     out: { company: 0, client: 0, vendor: OUT, company_pay: 'bank' },
@@ -221,6 +384,11 @@ const SCENARIOS = [
     out: { company: 1500, client: 0, vendor: 1500, company_pay: 'ap' },
     ret: { company: 0, client: RET, vendor: 0, company_pay: 'bank' },
   },
+];
+
+const SCENARIOS = [
+  { name: 'Happy purchase+sale (no return)', happy: true },
+  ...RETURN_SCENARIOS.map((s) => ({ ...s, happy: false })),
 ];
 
 async function login() {
@@ -448,24 +616,29 @@ async function postReturn(fx, saleTxn, out, ret) {
 }
 
 async function runScenario(fx, scenario) {
-  const { name, out, ret } = scenario;
-  const exp = expectCase3(out, ret);
+  const { name, happy } = scenario;
   const saleTxn = await setupCase3Purchase(fx);
-  const returnRes = await postReturn(fx, saleTxn, out, ret);
+  near(saleTxn.profit_loss ?? 0, expectGoodsPl(), `${name}: goods PL`);
 
-  const fsOut = returnRes.data?.outbound_settlement;
-  const fsRet = returnRes.data?.return_settlement;
-  assert(fsOut?.type === 'dispatch_outbound_freight_settlement', `${name}: outbound settlement`);
-  assert(fsRet?.type === 'dispatch_return_freight_settlement', `${name}: return settlement`);
-  assert(
-    /residual AP only \(client paid original/i.test(fsOut.description || ''),
-    `${name}: outbound must tag Case 3 residual AP`
-  );
-
-  near(fsOut.profit_loss ?? 0, exp.outPl, `${name}: outbound PL`);
-  near(fsRet.profit_loss ?? 0, exp.retPl, `${name}: return PL`);
-  near(fsRet.paid_amount ?? 0, exp.retPaid, `${name}: return paid_amount (cash out)`);
-  near(fsRet.remaining_payment ?? 0, exp.retRemaining, `${name}: return remaining (client AR)`);
+  let exp;
+  if (happy) {
+    exp = expectCase3Happy();
+  } else {
+    exp = expectCase3(scenario.out, scenario.ret);
+    const returnRes = await postReturn(fx, saleTxn, scenario.out, scenario.ret);
+    const fsOut = returnRes.data?.outbound_settlement;
+    const fsRet = returnRes.data?.return_settlement;
+    assert(fsOut?.type === 'dispatch_outbound_freight_settlement', `${name}: outbound settlement`);
+    assert(fsRet?.type === 'dispatch_return_freight_settlement', `${name}: return settlement`);
+    assert(
+      /residual AP only \(client paid original/i.test(fsOut.description || ''),
+      `${name}: outbound must tag Case 3 residual AP`
+    );
+    near(fsOut.profit_loss ?? 0, exp.outPl, `${name}: outbound PL`);
+    near(fsRet.profit_loss ?? 0, exp.retPl, `${name}: return PL`);
+    near(fsRet.paid_amount ?? 0, exp.retPaid, `${name}: return paid_amount (cash out)`);
+    near(fsRet.remaining_payment ?? 0, exp.retRemaining, `${name}: return remaining (client AR)`);
+  }
 
   const [apAfter, arAfter, cashAfter, tbRes, apTxRes, arTxRes] = await Promise.all([
     api('GET', `/api/account-payables/${fx.vendor.id}`),
@@ -486,25 +659,31 @@ async function runScenario(fx, scenario) {
   const ar = num(arAfter.data?.balance ?? arAfter.balance);
   const apInitial = num(apAfter.data?.initial_balance ?? apAfter.initial_balance);
   const arInitial = num(arAfter.data?.initial_balance ?? arAfter.initial_balance);
+  const cash = num(cashAfter.data?.balance ?? cashAfter.balance);
 
   near(ap, exp.ap, `${name}: AP`);
   near(ar, exp.ar, `${name}: AR`);
-  near(cashAfter.data?.balance ?? cashAfter.balance, exp.cash, `${name}: cash`);
+  near(cash, exp.cash, `${name}: cash`);
 
   const diff = num(tbRes.data?.difference ?? tbRes.difference);
   if (Math.abs(diff) > EPS) {
     throw new Error(`${name}: TB difference ${diff.toFixed(2)} (want 0)`);
   }
 
-  // Goods legs must appear on ledgers. Freight settlements only link to AP/AR when
-  // that party has a share — closing==master still catches settlement impact.
+  const apRequire = happy
+    ? ['dispatch_purchase']
+    : ['dispatch_purchase', 'dispatch_purchase_return'];
+  const arRequire = happy
+    ? ['dispatch_sale']
+    : ['dispatch_sale', 'dispatch_sale_return'];
+
   const apLedger = assertApLedger({
     label: name,
     transactions: apTxRes.data || [],
     masterBalance: ap,
     initialBalance: apInitial,
     expectedClosing: exp.ap,
-    requireTypes: ['dispatch_purchase', 'dispatch_purchase_return'],
+    requireTypes: apRequire,
   });
 
   const arLedger = assertArLedger({
@@ -513,29 +692,51 @@ async function runScenario(fx, scenario) {
     masterBalance: ar,
     initialBalance: arInitial,
     expectedClosing: exp.ar,
-    requireTypes: ['dispatch_sale', 'dispatch_sale_return'],
+    requireTypes: arRequire,
   });
+
+  const txById = new Map();
+  for (const tx of [...(apTxRes.data || []), ...(arTxRes.data || [])]) {
+    if (tx?.id) txById.set(tx.id, tx);
+  }
+  const allTx = [...txById.values()];
+  const openApRaw = openApFreightFromTxs(allTx);
+  const openArRaw = openArFreightFromTxs(allTx);
+  const frAp = Math.min(openApRaw, Math.max(0, ap));
+  const frAr = Math.min(openArRaw, Math.max(0, ar));
+  const apActual = Math.max(0, Math.max(0, ap) - frAp);
+  const arActual = Math.max(0, Math.max(0, ar) - frAr);
+
+  near(frAp, exp.frAp, `${name}: Freight (AP)`);
+  near(frAr, exp.frAr, `${name}: Freight (AR)`);
+  near(apActual, exp.apActual, `${name}: Payables ACTUAL`);
+  near(arActual, exp.arActual, `${name}: Receivables ACTUAL`);
 
   return {
     name,
+    happy: !!happy,
     ap,
     ar,
-    cash: num(cashAfter.data?.balance),
+    cash,
     tbDiff: diff,
     apLedger: apLedger.closing,
     arLedger: arLedger.closing,
-    retPaid: num(fsRet.paid_amount),
-    retRemain: num(fsRet.remaining_payment),
+    frAp,
+    frAr,
+    apActual,
+    arActual,
   };
 }
 
 async function main() {
-  console.log(`\n═══ Case 3 matrix @ ${API_BASE} ═══\n`);
+  console.log(`\n═══ Case 3 matrix (happy + return) @ ${API_BASE} ═══\n`);
   console.log(
     `  qty=${QTY} buy=${BUY} sell=${SELL} outbound=${OUT} return=${RET} cash0=${CASH0}`
   );
   console.log(`  encode: freight_paid=true, no source (client paid)`);
-  console.log(`  scenarios=${SCENARIOS.length}\n`);
+  console.log(
+    `  happy=${SCENARIOS.filter((s) => s.happy).length} return=${SCENARIOS.filter((s) => !s.happy).length} total=${SCENARIOS.length}\n`
+  );
 
   if (process.env.CONFIRM_FLUSH !== 'YES') {
     console.error('Set CONFIRM_FLUSH=YES (script flushes between scenarios).');
@@ -557,8 +758,10 @@ async function main() {
       const row = await runScenario(fx, s);
       console.log(
         `PASS  AP=${row.ap.toFixed(2)} AR=${row.ar.toFixed(2)} ` +
-          `APled=${row.apLedger.toFixed(2)} ARled=${row.arLedger.toFixed(2)} ` +
-          `cash=${row.cash.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
+          `FrAP=${row.frAp.toFixed(2)} FrAR=${row.frAr.toFixed(2)} ` +
+          `ActAP=${row.apActual.toFixed(2)} ActAR=${row.arActual.toFixed(2)} ` +
+          `cash=${row.cash.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}` +
+          `${row.happy ? ' [happy]' : ''}`
       );
       results.push({ ...row, ok: true });
     } catch (e) {
@@ -577,7 +780,7 @@ async function main() {
     console.log('');
     process.exit(1);
   }
-  console.log('\n✅ All Case 3 matrix scenarios passed.\n');
+  console.log('\n✅ All Case 3 matrix scenarios passed (happy + return).\n');
 }
 
 main().catch((e) => {

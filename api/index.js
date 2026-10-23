@@ -6899,6 +6899,7 @@ async function allocateArReceiptToInvoices(params) {
     freight_amount: transactions.freight_amount,
     freight_paid: transactions.freight_paid,
     freight_remaining: transactions.freight_remaining,
+    freight_source_account_id: transactions.freight_source_account_id,
     created_at: transactions.created_at
   }).from(transactions).where(
     and11(
@@ -6919,7 +6920,8 @@ async function allocateArReceiptToInvoices(params) {
     )
   ).orderBy(asc3(transactions.created_at), asc3(transactions.id));
   const freightOpenOnSale = (bill) => {
-    if (bill.freight_paid === true) return 0;
+    const clientPaidDirect = bill.freight_paid === true && !bill.freight_source_account_id;
+    if (clientPaidDirect) return 0;
     const frRem = toNumber(bill.freight_remaining);
     if (bill.freight_remaining != null && String(bill.freight_remaining) !== "") {
       return Math.max(0, frRem);
@@ -8360,7 +8362,7 @@ var transactionsService = {
         const destinationAccountId = transactionData.destination_account_id || null;
         const isDispatchSale = transactionData.stock_destination === "client";
         const transactionType = isDispatchSale ? "dispatch_sale" : transactionData.type === "advance_sale_inventory" || transactionData.type === "sale" ? transactionData.type : "sale";
-        const saleFreightRemaining = freightAmount > 0 && freightPaid !== true ? freightAmount : 0;
+        const saleFreightRemaining = freightAmount > 0 && !clientPaidFreightDirect ? freightAmount : 0;
         const processedTransaction = await insertWithDefaults("transactions", {
           ...transactionData,
           type: transactionType,
