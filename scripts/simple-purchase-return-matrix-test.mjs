@@ -1,6 +1,7 @@
 /**
  * Simple warehouse purchase → purchase return matrix (freight variants).
- * Asserts trial balance Δ ≈ 0 + cash for company freight shares.
+ * Asserts: trial balance Δ ≈ 0, cash, AP master, and AP ledger walk
+ * (debit/credit + freight sub-rows) closing == master.
  *
  * Purchase freight: none | vendor | company | client
  * Return freight:   none | company | vendor | split
@@ -12,6 +13,7 @@ import 'dotenv/config';
 import { spawnSync } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { assertApLedger } from './lib/ledger-assert.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const API_BASE = (process.env.API_BASE || 'http://localhost:5000').replace(/\/$/, '');
@@ -277,29 +279,56 @@ function expectedCash(purchaseFr, retFr) {
   return cash;
 }
 
+/** Master AP after full goods return: unpaid vendor purchase freight remains. */
+function expectedAp(purchaseFr) {
+  return purchaseFr === 'vendor' ? PUR_FR : 0;
+}
+
 async function runScenario(fx, scenario) {
   const { name, purchaseFr, retFr } = scenario;
   const { batch, goodsP } = await setupPurchase(fx, purchaseFr);
   const retRes = await postPurchaseReturn(fx, batch, goodsP, retFr);
   assert(retRes?.data?.id || retRes?.success, `${name}: purchase return created`);
 
-  const [cashAfter, tbRes, apAfter] = await Promise.all([
+  const [cashAfter, tbRes, apAfter, apTxRes] = await Promise.all([
     api('GET', `/api/accounts/${fx.bank.id}`),
     api('GET', '/api/accounts/trial-balance'),
     api('GET', `/api/account-payables/${fx.vendor.id}`),
+    api(
+      'GET',
+      `/api/transactions?account_payable_id=${encodeURIComponent(fx.vendor.id)}&limit=500`
+    ),
   ]);
 
   const cash = num(cashAfter.data?.balance ?? cashAfter.balance);
   const ap = num(apAfter.data?.balance ?? apAfter.balance);
+  const apInitial = num(apAfter.data?.initial_balance ?? apAfter.initial_balance);
   const diff = num(tbRes.data?.difference ?? tbRes.difference);
   const expCash = expectedCash(purchaseFr, retFr);
+  const expAp = expectedAp(purchaseFr);
 
   near(cash, expCash, `${name}: cash`);
   if (Math.abs(diff) > EPS) {
     throw new Error(`${name}: TB difference ${diff.toFixed(2)} (want 0)`);
   }
 
-  return { name, cash, ap, tbDiff: diff, ok: true };
+  const ledger = assertApLedger({
+    label: name,
+    transactions: apTxRes.data || [],
+    masterBalance: ap,
+    initialBalance: apInitial,
+    expectedClosing: expAp,
+    requireTypes: ['advance_purchase_inventory', 'purchase_return'],
+  });
+
+  return {
+    name,
+    cash,
+    ap,
+    ledgerClosing: ledger.closing,
+    tbDiff: diff,
+    ok: true,
+  };
 }
 
 async function main() {
@@ -327,7 +356,8 @@ async function main() {
       const fx = await fixtures();
       const row = await runScenario(fx, s);
       console.log(
-        `PASS  cash=${row.cash.toFixed(2)} AP=${row.ap.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
+        `PASS  cash=${row.cash.toFixed(2)} AP=${row.ap.toFixed(2)} ` +
+          `ledger=${row.ledgerClosing.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
       );
       results.push(row);
     } catch (e) {

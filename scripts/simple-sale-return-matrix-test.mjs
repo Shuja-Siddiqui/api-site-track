@@ -1,6 +1,7 @@
 /**
  * Simple warehouse sale → sale return matrix (freight variants).
- * Asserts trial balance Δ ≈ 0. REPORT ONLY — no product code changes.
+ * Asserts: trial balance Δ ≈ 0, cash, AR master, and AR ledger walk
+ * (debit/credit + freight sub-rows) closing == master.
  *
  *   CONFIRM_FLUSH=YES npm run sale-return:matrix
  *   CONFIRM_FLUSH=YES node scripts/simple-sale-return-matrix-test.mjs
@@ -9,6 +10,7 @@ import 'dotenv/config';
 import { spawnSync } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { assertArLedger } from './lib/ledger-assert.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const API_BASE = (process.env.API_BASE || 'http://localhost:5000').replace(/\/$/, '');
@@ -300,29 +302,56 @@ function expectedCash(saleFr, retFr) {
   return cash;
 }
 
+/** Master AR after full goods return: only unreimbursed sale company freight remains. */
+function expectedAr(saleFr) {
+  return saleFr === 'company' ? SALE_FR : 0;
+}
+
 async function runScenario(fx, scenario) {
   const { name, saleFr, retFr } = scenario;
   const { saleTxn, batch, goodsS } = await setupPurchaseAndSale(fx, saleFr);
   const retRes = await postSaleReturn(fx, saleTxn, batch, goodsS, retFr);
   assert(retRes?.data?.id || retRes?.success, `${name}: sale return created`);
 
-  const [cashAfter, tbRes, arAfter] = await Promise.all([
+  const [cashAfter, tbRes, arAfter, arTxRes] = await Promise.all([
     api('GET', `/api/accounts/${fx.bank.id}`),
     api('GET', '/api/accounts/trial-balance'),
     api('GET', `/api/account-receivables/${fx.client.id}`),
+    api(
+      'GET',
+      `/api/transactions?account_receivable_id=${encodeURIComponent(fx.client.id)}&limit=500`
+    ),
   ]);
 
   const cash = num(cashAfter.data?.balance ?? cashAfter.balance);
   const ar = num(arAfter.data?.balance ?? arAfter.balance);
+  const arInitial = num(arAfter.data?.initial_balance ?? arAfter.initial_balance);
   const diff = num(tbRes.data?.difference ?? tbRes.difference);
   const expCash = expectedCash(saleFr, retFr);
+  const expAr = expectedAr(saleFr);
 
   near(cash, expCash, `${name}: cash`);
   if (Math.abs(diff) > EPS) {
     throw new Error(`${name}: TB difference ${diff.toFixed(2)} (want 0)`);
   }
 
-  return { name, cash, ar, tbDiff: diff, ok: true };
+  const ledger = assertArLedger({
+    label: name,
+    transactions: arTxRes.data || [],
+    masterBalance: ar,
+    initialBalance: arInitial,
+    expectedClosing: expAr,
+    requireTypes: ['advance_sale_inventory', 'sale_return'],
+  });
+
+  return {
+    name,
+    cash,
+    ar,
+    ledgerClosing: ledger.closing,
+    tbDiff: diff,
+    ok: true,
+  };
 }
 
 async function main() {
@@ -350,7 +379,8 @@ async function main() {
       const fx = await fixtures();
       const row = await runScenario(fx, s);
       console.log(
-        `PASS  cash=${row.cash.toFixed(2)} AR=${row.ar.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
+        `PASS  cash=${row.cash.toFixed(2)} AR=${row.ar.toFixed(2)} ` +
+          `ledger=${row.ledgerClosing.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
       );
       results.push(row);
     } catch (e) {
