@@ -106,6 +106,15 @@ function getDispatchFreightSettlementArDebitCredit(tx) {
       const vendor = pickAmount(tx.description, 'vendor');
       return { debit: client, credit: client + vendor };
     }
+    // Case 2 + company on vendor bill: keep company slice on AR
+    if (
+      isOutboundCompanyPaidResidualAp(tx) &&
+      /company on vendor bill/i.test(tx.description || '')
+    ) {
+      const client = getSettlementClientShare(tx);
+      const vendor = pickAmount(tx.description, 'vendor');
+      return { debit: client, credit: client + vendor };
+    }
     return {
       debit: getSettlementClientShare(tx),
       credit: n(tx.total_amount),

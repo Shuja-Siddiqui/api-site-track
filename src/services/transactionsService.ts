@@ -5104,10 +5104,14 @@ export const transactionsService = {
             }
           } else if (originalCompanyPaidFreight) {
             // Case 2: freight never on AP (company paid cash) — AP residual only.
-            // Freight was billed on AR — keep AR clear. No second company bank cash.
+            // Freight was billed on AR. No second company bank cash.
+            // Company-on-AP: keep that slice on AR (same wash as Case 3) so clearing
+            // AR + booking PL + increasing AP does not unbalance TB by `company`.
+            // Company-bank: clear full AR and book PL only (expense replaces lost recovery).
             if (companyOnAp) apDelta += split.company;
             if (split.vendor > 0.00001) apDelta -= split.vendor;
             arDelta = split.client - split.amount;
+            if (companyOnAp) arDelta += split.company;
           } else {
             // Case 1: vendor paid transporter — reimburse vendor for company+client shares.
             // Clear billed freight from AP/AR, then:

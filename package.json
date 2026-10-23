@@ -23,6 +23,7 @@
     "db:batch-discount-freight": "node scripts/add-batch-discount-freight-columns.js",
     "case1:matrix": "node scripts/case1-matrix-test.mjs",
     "case2:purchase": "node scripts/case2-company-freight-purchase.mjs",
+    "case2:matrix": "node scripts/case2-matrix-test.mjs",
     "case3:purchase": "node scripts/case3-client-freight-purchase.mjs",
     "case3:matrix": "node scripts/case3-matrix-test.mjs",
     "sale-return:matrix": "node scripts/simple-sale-return-matrix-test.mjs",
