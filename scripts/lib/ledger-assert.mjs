@@ -137,6 +137,8 @@ function getArLedgerDebitCredit(tx) {
 function getArFreightDebitCredit(tx) {
   if (!isArLedgerTransaction(tx)) return null;
   if (isDispatchFreightSettlementType(tx.type)) return null;
+  // Sale-return freight is logistics (cash / P/L) — not billed on AR.
+  if (tx.type === 'sale_return' || tx.type === 'dispatch_sale_return') return null;
 
   const freightAmount = n(tx.freight_amount);
   if (freightAmount <= 0) return null;
