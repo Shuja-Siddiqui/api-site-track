@@ -9901,8 +9901,10 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           paid_amount: bankMoved ? Math.abs(bankDelta).toFixed(2) : "0.00",
           remaining_payment: split.client.toFixed(2),
           freight_amount: "0.00",
-          // true only when company cash actually moved (not Case 2 outbound prepaid skip)
-          freight_paid: bankMoved,
+          // Ledger/UI: freight_paid=true ⇒ company share NOT on vendor bill (paid via bank
+          // or Case 2 already paid on purchase). Do NOT set from bankMoved — client/vendor
+          // return advances also cash out the bank without putting company on AP.
+          freight_paid: split.company > 1e-5 ? split.company_pay === "bank" : false,
           freight_source_account_id: sourceId || void 0,
           opening_balance: sourceId ? opening.toFixed(2) : void 0,
           closing_balance: sourceId ? closing.toFixed(2) : void 0,
