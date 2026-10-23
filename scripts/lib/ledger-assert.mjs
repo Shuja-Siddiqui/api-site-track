@@ -73,14 +73,49 @@ function getSettlementClientShare(tx) {
   return 0;
 }
 
+function isOutboundResidualOnlyNoClear(tx) {
+  const d = tx.description || '';
+  return (
+    /residual AP only \(client paid original/i.test(d) ||
+    /residual only \(client paid original; no clear\)/i.test(d)
+  );
+}
+
+function isOutboundCompanyPaidResidualAp(tx) {
+  return /cleared AR only \(company paid original; residual AP/i.test(
+    tx.description || ''
+  );
+}
+
+function isOutboundApResidualOnly(tx) {
+  return isOutboundResidualOnlyNoClear(tx) || isOutboundCompanyPaidResidualAp(tx);
+}
+
+/** Mirrors dispatch-freight-settlement-ledger.getDispatchFreightSettlementArDebitCredit */
 function getDispatchFreightSettlementArDebitCredit(tx) {
   if (!isDispatchFreightSettlementType(tx.type)) return null;
+
   if (tx.type === 'dispatch_outbound_freight_settlement') {
-    return { debit: getSettlementClientShare(tx), credit: n(tx.total_amount) };
+    // Case 3 + company bank/AP: AR credit left is vendor share only
+    if (
+      isOutboundResidualOnlyNoClear(tx) &&
+      (tx.freight_paid === true ||
+        /company on vendor bill/i.test(tx.description || ''))
+    ) {
+      const client = getSettlementClientShare(tx);
+      const vendor = pickAmount(tx.description, 'vendor');
+      return { debit: client, credit: client + vendor };
+    }
+    return {
+      debit: getSettlementClientShare(tx),
+      credit: n(tx.total_amount),
+    };
   }
+
   if (tx.type === 'dispatch_return_freight_settlement') {
     return { debit: getSettlementClientShare(tx), credit: 0 };
   }
+
   const client = pickAmount(tx.description, 'client');
   const total = pickAmount(tx.description, 'total');
   if (/^Outbound freight settlement/i.test(tx.description || '')) {
@@ -169,19 +204,46 @@ function getArFreightDebitCredit(tx) {
   };
 }
 
+/** Mirrors dispatch-freight-settlement-ledger.getDispatchFreightSettlementApDebitCredit */
+function getDispatchFreightSettlementApDebitCredit(tx) {
+  if (!isDispatchFreightSettlementType(tx.type)) return null;
+
+  const company = pickAmount(tx.description, 'company');
+  const companyOnBill = tx.freight_paid === true ? 0 : company;
+  const vendor = pickAmount(tx.description, 'vendor');
+  const client = getSettlementClientShare(tx);
+
+  if (tx.type === 'dispatch_outbound_freight_settlement') {
+    if (isOutboundApResidualOnly(tx)) {
+      const noOutboundCompanyCash =
+        /no outbound company cash|company expense recognized;\s*no outbound cash/i.test(
+          tx.description || ''
+        );
+      return {
+        debit: vendor > 0 ? vendor : 0,
+        credit: noOutboundCompanyCash ? 0 : companyOnBill,
+      };
+    }
+    return {
+      debit: n(tx.total_amount),
+      credit: companyOnBill + client,
+    };
+  }
+
+  if (tx.type === 'dispatch_return_freight_settlement') {
+    return { debit: vendor > 0 ? vendor : 0, credit: companyOnBill };
+  }
+
+  if (/^Outbound freight settlement/i.test(tx.description || '')) {
+    return { debit: pickAmount(tx.description, 'total'), credit: companyOnBill };
+  }
+  return { debit: vendor > 0 ? vendor : 0, credit: companyOnBill };
+}
+
 /** Mirrors account-payable-ledger main-row rules. */
 function getApLedgerDebitCredit(tx) {
-  if (isDispatchFreightSettlementType(tx.type)) {
-    const total = n(tx.total_amount);
-    const client = getSettlementClientShare(tx);
-    const company = pickAmount(tx.description, 'company');
-    const companyOnBill = tx.freight_paid === true ? 0 : company;
-    if (tx.type === 'dispatch_return_freight_settlement') {
-      const vendor = pickAmount(tx.description, 'vendor');
-      return { debit: vendor, credit: companyOnBill };
-    }
-    return { debit: total, credit: companyOnBill + client };
-  }
+  const settlement = getDispatchFreightSettlementApDebitCredit(tx);
+  if (settlement) return settlement;
 
   const type = tx.type;
   if (

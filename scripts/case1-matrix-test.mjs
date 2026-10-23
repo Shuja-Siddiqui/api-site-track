@@ -5,7 +5,8 @@
  * Pricing: unit buy/sell only (not landed). Dispatch sale profit must be
  * goods-only (SELL−BUY)×QTY — freight wash is AP/AR/TB, not in COGS.
  *
- * Asserts: goods PL, freight-settlement PL, AP/AR/cash, TB Δ ≈ 0.
+ * Asserts: goods PL, freight-settlement PL, AP/AR/cash, TB Δ ≈ 0,
+ * and AP/AR ledger walks (closing == master).
  *
  * Usage (API must be running):
  *   CONFIRM_FLUSH=YES npm run case1:matrix
@@ -15,6 +16,7 @@ import 'dotenv/config';
 import { spawnSync } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { assertApLedger, assertArLedger } from './lib/ledger-assert.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const API_BASE = (process.env.API_BASE || 'http://localhost:5000').replace(/\/$/, '');
@@ -72,18 +74,29 @@ function near(a, b, label) {
 }
 
 function flush() {
-  const r = spawnSync(
-    process.execPath,
-    [path.join(__dirname, 'flush-ops-data.js')],
-    {
-      cwd: path.join(__dirname, '..'),
-      env: { ...process.env, CONFIRM_FLUSH: 'YES' },
-      encoding: 'utf8',
+  let last;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const r = spawnSync(
+      process.execPath,
+      [path.join(__dirname, 'flush-ops-data.js')],
+      {
+        cwd: path.join(__dirname, '..'),
+        env: { ...process.env, CONFIRM_FLUSH: 'YES' },
+        encoding: 'utf8',
+      }
+    );
+    if (r.status === 0) return;
+    last = r.stderr || r.stdout;
+    const msg = String(last || '');
+    if (
+      !/deadlock|timeout|canceling statement/i.test(msg) ||
+      attempt === 4
+    ) {
+      throw new Error(`flush failed: ${last}`);
     }
-  );
-  if (r.status !== 0) {
-    throw new Error(`flush failed: ${r.stderr || r.stdout}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300 * attempt);
   }
+  throw new Error(`flush failed: ${last}`);
 }
 
 /** Goods-only dispatch PL (unit prices — freight never in COGS). */
@@ -405,15 +418,28 @@ async function runScenario(fx, scenario) {
   near(fsRet.paid_amount ?? 0, exp.retPaid, `${name}: return paid_amount (cash out)`);
   near(fsRet.remaining_payment ?? 0, exp.retRemaining, `${name}: return remaining (client AR)`);
 
-  const [apAfter, arAfter, cashAfter, tbRes] = await Promise.all([
+  const [apAfter, arAfter, cashAfter, tbRes, apTxRes, arTxRes] = await Promise.all([
     api('GET', `/api/account-payables/${fx.vendor.id}`),
     api('GET', `/api/account-receivables/${fx.client.id}`),
     api('GET', `/api/accounts/${fx.bank.id}`),
     api('GET', '/api/accounts/trial-balance'),
+    api(
+      'GET',
+      `/api/transactions?account_payable_id=${encodeURIComponent(fx.vendor.id)}&limit=500`
+    ),
+    api(
+      'GET',
+      `/api/transactions?account_receivable_id=${encodeURIComponent(fx.client.id)}&limit=500`
+    ),
   ]);
 
-  near(apAfter.data?.balance ?? apAfter.balance, exp.ap, `${name}: AP`);
-  near(arAfter.data?.balance ?? arAfter.balance, exp.ar, `${name}: AR`);
+  const ap = num(apAfter.data?.balance ?? apAfter.balance);
+  const ar = num(arAfter.data?.balance ?? arAfter.balance);
+  const apInitial = num(apAfter.data?.initial_balance ?? apAfter.initial_balance);
+  const arInitial = num(arAfter.data?.initial_balance ?? arAfter.initial_balance);
+
+  near(ap, exp.ap, `${name}: AP`);
+  near(ar, exp.ar, `${name}: AR`);
   near(cashAfter.data?.balance ?? cashAfter.balance, exp.cash, `${name}: cash`);
 
   const diff = num(tbRes.data?.difference ?? tbRes.difference);
@@ -421,12 +447,34 @@ async function runScenario(fx, scenario) {
     throw new Error(`${name}: TB difference ${diff.toFixed(2)} (want 0)`);
   }
 
+  // Goods legs must appear on ledgers. Freight settlements only link to AP/AR when
+  // that party has a share — closing==master still catches settlement impact.
+  const apLedger = assertApLedger({
+    label: name,
+    transactions: apTxRes.data || [],
+    masterBalance: ap,
+    initialBalance: apInitial,
+    expectedClosing: exp.ap,
+    requireTypes: ['dispatch_purchase', 'dispatch_purchase_return'],
+  });
+
+  const arLedger = assertArLedger({
+    label: name,
+    transactions: arTxRes.data || [],
+    masterBalance: ar,
+    initialBalance: arInitial,
+    expectedClosing: exp.ar,
+    requireTypes: ['dispatch_sale', 'dispatch_sale_return'],
+  });
+
   return {
     name,
-    ap: num(apAfter.data?.balance),
-    ar: num(arAfter.data?.balance),
+    ap,
+    ar,
     cash: num(cashAfter.data?.balance),
     tbDiff: diff,
+    apLedger: apLedger.closing,
+    arLedger: arLedger.closing,
     retPaid: num(fsRet.paid_amount),
     retRemain: num(fsRet.remaining_payment),
   };
@@ -449,16 +497,25 @@ async function main() {
   const results = [];
   const failures = [];
 
-  for (let i = 0; i < SCENARIOS.length; i++) {
-    const s = SCENARIOS[i];
-    process.stdout.write(`(${i + 1}/${SCENARIOS.length}) ${s.name} ... `);
+  const only = process.env.CASE1_ONLY
+    ? SCENARIOS.filter((s) => s.name.includes(process.env.CASE1_ONLY))
+    : SCENARIOS;
+  if (process.env.CASE1_ONLY && !only.length) {
+    throw new Error(`CASE1_ONLY=${process.env.CASE1_ONLY} matched 0 scenarios`);
+  }
+
+  for (let i = 0; i < only.length; i++) {
+    const s = only[i];
+    process.stdout.write(`(${i + 1}/${only.length}) ${s.name} ... `);
     try {
       flush();
       await login();
       const fx = await fixtures();
       const row = await runScenario(fx, s);
       console.log(
-        `PASS  AP=${row.ap.toFixed(2)} AR=${row.ar.toFixed(2)} cash=${row.cash.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
+        `PASS  AP=${row.ap.toFixed(2)} AR=${row.ar.toFixed(2)} ` +
+          `APled=${row.apLedger.toFixed(2)} ARled=${row.arLedger.toFixed(2)} ` +
+          `cash=${row.cash.toFixed(2)} TBΔ=${row.tbDiff.toFixed(2)}`
       );
       results.push({ ...row, ok: true });
     } catch (e) {
@@ -470,7 +527,7 @@ async function main() {
   }
 
   console.log('\n── Summary ──');
-  console.log(`  passed: ${results.filter((r) => r.ok).length}/${SCENARIOS.length}`);
+  console.log(`  passed: ${results.filter((r) => r.ok).length}/${only.length}`);
   if (failures.length) {
     console.log('  failures:');
     for (const f of failures) console.log(`    - ${f.name}: ${f.error}`);

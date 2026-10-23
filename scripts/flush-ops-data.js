@@ -52,48 +52,91 @@ async function countRows(client, table) {
   return rows[0].n;
 }
 
+async function flushOnce(client) {
+  await client.query('BEGIN');
+
+  // Prefer TRUNCATE … CASCADE so FK order / concurrent leftovers can't strand rows.
+  const beforeCounts = {};
+  for (const table of DELETE_TABLES) {
+    beforeCounts[table] = await countRows(client, table);
+  }
+  await client.query(
+    `TRUNCATE TABLE
+      batch_sale_junction,
+      transaction_product_sale_junction,
+      transaction_product_junction,
+      batch_inventory,
+      invoice_product_junction,
+      invoices,
+      transactions
+     RESTART IDENTITY CASCADE`
+  );
+  for (const table of DELETE_TABLES) {
+    console.log(`  TRUNCATE ${table}: ${beforeCounts[table]} row(s)`);
+  }
+
+  const qty = await client.query(
+    `UPDATE products_inventory SET quantity = 0, updated_at = NOW() WHERE quantity IS DISTINCT FROM 0`
+  );
+  console.log(`  RESET products_inventory.quantity → 0: ${qty.rowCount} row(s)`);
+
+  const ar = await client.query(
+    `UPDATE account_receivables
+     SET balance = COALESCE(initial_balance, 0), updated_at = NOW()
+     WHERE balance IS DISTINCT FROM COALESCE(initial_balance, 0)`
+  );
+  console.log(`  RESET account_receivables.balance → initial: ${ar.rowCount} row(s)`);
+
+  const ap = await client.query(
+    `UPDATE account_payables
+     SET balance = COALESCE(initial_balance, 0), updated_at = NOW()
+     WHERE balance IS DISTINCT FROM COALESCE(initial_balance, 0)`
+  );
+  console.log(`  RESET account_payables.balance → initial: ${ap.rowCount} row(s)`);
+
+  // accounts has no initial_balance column — clear to zero for clean cash books
+  const accts = await client.query(
+    `UPDATE accounts SET balance = 0, updated_at = NOW() WHERE balance IS DISTINCT FROM 0`
+  );
+  console.log(`  RESET accounts.balance → 0: ${accts.rowCount} row(s)`);
+
+  await client.query('COMMIT');
+}
+
 async function main() {
   const client = await pool.connect();
+  const maxAttempts = 5;
   try {
     console.log('🧹 Flushing operational data (masters + users preserved)...\n');
-    await client.query('BEGIN');
-
-    for (const table of DELETE_TABLES) {
-      const before = await countRows(client, table);
-      await client.query(`DELETE FROM "${table}"`);
-      console.log(`  DELETE ${table}: ${before} row(s)`);
+    let lastErr;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        await flushOnce(client);
+        lastErr = null;
+        break;
+      } catch (err) {
+        lastErr = err;
+        try {
+          await client.query('ROLLBACK');
+        } catch {
+          /* ignore */
+        }
+        const retryable =
+          /deadlock detected/i.test(err.message) ||
+          /statement timeout/i.test(err.message) ||
+          /canceling statement/i.test(err.message) ||
+          err.code === '40P01' ||
+          err.code === '40001' ||
+          err.code === '57014';
+        if (!retryable || attempt === maxAttempts) throw err;
+        console.log(`  ⚠ ${err.message} — retry ${attempt}/${maxAttempts - 1}…`);
+        await new Promise((r) => setTimeout(r, 400 * attempt));
+      }
     }
-
-    const qty = await client.query(
-      `UPDATE products_inventory SET quantity = 0, updated_at = NOW() WHERE quantity IS DISTINCT FROM 0`
-    );
-    console.log(`  RESET products_inventory.quantity → 0: ${qty.rowCount} row(s)`);
-
-    const ar = await client.query(
-      `UPDATE account_receivables
-       SET balance = COALESCE(initial_balance, 0), updated_at = NOW()
-       WHERE balance IS DISTINCT FROM COALESCE(initial_balance, 0)`
-    );
-    console.log(`  RESET account_receivables.balance → initial: ${ar.rowCount} row(s)`);
-
-    const ap = await client.query(
-      `UPDATE account_payables
-       SET balance = COALESCE(initial_balance, 0), updated_at = NOW()
-       WHERE balance IS DISTINCT FROM COALESCE(initial_balance, 0)`
-    );
-    console.log(`  RESET account_payables.balance → initial: ${ap.rowCount} row(s)`);
-
-    // accounts has no initial_balance column — clear to zero for clean cash books
-    const accts = await client.query(
-      `UPDATE accounts SET balance = 0, updated_at = NOW() WHERE balance IS DISTINCT FROM 0`
-    );
-    console.log(`  RESET accounts.balance → 0: ${accts.rowCount} row(s)`);
-
-    await client.query('COMMIT');
+    if (lastErr) throw lastErr;
     console.log('\n✅ Ops flush complete. Users, sessions, and master data were not deleted.');
     console.log('   Optional: npm run seed:dispatch if you need Dispatch Test fixtures again.');
   } catch (err) {
-    await client.query('ROLLBACK');
     console.error('❌ Flush failed, rolled back:', err.message);
     process.exitCode = 1;
   } finally {
