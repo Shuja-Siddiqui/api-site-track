@@ -4,6 +4,7 @@ import {
   accountPayables, 
   accountReceivables, 
   purchasers,
+  users,
   productsInventory,
   companies,
   transactionProductJunction,
@@ -434,6 +435,7 @@ export const transactionsService = {
       const baseQuery = db
         .select({
           id: transactions.id,
+          txn_uid: transactions.txn_uid,
           type: transactions.type,
           source_account_id: transactions.source_account_id,
           destination_account_id: transactions.destination_account_id,
@@ -473,6 +475,7 @@ export const transactionsService = {
           account_payable_name: accountPayables.name,
           account_receivable_name: accountReceivables.name,
           purchaser_name: purchasers.name,
+          user_name: users.name,
         })
         .from(transactions)
         .leftJoin(sourceAccounts, eq(transactions.source_account_id, sourceAccounts.id))
@@ -481,6 +484,7 @@ export const transactionsService = {
         .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
         .leftJoin(accountReceivables, eq(transactions.account_receivable_id, accountReceivables.id))
         .leftJoin(purchasers, eq(transactions.purchaser_id, purchasers.id))
+        .leftJoin(users, eq(transactions.user_id, users.id))
         .orderBy(desc(transactions.created_at));
 
       let transactionsList;
@@ -497,6 +501,8 @@ export const transactionsService = {
           // Search in text fields
           const textMatches = 
             transaction.id?.toLowerCase().includes(searchTerm) ||
+            transaction.txn_uid?.toLowerCase().includes(searchTerm) ||
+            transaction.user_name?.toLowerCase().includes(searchTerm) ||
             transaction.description?.toLowerCase().includes(searchTerm) ||
             transaction.account_payable_name?.toLowerCase().includes(searchTerm) ||
             transaction.account_receivable_name?.toLowerCase().includes(searchTerm) ||
@@ -682,6 +688,7 @@ export const transactionsService = {
       const [transaction] = await db
         .select({
           id: transactions.id,
+          txn_uid: transactions.txn_uid,
           type: transactions.type,
           source_account_id: transactions.source_account_id,
           destination_account_id: transactions.destination_account_id,
@@ -749,6 +756,7 @@ export const transactionsService = {
             number: purchasers.number,
             city: purchasers.city,
           },
+          user_name: users.name,
         })
         .from(transactions)
         .leftJoin(sourceAccounts, eq(transactions.source_account_id, sourceAccounts.id))
@@ -757,6 +765,7 @@ export const transactionsService = {
         .leftJoin(accountPayables, eq(transactions.account_payable_id, accountPayables.id))
         .leftJoin(accountReceivables, eq(transactions.account_receivable_id, accountReceivables.id))
         .leftJoin(purchasers, eq(transactions.purchaser_id, purchasers.id))
+        .leftJoin(users, eq(transactions.user_id, users.id))
         .where(eq(transactions.id, id));
 
       if (!transaction) {

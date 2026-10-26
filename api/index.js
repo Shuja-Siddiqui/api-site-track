@@ -83,7 +83,7 @@ __export(schema_exports, {
   users: () => users
 });
 import { sql } from "drizzle-orm";
-import { pgTable, text, varchar, decimal, timestamp, pgEnum, integer, real, boolean } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, decimal, timestamp, pgEnum, integer, real, boolean, index, uniqueIndex } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import { relations } from "drizzle-orm";
@@ -396,6 +396,8 @@ var init_schema = __esm({
     });
     transactions = pgTable("transactions", {
       id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+      /** Human-readable UID: txn-26oct2026-000000 (date rolls daily; seq per day). Filled by DB trigger. */
+      txn_uid: varchar("txn_uid", { length: 32 }).notNull(),
       type: transactionTypeEnum("type").notNull(),
       source_account_id: varchar("source_account_id").references(() => accounts.id),
       destination_account_id: varchar("destination_account_id").references(() => accounts.id),
@@ -431,7 +433,10 @@ var init_schema = __esm({
       user_id: varchar("user_id").references(() => users.id),
       created_at: timestamp("created_at").defaultNow().notNull(),
       updated_at: timestamp("updated_at").defaultNow().notNull()
-    });
+    }, (table) => ({
+      txnUidUnique: uniqueIndex("transactions_txn_uid_unique").on(table.txn_uid),
+      userIdIdx: index("transactions_user_id_idx").on(table.user_id)
+    }));
     batchStatusEnum = pgEnum("batch_status", ["active", "exhausted", "expired"]);
     batchInventory = pgTable("batch_inventory", {
       id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
@@ -577,6 +582,7 @@ var init_schema = __esm({
     });
     insertTransactionSchemaBase = createInsertSchema(transactions).omit({
       id: true,
+      txn_uid: true,
       created_at: true,
       updated_at: true
     }).extend({
@@ -834,6 +840,10 @@ var init_schema = __esm({
         fields: [transactions.purchaser_id],
         references: [purchasers.id]
       }),
+      user: one(users, {
+        fields: [transactions.user_id],
+        references: [users.id]
+      }),
       transactionProductJunction: many(transactionProductJunction)
     }));
     accountsRelations = relations(accounts, ({ many }) => ({
@@ -906,6 +916,9 @@ async function insertWithDefaults(tableName, data) {
         processedData.date = new Date(processedData.date);
       }
     }
+  }
+  if (tableName === "transactions") {
+    delete processedData.txn_uid;
   }
   return processedData;
 }
@@ -7100,6 +7113,7 @@ var transactionsService = {
       }
       const baseQuery = db.select({
         id: transactions.id,
+        txn_uid: transactions.txn_uid,
         type: transactions.type,
         source_account_id: transactions.source_account_id,
         destination_account_id: transactions.destination_account_id,
@@ -7140,8 +7154,9 @@ var transactionsService = {
         freight_source_account_number: freightSourceAccounts2.account_number,
         account_payable_name: accountPayables.name,
         account_receivable_name: accountReceivables.name,
-        purchaser_name: purchasers.name
-      }).from(transactions).leftJoin(sourceAccounts2, eq12(transactions.source_account_id, sourceAccounts2.id)).leftJoin(destAccounts2, eq12(transactions.destination_account_id, destAccounts2.id)).leftJoin(freightSourceAccounts2, eq12(transactions.freight_source_account_id, freightSourceAccounts2.id)).leftJoin(accountPayables, eq12(transactions.account_payable_id, accountPayables.id)).leftJoin(accountReceivables, eq12(transactions.account_receivable_id, accountReceivables.id)).leftJoin(purchasers, eq12(transactions.purchaser_id, purchasers.id)).orderBy(desc12(transactions.created_at));
+        purchaser_name: purchasers.name,
+        user_name: users.name
+      }).from(transactions).leftJoin(sourceAccounts2, eq12(transactions.source_account_id, sourceAccounts2.id)).leftJoin(destAccounts2, eq12(transactions.destination_account_id, destAccounts2.id)).leftJoin(freightSourceAccounts2, eq12(transactions.freight_source_account_id, freightSourceAccounts2.id)).leftJoin(accountPayables, eq12(transactions.account_payable_id, accountPayables.id)).leftJoin(accountReceivables, eq12(transactions.account_receivable_id, accountReceivables.id)).leftJoin(purchasers, eq12(transactions.purchaser_id, purchasers.id)).leftJoin(users, eq12(transactions.user_id, users.id)).orderBy(desc12(transactions.created_at));
       let transactionsList;
       if (conditions.length > 0) {
         transactionsList = await baseQuery.where(and11(...conditions));
@@ -7151,7 +7166,7 @@ var transactionsService = {
       if (filters?.search) {
         const searchTerm = filters.search.toLowerCase();
         transactionsList = transactionsList.filter((transaction) => {
-          const textMatches = transaction.id?.toLowerCase().includes(searchTerm) || transaction.description?.toLowerCase().includes(searchTerm) || transaction.account_payable_name?.toLowerCase().includes(searchTerm) || transaction.account_receivable_name?.toLowerCase().includes(searchTerm) || transaction.purchaser_name?.toLowerCase().includes(searchTerm) || transaction.source_account_name?.toLowerCase().includes(searchTerm) || transaction.destination_account_name?.toLowerCase().includes(searchTerm) || transaction.freight_source_account_name?.toLowerCase().includes(searchTerm) || transaction.source_account_number?.toLowerCase().includes(searchTerm) || transaction.destination_account_number?.toLowerCase().includes(searchTerm) || transaction.freight_source_account_number?.toLowerCase().includes(searchTerm) || transaction.purchase_invoice_number?.toLowerCase().includes(searchTerm) || transaction.payment_invoice_number?.toLowerCase().includes(searchTerm) || transaction.receipt_invoice_number?.toLowerCase().includes(searchTerm) || transaction.sale_invoice_number?.toLowerCase().includes(searchTerm) || transaction.mode_of_payment?.toLowerCase().includes(searchTerm) || transaction.type?.toLowerCase().includes(searchTerm);
+          const textMatches = transaction.id?.toLowerCase().includes(searchTerm) || transaction.txn_uid?.toLowerCase().includes(searchTerm) || transaction.user_name?.toLowerCase().includes(searchTerm) || transaction.description?.toLowerCase().includes(searchTerm) || transaction.account_payable_name?.toLowerCase().includes(searchTerm) || transaction.account_receivable_name?.toLowerCase().includes(searchTerm) || transaction.purchaser_name?.toLowerCase().includes(searchTerm) || transaction.source_account_name?.toLowerCase().includes(searchTerm) || transaction.destination_account_name?.toLowerCase().includes(searchTerm) || transaction.freight_source_account_name?.toLowerCase().includes(searchTerm) || transaction.source_account_number?.toLowerCase().includes(searchTerm) || transaction.destination_account_number?.toLowerCase().includes(searchTerm) || transaction.freight_source_account_number?.toLowerCase().includes(searchTerm) || transaction.purchase_invoice_number?.toLowerCase().includes(searchTerm) || transaction.payment_invoice_number?.toLowerCase().includes(searchTerm) || transaction.receipt_invoice_number?.toLowerCase().includes(searchTerm) || transaction.sale_invoice_number?.toLowerCase().includes(searchTerm) || transaction.mode_of_payment?.toLowerCase().includes(searchTerm) || transaction.type?.toLowerCase().includes(searchTerm);
           const formatNumberForSearch = (num) => {
             if (num === null || num === void 0) return "";
             const numStr = String(num);
@@ -7267,6 +7282,7 @@ var transactionsService = {
     try {
       const [transaction] = await db.select({
         id: transactions.id,
+        txn_uid: transactions.txn_uid,
         type: transactions.type,
         source_account_id: transactions.source_account_id,
         destination_account_id: transactions.destination_account_id,
@@ -7335,8 +7351,9 @@ var transactionsService = {
           name: purchasers.name,
           number: purchasers.number,
           city: purchasers.city
-        }
-      }).from(transactions).leftJoin(sourceAccounts2, eq12(transactions.source_account_id, sourceAccounts2.id)).leftJoin(destAccounts2, eq12(transactions.destination_account_id, destAccounts2.id)).leftJoin(freightSourceAccounts2, eq12(transactions.freight_source_account_id, freightSourceAccounts2.id)).leftJoin(accountPayables, eq12(transactions.account_payable_id, accountPayables.id)).leftJoin(accountReceivables, eq12(transactions.account_receivable_id, accountReceivables.id)).leftJoin(purchasers, eq12(transactions.purchaser_id, purchasers.id)).where(eq12(transactions.id, id));
+        },
+        user_name: users.name
+      }).from(transactions).leftJoin(sourceAccounts2, eq12(transactions.source_account_id, sourceAccounts2.id)).leftJoin(destAccounts2, eq12(transactions.destination_account_id, destAccounts2.id)).leftJoin(freightSourceAccounts2, eq12(transactions.freight_source_account_id, freightSourceAccounts2.id)).leftJoin(accountPayables, eq12(transactions.account_payable_id, accountPayables.id)).leftJoin(accountReceivables, eq12(transactions.account_receivable_id, accountReceivables.id)).leftJoin(purchasers, eq12(transactions.purchaser_id, purchasers.id)).leftJoin(users, eq12(transactions.user_id, users.id)).where(eq12(transactions.id, id));
       if (!transaction) {
         return null;
       }

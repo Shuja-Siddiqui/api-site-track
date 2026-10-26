@@ -190,6 +190,11 @@ export async function insertWithDefaults(tableName: string, data: any) {
       }
     }
   }
+
+  // txn_uid is allocated by DB trigger — never trust client-supplied values
+  if (tableName === 'transactions') {
+    delete processedData.txn_uid;
+  }
   
   return processedData;
 }
