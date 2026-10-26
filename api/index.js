@@ -5378,6 +5378,27 @@ var purchasersService = {
   // Delete purchaser
   async deletePurchaser(id) {
     try {
+      const [existing] = await db.select({ id: purchasers.id, name: purchasers.name }).from(purchasers).where(eq8(purchasers.id, id)).limit(1);
+      if (!existing) {
+        return { success: false, message: "Purchaser not found" };
+      }
+      const [txCount] = await db.select({ n: count7() }).from(transactions).where(eq8(transactions.purchaser_id, id));
+      const [batchCount] = await db.select({ n: count7() }).from(batchInventory).where(eq8(batchInventory.purchaser_id, id));
+      const txs = Number(txCount?.n ?? 0);
+      const batches = Number(batchCount?.n ?? 0);
+      if (txs > 0 || batches > 0) {
+        const bits = [
+          txs > 0 ? `${txs} transaction(s)` : null,
+          batches > 0 ? `${batches} batch(es)` : null
+        ].filter(Boolean);
+        const err = new Error(
+          `Cannot delete "${existing.name}" \u2014 linked to ${bits.join(" and ")}. Unlink or keep as inactive instead.`
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+      await db.delete(purchasersProductJunction).where(eq8(purchasersProductJunction.purchaser_id, id));
+      await db.delete(purchaserAccountPayableJunction).where(eq8(purchaserAccountPayableJunction.purchaser_id, id));
       const result = await db.delete(purchasers).where(eq8(purchasers.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
@@ -5530,10 +5551,12 @@ var purchasersController = {
       });
     } catch (error) {
       console.error("Error deleting purchaser:", error);
-      res.status(500).json({
+      const statusCode = error && typeof error === "object" && "statusCode" in error ? Number(error.statusCode) || 500 : 500;
+      const detail = error instanceof Error ? error.message : "Unknown error";
+      res.status(statusCode).json({
         success: false,
-        message: "Failed to delete purchaser",
-        error: error instanceof Error ? error.message : "Unknown error"
+        message: statusCode === 409 ? detail : "Failed to delete purchaser",
+        error: detail
       });
     }
   }
