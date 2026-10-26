@@ -3516,9 +3516,10 @@ export const transactionsService = {
       });
 
       // Freight payer rules for dispatch + sale:
-      // - vendor paid: AP includes freight (owe vendor) + client owes same freight on AR
-      // - company paid: cash out + client owes freight on AR
+      // - vendor paid: AP includes freight cost; AR bills client (may overcharge)
+      // - company paid: cash out cost; AR bills client (may overcharge)
       // - client paid: mirror on sale as paid (AR display like Create Sale; not in remaining)
+      // Purchase freight_amount = cost; sale freight_amount = billed (default = cost).
       const purchaseFreight = toNumber(purchase.transaction.freight_amount);
       const purchaseFreightPaid = purchase.transaction.freight_paid === true;
       const purchaseFreightSource =
@@ -3535,7 +3536,14 @@ export const transactionsService = {
         saleFreightAmount = purchaseFreight;
         saleFreightPaid = true;
       } else if (billFreightToClient) {
-        saleFreightAmount = purchaseFreight;
+        const fromSale = toNumber(salePayload.transaction.freight_amount);
+        // Prefer sale payload (client bill); fall back to cost for older callers
+        saleFreightAmount = fromSale > 0 ? fromSale : purchaseFreight;
+        if (saleFreightAmount + 0.005 < purchaseFreight) {
+          throw new Error(
+            `Client-billed freight (${saleFreightAmount.toFixed(2)}) cannot be less than freight cost (${purchaseFreight.toFixed(2)})`
+          );
+        }
         saleFreightPaid = false;
       } else {
         saleFreightAmount = toNumber(salePayload.transaction.freight_amount);
@@ -3682,6 +3690,8 @@ export const transactionsService = {
         (Number(settlementFreightResult?.totalAmount) || 0);
       const freightRecovered = Number(freightRecoveredResult?.totalAmount) || 0;
       const freightPaidTotal = Math.max(0, freightPaidGross - freightRecovered);
+      // Client billed more than freight cost (Direct Delivery overcharge) → income
+      const freightBilledIncome = Math.max(0, freightRecovered - freightPaidGross);
 
       return {
         totalTransactions: totalCountResult.count,
@@ -3704,6 +3714,7 @@ export const transactionsService = {
         freightPaidGross,
         freightRecovered,
         freightPaidTotal,
+        freightBilledIncome,
       };
     } catch (error) {
       console.error('Error in getTransactionStats service:', error);
