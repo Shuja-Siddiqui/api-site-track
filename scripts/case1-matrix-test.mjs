@@ -106,18 +106,19 @@ function expectGoodsPl() {
   return (SELL - BUY) * QTY;
 }
 
-/** Happy (no return): goods + vendor freight on AP/AR. */
-function expectCase1Happy() {
+/** Happy (no return): goods + vendor freight on AP/AR. Billed may exceed cost. */
+function expectCase1Happy({ freightCost = OUT, freightBilled = OUT } = {}) {
   const goodsP = QTY * BUY;
   const goodsS = QTY * SELL;
   return {
-    ap: goodsP + OUT,
-    ar: goodsS + OUT,
+    ap: goodsP + freightCost,
+    ar: goodsS + freightBilled,
     cash: CASH0,
-    frAp: OUT,
-    frAr: OUT,
+    frAp: freightCost,
+    frAr: freightBilled,
     apActual: goodsP,
     arActual: goodsS,
+    freightIncome: Math.max(0, freightBilled - freightCost),
   };
 }
 
@@ -363,8 +364,18 @@ const RETURN_SCENARIOS = [
   },
 ];
 
+const OUT_COST_OC = 1000;
+const OUT_BILL_OC = 2000;
+
 const SCENARIOS = [
   { name: 'Happy purchase+sale (no return)', happy: true },
+  {
+    name: 'Happy freight overcharge (bill>cost)',
+    happy: true,
+    overcharge: true,
+    freightCost: OUT_COST_OC,
+    freightBilled: OUT_BILL_OC,
+  },
   ...RETURN_SCENARIOS.map((s) => ({ ...s, happy: false })),
 ];
 
@@ -411,7 +422,7 @@ async function fixtures() {
   return { vendor, product, purchaser, client, bank };
 }
 
-async function setupCase1Purchase(fx) {
+async function setupCase1Purchase(fx, { freightCost = OUT, freightBilled = OUT } = {}) {
   const { vendor, product, purchaser, client, bank } = fx;
   const goodsP = QTY * BUY;
   const goodsS = QTY * SELL;
@@ -435,10 +446,10 @@ async function setupCase1Purchase(fx) {
       stock_destination: 'client',
       account_receivable_id: client.id,
       paid_amount: '0.00',
-      freight_amount: OUT.toFixed(2),
+      freight_amount: freightCost.toFixed(2),
       freight_paid: false,
       total_amount: goodsP.toFixed(2),
-      remaining_payment: (goodsP + OUT).toFixed(2),
+      remaining_payment: (goodsP + freightCost).toFixed(2),
       description: 'Case 1 matrix purchase',
     },
     products: [
@@ -458,10 +469,10 @@ async function setupCase1Purchase(fx) {
         date: today(),
         account_receivable_id: client.id,
         paid_amount: '0.00',
-        freight_amount: '0.00',
+        freight_amount: freightBilled.toFixed(2),
         freight_paid: false,
         total_amount: goodsS.toFixed(2),
-        remaining_payment: goodsS.toFixed(2),
+        remaining_payment: (goodsS + freightBilled).toFixed(2),
         description: 'Case 1 matrix sale',
       },
       products: [
@@ -478,19 +489,21 @@ async function setupCase1Purchase(fx) {
     },
   });
 
+  const purchaseTxn =
+    purchaseRes.data?.purchase?.transaction || purchaseRes.data?.transaction;
   const saleTxn = purchaseRes.data?.sale?.transaction;
   assert(saleTxn?.id, 'sale created');
+  assert(purchaseTxn?.id, 'purchase created');
   assert(
     saleTxn.type === 'dispatch_sale',
     `sale type must be dispatch_sale (got ${saleTxn.type})`
   );
-  assert(
-    Number(saleTxn.freight_amount || 0) === OUT && saleTxn.freight_paid !== true,
-    'sale must bill unpaid freight (Case 1)'
-  );
+  near(purchaseTxn.freight_amount ?? 0, freightCost, 'purchase freight cost');
+  near(saleTxn.freight_amount ?? 0, freightBilled, 'sale freight billed');
+  assert(saleTxn.freight_paid !== true, 'sale must bill unpaid freight (Case 1)');
   // Unit-price COGS: must NOT embed outbound freight into purchase_price / PL
   const goodsPl = Number(saleTxn.profit_loss || 0);
-  const landedWrong = (SELL - (BUY + OUT / QTY)) * QTY;
+  const landedWrong = (SELL - (BUY + freightCost / QTY)) * QTY;
   near(goodsPl, expectGoodsPl(), 'dispatch goods-only PL');
   assert(
     Math.abs(goodsPl - landedWrong) > 1,
@@ -571,12 +584,14 @@ async function postReturn(fx, saleTxn, out, ret) {
 
 async function runScenario(fx, scenario) {
   const { name, happy } = scenario;
-  const saleTxn = await setupCase1Purchase(fx);
+  const freightCost = scenario.freightCost ?? OUT;
+  const freightBilled = scenario.freightBilled ?? OUT;
+  const saleTxn = await setupCase1Purchase(fx, { freightCost, freightBilled });
   near(saleTxn.profit_loss ?? 0, expectGoodsPl(), `${name}: goods PL`);
 
   let exp;
   if (happy) {
-    exp = expectCase1Happy();
+    exp = expectCase1Happy({ freightCost, freightBilled });
   } else {
     exp = expectCase1(scenario.out, scenario.ret);
     const returnRes = await postReturn(fx, saleTxn, scenario.out, scenario.ret);
@@ -618,6 +633,15 @@ async function runScenario(fx, scenario) {
   const diff = num(tbRes.data?.difference ?? tbRes.difference);
   if (Math.abs(diff) > EPS) {
     throw new Error(`${name}: TB difference ${diff.toFixed(2)} (want 0)`);
+  }
+
+  if (happy && exp.freightIncome > 0.005) {
+    const billedIncome = num(
+      tbRes.data?.credit?.freightBilledIncome ??
+        tbRes.data?.debug?.totalFreightBilledIncome ??
+        0
+    );
+    near(billedIncome, exp.freightIncome, `${name}: TB freight billed income`);
   }
 
   const apRequire = happy

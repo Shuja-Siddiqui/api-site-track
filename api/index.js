@@ -8938,7 +8938,13 @@ var transactionsService = {
         saleFreightAmount = purchaseFreight;
         saleFreightPaid = true;
       } else if (billFreightToClient) {
-        saleFreightAmount = purchaseFreight;
+        const fromSale = toNumber(salePayload.transaction.freight_amount);
+        saleFreightAmount = fromSale > 0 ? fromSale : purchaseFreight;
+        if (saleFreightAmount + 5e-3 < purchaseFreight) {
+          throw new Error(
+            `Client-billed freight (${saleFreightAmount.toFixed(2)}) cannot be less than freight cost (${purchaseFreight.toFixed(2)})`
+          );
+        }
         saleFreightPaid = false;
       } else {
         saleFreightAmount = toNumber(salePayload.transaction.freight_amount);
@@ -9039,6 +9045,7 @@ var transactionsService = {
       const freightPaidGross = (Number(freightPaidGrossResult?.totalAmount) || 0) + (Number(settlementFreightResult?.totalAmount) || 0);
       const freightRecovered = Number(freightRecoveredResult?.totalAmount) || 0;
       const freightPaidTotal = Math.max(0, freightPaidGross - freightRecovered);
+      const freightBilledIncome = Math.max(0, freightRecovered - freightPaidGross);
       return {
         totalTransactions: totalCountResult.count,
         totalAmount: totalAmountResult.totalAmount,
@@ -9058,7 +9065,8 @@ var transactionsService = {
         freightPaidCount: (freightPaidGrossResult?.count || 0) + (settlementFreightResult?.count || 0),
         freightPaidGross,
         freightRecovered,
-        freightPaidTotal
+        freightPaidTotal,
+        freightBilledIncome
       };
     } catch (error) {
       console.error("Error in getTransactionStats service:", error);
