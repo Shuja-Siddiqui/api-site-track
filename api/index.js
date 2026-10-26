@@ -34,6 +34,7 @@ __export(schema_exports, {
   batchStatusEnum: () => batchStatusEnum,
   companies: () => companies,
   constructionCategoryEnum: () => constructionCategoryEnum,
+  createPurchaserWithUserSchema: () => createPurchaserWithUserSchema,
   insertAccountPayableProductionJunctionSchema: () => insertAccountPayableProductionJunctionSchema,
   insertAccountPayableSchema: () => insertAccountPayableSchema,
   insertAccountReceivableSchema: () => insertAccountReceivableSchema,
@@ -87,7 +88,7 @@ import { pgTable, text, varchar, decimal, timestamp, pgEnum, integer, real, bool
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import { relations } from "drizzle-orm";
-var accountStatusEnum, accountTypeEnum, accountPayableStatusEnum, accountReceivableStatusEnum, purchaserStatusEnum, agencyStatusEnum, invoiceStatusEnum, constructionCategoryEnum, transactionTypeEnum, modeOfPaymentEnum, payableStatusEnum, receivableStatusEnum, userRoleEnum, userStatusEnum, stockDestinationEnum, batchLocationEnum, accounts, insertAccountSchema, users, refreshTokens, companies, insertUserSchema, insertCompanySchema, agencies, insertAgencySchema, productsInventory, insertProductSchema, accountPayables, accountPayableProductionJunction, insertAccountPayableSchema, insertAccountPayableProductionJunctionSchema, accountPayablesRelations, accountPayableProductionJunctionRelations, accountReceivables, purchasers, purchasersProductJunction, invoices, invoiceProductJunction, purchaserAccountPayableJunction, transactions, batchStatusEnum, batchInventory, batchSaleJunction, transactionProductJunction, transactionProductSaleJunction, insertAccountReceivableSchema, insertPurchaserSchema, insertPurchasersProductJunctionSchema, insertInvoiceSchema, insertInvoiceProductJunctionSchema, insertPurchaserAccountPayableJunctionSchema, insertTransactionSchemaBase, insertTransactionSchema, insertTransactionSchemaPartial, insertBatchInventorySchema, insertBatchSaleJunctionSchema, insertTransactionProductJunctionSchema, insertTransactionProductSaleJunctionSchema, agenciesRelations, accountReceivablesRelations, purchasersRelations, purchasersProductJunctionRelations, invoicesRelations, invoiceProductJunctionRelations, purchaserAccountPayableJunctionRelations, transactionsRelations, accountsRelations, productsInventoryRelationsExtended, batchInventoryRelations, batchSaleJunctionRelations, transactionProductJunctionRelations;
+var accountStatusEnum, accountTypeEnum, accountPayableStatusEnum, accountReceivableStatusEnum, purchaserStatusEnum, agencyStatusEnum, invoiceStatusEnum, constructionCategoryEnum, transactionTypeEnum, modeOfPaymentEnum, payableStatusEnum, receivableStatusEnum, userRoleEnum, userStatusEnum, stockDestinationEnum, batchLocationEnum, accounts, insertAccountSchema, users, refreshTokens, companies, insertUserSchema, insertCompanySchema, agencies, insertAgencySchema, productsInventory, insertProductSchema, accountPayables, accountPayableProductionJunction, insertAccountPayableSchema, insertAccountPayableProductionJunctionSchema, accountPayablesRelations, accountPayableProductionJunctionRelations, accountReceivables, purchasers, purchasersProductJunction, invoices, invoiceProductJunction, purchaserAccountPayableJunction, transactions, batchStatusEnum, batchInventory, batchSaleJunction, transactionProductJunction, transactionProductSaleJunction, insertAccountReceivableSchema, insertPurchaserSchema, createPurchaserWithUserSchema, insertPurchasersProductJunctionSchema, insertInvoiceSchema, insertInvoiceProductJunctionSchema, insertPurchaserAccountPayableJunctionSchema, insertTransactionSchemaBase, insertTransactionSchema, insertTransactionSchemaPartial, insertBatchInventorySchema, insertBatchSaleJunctionSchema, insertTransactionProductJunctionSchema, insertTransactionProductSaleJunctionSchema, agenciesRelations, accountReceivablesRelations, purchasersRelations, purchasersProductJunctionRelations, invoicesRelations, invoiceProductJunctionRelations, purchaserAccountPayableJunctionRelations, transactionsRelations, accountsRelations, productsInventoryRelationsExtended, batchInventoryRelations, batchSaleJunctionRelations, transactionProductJunctionRelations;
 var init_schema = __esm({
   "src/shared/schema.ts"() {
     "use strict";
@@ -175,6 +176,8 @@ var init_schema = __esm({
       password: text("password").notNull(),
       role: userRoleEnum("role").default("accountant").notNull(),
       status: userStatusEnum("status").default("active").notNull(),
+      /** Optional 1:1 link when role=purchaser (FK enforced in DB) */
+      purchaser_id: varchar("purchaser_id").unique(),
       created_at: timestamp("created_at").defaultNow().notNull(),
       updated_at: timestamp("updated_at").defaultNow().notNull()
     });
@@ -208,7 +211,8 @@ var init_schema = __esm({
       phone: z.string().max(30, "Phone number must be 30 characters or less").optional().or(z.literal("")),
       password: z.string().min(8, "Password must be at least 8 characters"),
       role: z.enum(["admin", "seller", "purchaser", "accountant"]).default("accountant"),
-      status: z.enum(["active", "inactive"]).default("active")
+      status: z.enum(["active", "inactive"]).default("active"),
+      purchaser_id: z.string().uuid("Invalid purchaser").optional().nullable().or(z.literal(""))
     });
     insertCompanySchema = createInsertSchema(companies).omit({
       id: true,
@@ -543,6 +547,9 @@ var init_schema = __esm({
       cnic: z.string().max(25, "CNIC must be 25 characters or less").optional(),
       city: z.string().max(100, "City must be 100 characters or less").optional(),
       status: z.enum(["active", "inactive"]).default("active")
+    });
+    createPurchaserWithUserSchema = insertPurchaserSchema.extend({
+      email: z.string().email("Invalid email format").max(255, "Email must be 255 characters or less").optional().or(z.literal(""))
     });
     insertPurchasersProductJunctionSchema = createInsertSchema(purchasersProductJunction).omit({
       id: true,
@@ -5290,6 +5297,19 @@ import { Router as Router7 } from "express";
 init_schema();
 init_db();
 import { eq as eq8, desc as desc8, sql as sql9, count as count7, or as or8, like as like5 } from "drizzle-orm";
+import { randomBytes } from "crypto";
+
+// src/utils/password.ts
+import bcrypt from "bcryptjs";
+var SALT_ROUNDS = 10;
+async function hashPassword(password) {
+  return bcrypt.hash(password, SALT_ROUNDS);
+}
+async function comparePassword(password, hash) {
+  return bcrypt.compare(password, hash);
+}
+
+// src/services/purchasersService.ts
 var purchaserWithCompanySelect = {
   id: purchasers.id,
   name: purchasers.name,
@@ -5366,12 +5386,36 @@ var purchasersService = {
       throw error;
     }
   },
-  // Create new purchaser
-  async createPurchaser(purchaserData) {
+  // Create new purchaser; optionally create linked login user (role=purchaser)
+  async createPurchaser(purchaserData, options) {
     try {
-      const processedPurchaser = await insertWithDefaults("purchasers", purchaserData);
-      const [newPurchaser] = await db.insert(purchasers).values(processedPurchaser).returning();
-      return newPurchaser;
+      const email = (options?.email || "").trim();
+      return await db.transaction(async (tx) => {
+        const processedPurchaser = await insertWithDefaults("purchasers", purchaserData);
+        const [newPurchaser] = await tx.insert(purchasers).values(processedPurchaser).returning();
+        if (!email) {
+          return { purchaser: newPurchaser, userCreated: false };
+        }
+        const [existingUser] = await tx.select({ id: users.id }).from(users).where(eq8(users.email, email)).limit(1);
+        if (existingUser) {
+          const err = new Error("A user with this email already exists");
+          err.statusCode = 409;
+          err.code = "EMAIL_EXISTS";
+          throw err;
+        }
+        const tempPassword = randomBytes(24).toString("base64url");
+        const hashedPassword = await hashPassword(tempPassword);
+        await tx.insert(users).values({
+          name: newPurchaser.name,
+          email,
+          phone: newPurchaser.number || null,
+          password: hashedPassword,
+          role: "purchaser",
+          status: newPurchaser.status === "inactive" ? "inactive" : "active",
+          purchaser_id: newPurchaser.id
+        });
+        return { purchaser: newPurchaser, userCreated: true };
+      });
     } catch (error) {
       console.error("Error in createPurchaser service:", error);
       throw error;
@@ -5412,11 +5456,16 @@ var purchasersService = {
       }
       await db.delete(purchasersProductJunction).where(eq8(purchasersProductJunction.purchaser_id, id));
       await db.delete(purchaserAccountPayableJunction).where(eq8(purchaserAccountPayableJunction.purchaser_id, id));
+      const linkedUsers = await db.select({ id: users.id }).from(users).where(eq8(users.purchaser_id, id));
+      if (linkedUsers.length > 0) {
+        await db.delete(users).where(eq8(users.purchaser_id, id));
+      }
       const result = await db.delete(purchasers).where(eq8(purchasers.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
+      const removedLogins = linkedUsers.length;
       return {
         success: deleted,
-        message: deleted ? "Purchaser deleted successfully" : "Purchaser not found"
+        message: deleted ? removedLogins > 0 ? "Purchaser and linked login user deleted successfully" : "Purchaser deleted successfully" : "Purchaser not found"
       };
     } catch (error) {
       console.error("Error in deletePurchaser service:", error);
@@ -5488,15 +5537,17 @@ var purchasersController = {
       });
     }
   },
-  // Create new purchaser
+  // Create new purchaser (optional email → linked purchaser-role user)
   async createPurchaser(req, res) {
     try {
-      const validatedData = insertPurchaserSchema.parse(req.body);
-      const purchaser = await purchasersService.createPurchaser(validatedData);
+      const validatedData = createPurchaserWithUserSchema.parse(req.body);
+      const { email, ...purchaserFields } = validatedData;
+      const result = await purchasersService.createPurchaser(purchaserFields, { email });
       res.status(201).json({
         success: true,
-        message: "Purchaser created successfully",
-        data: purchaser
+        message: result.userCreated ? "Purchaser created. Login user created \u2014 set password in User Management." : "Purchaser created successfully",
+        data: result.purchaser,
+        userCreated: result.userCreated
       });
     } catch (error) {
       console.error("Error creating purchaser:", error);
@@ -5505,6 +5556,13 @@ var purchasersController = {
           success: false,
           message: "Validation error",
           errors: error.errors
+        });
+      }
+      const statusCode = typeof error === "object" && error && "statusCode" in error ? Number(error.statusCode) || 500 : 500;
+      if (statusCode === 409) {
+        return res.status(409).json({
+          success: false,
+          message: error instanceof Error ? error.message : "Conflict"
         });
       }
       res.status(500).json({
@@ -10840,18 +10898,6 @@ import { Router as Router13 } from "express";
 init_db();
 init_schema();
 import { eq as eq13, and as and12, gte as gte3 } from "drizzle-orm";
-
-// src/utils/password.ts
-import bcrypt from "bcryptjs";
-var SALT_ROUNDS = 10;
-async function hashPassword(password) {
-  return bcrypt.hash(password, SALT_ROUNDS);
-}
-async function comparePassword(password, hash) {
-  return bcrypt.compare(password, hash);
-}
-
-// src/services/authService.ts
 var authService = {
   // Login with email or phone
   async login(identifier, password) {
@@ -11198,13 +11244,15 @@ var usersService = {
   async createUser(userData) {
     try {
       const hashedPassword = await hashPassword(userData.password);
+      const purchaserId = userData.purchaser_id && String(userData.purchaser_id).trim() !== "" ? String(userData.purchaser_id) : null;
       const userToInsert = {
         name: userData.name,
         email: userData.email,
         phone: userData.phone || null,
         password: hashedPassword,
         role: userData.role || "accountant",
-        status: userData.status || "active"
+        status: userData.status || "active",
+        purchaser_id: purchaserId
       };
       const [newUser] = await db.insert(users).values(userToInsert).returning();
       const { password: _, ...userWithoutPassword } = newUser;

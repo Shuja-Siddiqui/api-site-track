@@ -107,6 +107,10 @@ export const usersService = {
       const hashedPassword = await hashPassword(userData.password);
       
       // Prepare user data with defaults
+      const purchaserId =
+        userData.purchaser_id && String(userData.purchaser_id).trim() !== ''
+          ? String(userData.purchaser_id)
+          : null;
       const userToInsert = {
         name: userData.name,
         email: userData.email,
@@ -114,6 +118,7 @@ export const usersService = {
         password: hashedPassword,
         role: userData.role || 'accountant',
         status: userData.status || 'active',
+        purchaser_id: purchaserId,
       };
 
       const [newUser] = await db

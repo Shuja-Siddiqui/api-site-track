@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { purchasersService } from '../services/purchasersService';
-import { insertPurchaserSchema } from '../shared/schema';
+import { insertPurchaserSchema, createPurchaserWithUserSchema } from '../shared/schema';
 import { z } from 'zod';
 
 export const purchasersController = {
@@ -68,20 +68,24 @@ export const purchasersController = {
     }
   },
 
-  // Create new purchaser
+  // Create new purchaser (optional email → linked purchaser-role user)
   async createPurchaser(req: Request, res: Response) {
     try {
-      const validatedData = insertPurchaserSchema.parse(req.body);
-      const purchaser = await purchasersService.createPurchaser(validatedData);
-      
+      const validatedData = createPurchaserWithUserSchema.parse(req.body);
+      const { email, ...purchaserFields } = validatedData;
+      const result = await purchasersService.createPurchaser(purchaserFields, { email });
+
       res.status(201).json({
         success: true,
-        message: 'Purchaser created successfully',
-        data: purchaser
+        message: result.userCreated
+          ? 'Purchaser created. Login user created — set password in User Management.'
+          : 'Purchaser created successfully',
+        data: result.purchaser,
+        userCreated: result.userCreated,
       });
     } catch (error) {
       console.error('Error creating purchaser:', error);
-      
+
       if (error instanceof z.ZodError) {
         return res.status(400).json({
           success: false,
@@ -89,7 +93,18 @@ export const purchasersController = {
           errors: error.errors
         });
       }
-      
+
+      const statusCode =
+        typeof error === 'object' && error && 'statusCode' in error
+          ? Number((error as { statusCode?: number }).statusCode) || 500
+          : 500;
+      if (statusCode === 409) {
+        return res.status(409).json({
+          success: false,
+          message: error instanceof Error ? error.message : 'Conflict',
+        });
+      }
+
       res.status(500).json({
         success: false,
         message: 'Failed to create purchaser',

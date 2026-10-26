@@ -5,11 +5,14 @@ import {
   purchaserAccountPayableJunction,
   transactions,
   batchInventory,
+  users,
   type Purchaser,
   type InsertPurchaser,
 } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
 import { eq, desc, sql, count, or, like } from 'drizzle-orm';
+import { randomBytes } from 'crypto';
+import { hashPassword } from '../utils/password';
 
 export type PurchaserWithCompany = Purchaser & {
   company_id?: string | null;
@@ -129,15 +132,55 @@ export const purchasersService = {
     }
   },
 
-  // Create new purchaser
-  async createPurchaser(purchaserData: InsertPurchaser): Promise<Purchaser> {
+  // Create new purchaser; optionally create linked login user (role=purchaser)
+  async createPurchaser(
+    purchaserData: InsertPurchaser,
+    options?: { email?: string | null }
+  ): Promise<{ purchaser: Purchaser; userCreated: boolean }> {
     try {
-      const processedPurchaser = await insertWithDefaults('purchasers', purchaserData);
-      const [newPurchaser] = await db
-        .insert(purchasers)
-        .values(processedPurchaser)
-        .returning();
-      return newPurchaser;
+      const email = (options?.email || '').trim();
+
+      return await db.transaction(async (tx) => {
+        const processedPurchaser = await insertWithDefaults('purchasers', purchaserData);
+        const [newPurchaser] = await tx
+          .insert(purchasers)
+          .values(processedPurchaser)
+          .returning();
+
+        if (!email) {
+          return { purchaser: newPurchaser, userCreated: false };
+        }
+
+        const [existingUser] = await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.email, email))
+          .limit(1);
+        if (existingUser) {
+          const err = new Error('A user with this email already exists') as Error & {
+            statusCode?: number;
+            code?: string;
+          };
+          err.statusCode = 409;
+          err.code = 'EMAIL_EXISTS';
+          throw err;
+        }
+
+        const tempPassword = randomBytes(24).toString('base64url');
+        const hashedPassword = await hashPassword(tempPassword);
+
+        await tx.insert(users).values({
+          name: newPurchaser.name,
+          email,
+          phone: newPurchaser.number || null,
+          password: hashedPassword,
+          role: 'purchaser',
+          status: newPurchaser.status === 'inactive' ? 'inactive' : 'active',
+          purchaser_id: newPurchaser.id,
+        });
+
+        return { purchaser: newPurchaser, userCreated: true };
+      });
     } catch (error) {
       console.error('Error in createPurchaser service:', error);
       throw error;
@@ -202,14 +245,28 @@ export const purchasersService = {
       await db
         .delete(purchaserAccountPayableJunction)
         .where(eq(purchaserAccountPayableJunction.purchaser_id, id));
+
+      // Remove linked login user (create-together → delete-together)
+      const linkedUsers = await db
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.purchaser_id, id));
+      if (linkedUsers.length > 0) {
+        await db.delete(users).where(eq(users.purchaser_id, id));
+      }
       // companies.purchaser_id is ON DELETE SET NULL
 
       const result = await db.delete(purchasers).where(eq(purchasers.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
+      const removedLogins = linkedUsers.length;
 
       return {
         success: deleted,
-        message: deleted ? 'Purchaser deleted successfully' : 'Purchaser not found',
+        message: deleted
+          ? removedLogins > 0
+            ? 'Purchaser and linked login user deleted successfully'
+            : 'Purchaser deleted successfully'
+          : 'Purchaser not found',
       };
     } catch (error) {
       console.error('Error in deletePurchaser service:', error);
