@@ -1,4 +1,13 @@
-import { purchasers, companies, type Purchaser, type InsertPurchaser } from '../shared/schema';
+import {
+  purchasers,
+  companies,
+  purchasersProductJunction,
+  purchaserAccountPayableJunction,
+  transactions,
+  batchInventory,
+  type Purchaser,
+  type InsertPurchaser,
+} from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
 import { eq, desc, sql, count, or, like } from 'drizzle-orm';
 
@@ -154,12 +163,53 @@ export const purchasersService = {
   // Delete purchaser
   async deletePurchaser(id: string): Promise<{ success: boolean; message: string }> {
     try {
+      const [existing] = await db
+        .select({ id: purchasers.id, name: purchasers.name })
+        .from(purchasers)
+        .where(eq(purchasers.id, id))
+        .limit(1);
+      if (!existing) {
+        return { success: false, message: 'Purchaser not found' };
+      }
+
+      // History rows block hard delete (FK NO ACTION)
+      const [txCount] = await db
+        .select({ n: count() })
+        .from(transactions)
+        .where(eq(transactions.purchaser_id, id));
+      const [batchCount] = await db
+        .select({ n: count() })
+        .from(batchInventory)
+        .where(eq(batchInventory.purchaser_id, id));
+      const txs = Number(txCount?.n ?? 0);
+      const batches = Number(batchCount?.n ?? 0);
+      if (txs > 0 || batches > 0) {
+        const bits = [
+          txs > 0 ? `${txs} transaction(s)` : null,
+          batches > 0 ? `${batches} batch(es)` : null,
+        ].filter(Boolean);
+        const err = new Error(
+          `Cannot delete "${existing.name}" — linked to ${bits.join(' and ')}. Unlink or keep as inactive instead.`
+        );
+        (err as Error & { statusCode?: number }).statusCode = 409;
+        throw err;
+      }
+
+      // Link tables only — safe to clear so the purchaser row can be removed
+      await db
+        .delete(purchasersProductJunction)
+        .where(eq(purchasersProductJunction.purchaser_id, id));
+      await db
+        .delete(purchaserAccountPayableJunction)
+        .where(eq(purchaserAccountPayableJunction.purchaser_id, id));
+      // companies.purchaser_id is ON DELETE SET NULL
+
       const result = await db.delete(purchasers).where(eq(purchasers.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
-      
+
       return {
         success: deleted,
-        message: deleted ? 'Purchaser deleted successfully' : 'Purchaser not found'
+        message: deleted ? 'Purchaser deleted successfully' : 'Purchaser not found',
       };
     } catch (error) {
       console.error('Error in deletePurchaser service:', error);

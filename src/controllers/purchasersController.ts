@@ -155,10 +155,15 @@ export const purchasersController = {
       });
     } catch (error) {
       console.error('Error deleting purchaser:', error);
-      res.status(500).json({
+      const statusCode =
+        error && typeof error === 'object' && 'statusCode' in error
+          ? Number((error as { statusCode?: number }).statusCode) || 500
+          : 500;
+      const detail = error instanceof Error ? error.message : 'Unknown error';
+      res.status(statusCode).json({
         success: false,
-        message: 'Failed to delete purchaser',
-        error: error instanceof Error ? error.message : 'Unknown error'
+        message: statusCode === 409 ? detail : 'Failed to delete purchaser',
+        error: detail,
       });
     }
   }
