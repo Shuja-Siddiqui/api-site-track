@@ -1,0 +1,120 @@
+{
+  "stamped": "2026-10-27T06-53-53",
+  "uniqueIndexes": [
+    {
+      "indexname": "companies_purchaser_id_unique",
+      "indexdef": "CREATE UNIQUE INDEX companies_purchaser_id_unique ON public.companies USING btree (purchaser_id) WHERE (purchaser_id IS NOT NULL)"
+    }
+  ],
+  "constraints": [
+    {
+      "conname": "companies_pkey",
+      "contype": "p",
+      "def": "PRIMARY KEY (id)"
+    },
+    {
+      "conname": "companies_purchaser_id_fkey",
+      "contype": "f",
+      "def": "FOREIGN KEY (purchaser_id) REFERENCES purchasers(id) ON DELETE SET NULL"
+    }
+  ],
+  "companies": [
+    {
+      "id": "6fa126ee-eba1-4829-8b20-d408b3aee48d",
+      "company_name": "Adil Steel",
+      "company_address": "Godown: Dera Chahal Opposite Elite Police Academy Bedian Road Lahore,",
+      "city": "Lahore",
+      "tax_number": "7QBJV0H",
+      "created_at": "2026-01-05T09:48:42.717Z",
+      "updated_at": "2026-10-26T09:28:38.269Z",
+      "letterhead_key": "adil-steel",
+      "purchaser_id": "f4d8581b-fc24-41f3-8779-d4bb50cfe97c"
+    },
+    {
+      "id": "87d8611c-0fca-473d-9266-355c4828c2b0",
+      "company_name": "Hafiz Daniyal Building Material",
+      "company_address": "M-16 First Floor 11-12 K1 Commercial Zone Valencia Town Lahore",
+      "city": "Lahore",
+      "tax_number": "USUQPU0",
+      "created_at": "2026-01-05T09:48:43.424Z",
+      "updated_at": "2026-10-26T10:17:32.649Z",
+      "letterhead_key": "hafiz-daniyal",
+      "purchaser_id": "b5181618-4f2f-47b1-ab22-f65438202dd2"
+    },
+    {
+      "id": "9940728c-01d8-4f4f-80f4-ebd2872986ab",
+      "company_name": "Maqbool Building Material",
+      "company_address": "4th Floor Plaza No 1/ 1CCA Commercial, Near Jalal Sons Phase 5 DHA, Lahore, 54600, Pakistan",
+      "city": null,
+      "tax_number": "XIG6B86",
+      "created_at": "2026-01-05T09:48:43.083Z",
+      "updated_at": "2026-10-26T10:11:07.594Z",
+      "letterhead_key": "maqbool",
+      "purchaser_id": "90371db6-4ca1-4fed-8f4b-161668201506"
+    },
+    {
+      "id": "03515e00-583a-4773-84f4-f95d766efd32",
+      "company_name": "ProGuard",
+      "company_address": "Office 4th Floor, Plaza 1/1-CCA Commercial, Phase 5 DHA, Lahore, Pakistan",
+      "city": null,
+      "tax_number": null,
+      "created_at": "2026-10-27T01:34:37.301Z",
+      "updated_at": "2026-10-27T01:34:37.301Z",
+      "letterhead_key": "proguard",
+      "purchaser_id": null
+    },
+    {
+      "id": "c35d22cf-97ea-404b-9703-443b576a33bc",
+      "company_name": "Syed Sanitary",
+      "company_address": "Ahmed Arcade, 1st Floor, Ferozpur Rd, Muslim Town Lahore, 54600, Pakistan",
+      "city": null,
+      "tax_number": "DYSWNN6",
+      "created_at": "2026-01-05T09:48:43.779Z",
+      "updated_at": "2026-10-26T10:34:57.830Z",
+      "letterhead_key": "maknisa",
+      "purchaser_id": "d49680db-38a2-44a0-938b-479f3eb031c1"
+    }
+  ],
+  "purchasers": [
+    {
+      "id": "90371db6-4ca1-4fed-8f4b-161668201506",
+      "name": "Haji Ahmed ",
+      "number": "03034046948",
+      "cnic": "3840472471667",
+      "city": "Lahore",
+      "status": "active",
+      "created_at": "2026-10-26T09:26:10.701Z",
+      "updated_at": "2026-10-26T09:26:10.701Z"
+    },
+    {
+      "id": "f4d8581b-fc24-41f3-8779-d4bb50cfe97c",
+      "name": "Jamil Siddiqui / Asif Noor",
+      "number": "03334889944",
+      "cnic": "",
+      "city": "Lahore",
+      "status": "active",
+      "created_at": "2026-10-26T09:22:34.356Z",
+      "updated_at": "2026-10-26T09:22:34.356Z"
+    },
+    {
+      "id": "d49680db-38a2-44a0-938b-479f3eb031c1",
+      "name": "Noman Shams",
+      "number": "03332257738",
+      "cnic": "4210175178865",
+      "city": "Lahore",
+      "status": "active",
+      "created_at": "2026-10-26T10:34:29.824Z",
+      "updated_at": "2026-10-26T10:34:29.824Z"
+    },
+    {
+      "id": "b5181618-4f2f-47b1-ab22-f65438202dd2",
+      "name": "Waqas Ali",
+      "number": "03094656756",
+      "cnic": "3530179554189",
+      "city": "Lahore",
+      "status": "active",
+      "created_at": "2026-10-26T10:17:07.059Z",
+      "updated_at": "2026-10-26T10:17:07.059Z"
+    }
+  ]
+}

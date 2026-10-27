@@ -17,6 +17,8 @@ import { hashPassword } from '../utils/password';
 export type PurchaserWithCompany = Purchaser & {
   company_id?: string | null;
   company_name?: string | null;
+  company_ids?: string[];
+  company_names?: string[];
 };
 
 const purchaserWithCompanySelect = {
@@ -31,6 +33,34 @@ const purchaserWithCompanySelect = {
   company_id: companies.id,
   company_name: companies.company_name,
 };
+
+/** Collapse join rows so one purchaser with many companies becomes one object. */
+function aggregatePurchaserCompanies(
+  rows: Array<Purchaser & { company_id?: string | null; company_name?: string | null }>
+): PurchaserWithCompany[] {
+  const byId = new Map<string, PurchaserWithCompany>();
+  for (const row of rows) {
+    const existing = byId.get(row.id);
+    if (!existing) {
+      const companyIds = row.company_id ? [row.company_id] : [];
+      const companyNames = row.company_name ? [row.company_name] : [];
+      byId.set(row.id, {
+        ...row,
+        company_ids: companyIds,
+        company_names: companyNames,
+        company_id: companyIds[0] ?? null,
+        company_name: companyNames.join(', ') || null,
+      });
+      continue;
+    }
+    if (row.company_id && !existing.company_ids!.includes(row.company_id)) {
+      existing.company_ids!.push(row.company_id);
+      if (row.company_name) existing.company_names!.push(row.company_name);
+      existing.company_name = existing.company_names!.join(', ') || null;
+    }
+  }
+  return Array.from(byId.values());
+}
 
 export const purchasersService = {
   // Get all purchasers with filtering and pagination
@@ -76,7 +106,7 @@ export const purchasersService = {
       }
 
       const purchasersList = await query;
-      return purchasersList;
+      return aggregatePurchaserCompanies(purchasersList);
     } catch (error) {
       console.error('Error in getAllPurchasers service:', error);
       throw error;
@@ -86,11 +116,12 @@ export const purchasersService = {
   // Get purchaser by ID
   async getPurchaserById(id: string): Promise<PurchaserWithCompany | null> {
     try {
-      const [purchaser] = await db
+      const rows = await db
         .select(purchaserWithCompanySelect)
         .from(purchasers)
         .leftJoin(companies, eq(companies.purchaser_id, purchasers.id))
         .where(eq(purchasers.id, id));
+      const [purchaser] = aggregatePurchaserCompanies(rows);
       return purchaser || null;
     } catch (error) {
       console.error('Error in getPurchaserById service:', error);

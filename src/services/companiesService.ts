@@ -6,7 +6,7 @@ import {
   type InsertCompany,
 } from '../shared/schema';
 import { db } from '../db';
-import { eq, and, ne, or, like, desc, count, sql, isNotNull } from 'drizzle-orm';
+import { eq, or, like, desc, count, sql, isNotNull } from 'drizzle-orm';
 
 function normalizeCompanyPayload(data: Partial<InsertCompany>) {
   const normalized: Record<string, unknown> = { ...data };
@@ -80,6 +80,19 @@ export const companiesService = {
     }
   },
 
+  async getCompaniesByPurchaserId(purchaserId: string): Promise<Company[]> {
+    try {
+      return await db
+        .select()
+        .from(companies)
+        .where(eq(companies.purchaser_id, purchaserId))
+        .orderBy(companies.company_name);
+    } catch (error) {
+      console.error('Error in getCompaniesByPurchaserId service:', error);
+      throw error;
+    }
+  },
+
   async getCompanyStats() {
     try {
       const [totalCompanies] = await db.select({ count: count() }).from(companies);
@@ -109,7 +122,7 @@ export const companiesService = {
     }
   },
 
-  async assertPurchaserAvailable(purchaserId: string | null | undefined, excludeCompanyId?: string) {
+  async assertPurchaserExists(purchaserId: string | null | undefined) {
     if (!purchaserId) return;
 
     const [purchaser] = await db
@@ -120,28 +133,12 @@ export const companiesService = {
     if (!purchaser) {
       throw new Error('Purchaser not found');
     }
-
-    const conditions = [eq(companies.purchaser_id, purchaserId)];
-    if (excludeCompanyId) {
-      conditions.push(ne(companies.id, excludeCompanyId));
-    }
-
-    const [existing] = await db
-      .select({ id: companies.id, company_name: companies.company_name })
-      .from(companies)
-      .where(and(...conditions));
-
-    if (existing) {
-      throw new Error(
-        `Purchaser is already linked to company "${existing.company_name}". Each purchaser can only belong to one company.`
-      );
-    }
   },
 
   async createCompany(companyData: InsertCompany): Promise<Company> {
     try {
       const processed = normalizeCompanyPayload(companyData) as InsertCompany;
-      await this.assertPurchaserAvailable(processed.purchaser_id);
+      await this.assertPurchaserExists(processed.purchaser_id);
 
       const [newCompany] = await db
         .insert(companies)
@@ -159,7 +156,7 @@ export const companiesService = {
       const processed = normalizeCompanyPayload(companyData) as Partial<InsertCompany>;
 
       if ('purchaser_id' in processed) {
-        await this.assertPurchaserAvailable(processed.purchaser_id, id);
+        await this.assertPurchaserExists(processed.purchaser_id);
       }
 
       const [updatedCompany] = await db

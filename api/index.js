@@ -196,8 +196,8 @@ var init_schema = __esm({
       tax_number: varchar("tax_number", { length: 50 }),
       /** Optional folder key under /images/{letterhead_key}/ for print letterheads */
       letterhead_key: varchar("letterhead_key", { length: 100 }),
-      /** Strict 1:1 with purchasers — unique when set */
-      purchaser_id: varchar("purchaser_id").unique(),
+      /** Optional link: many companies may share one purchaser; each company has at most one */
+      purchaser_id: varchar("purchaser_id"),
       created_at: timestamp("created_at").defaultNow().notNull(),
       updated_at: timestamp("updated_at").defaultNow().notNull()
     });
@@ -5322,6 +5322,30 @@ var purchaserWithCompanySelect = {
   company_id: companies.id,
   company_name: companies.company_name
 };
+function aggregatePurchaserCompanies(rows) {
+  const byId = /* @__PURE__ */ new Map();
+  for (const row of rows) {
+    const existing = byId.get(row.id);
+    if (!existing) {
+      const companyIds = row.company_id ? [row.company_id] : [];
+      const companyNames = row.company_name ? [row.company_name] : [];
+      byId.set(row.id, {
+        ...row,
+        company_ids: companyIds,
+        company_names: companyNames,
+        company_id: companyIds[0] ?? null,
+        company_name: companyNames.join(", ") || null
+      });
+      continue;
+    }
+    if (row.company_id && !existing.company_ids.includes(row.company_id)) {
+      existing.company_ids.push(row.company_id);
+      if (row.company_name) existing.company_names.push(row.company_name);
+      existing.company_name = existing.company_names.join(", ") || null;
+    }
+  }
+  return Array.from(byId.values());
+}
 var purchasersService = {
   // Get all purchasers with filtering and pagination
   async getAllPurchasers(filters) {
@@ -5348,7 +5372,7 @@ var purchasersService = {
         query = query.limit(filters.limit).offset(offset);
       }
       const purchasersList = await query;
-      return purchasersList;
+      return aggregatePurchaserCompanies(purchasersList);
     } catch (error) {
       console.error("Error in getAllPurchasers service:", error);
       throw error;
@@ -5357,7 +5381,8 @@ var purchasersService = {
   // Get purchaser by ID
   async getPurchaserById(id) {
     try {
-      const [purchaser] = await db.select(purchaserWithCompanySelect).from(purchasers).leftJoin(companies, eq8(companies.purchaser_id, purchasers.id)).where(eq8(purchasers.id, id));
+      const rows = await db.select(purchaserWithCompanySelect).from(purchasers).leftJoin(companies, eq8(companies.purchaser_id, purchasers.id)).where(eq8(purchasers.id, id));
+      const [purchaser] = aggregatePurchaserCompanies(rows);
       return purchaser || null;
     } catch (error) {
       console.error("Error in getPurchaserById service:", error);
@@ -11506,7 +11531,7 @@ import { Router as Router15 } from "express";
 // src/services/companiesService.ts
 init_schema();
 init_db();
-import { eq as eq15, and as and14, ne, or as or15, like as like9, desc as desc14, count as count13, sql as sql15, isNotNull as isNotNull2 } from "drizzle-orm";
+import { eq as eq15, or as or15, like as like9, desc as desc14, count as count13, sql as sql15, isNotNull as isNotNull2 } from "drizzle-orm";
 function normalizeCompanyPayload(data) {
   const normalized = { ...data };
   for (const key of ["company_address", "city", "tax_number", "letterhead_key", "purchaser_id"]) {
@@ -11560,6 +11585,14 @@ var companiesService = {
       throw error;
     }
   },
+  async getCompaniesByPurchaserId(purchaserId) {
+    try {
+      return await db.select().from(companies).where(eq15(companies.purchaser_id, purchaserId)).orderBy(companies.company_name);
+    } catch (error) {
+      console.error("Error in getCompaniesByPurchaserId service:", error);
+      throw error;
+    }
+  },
   async getCompanyStats() {
     try {
       const [totalCompanies] = await db.select({ count: count13() }).from(companies);
@@ -11578,27 +11611,17 @@ var companiesService = {
       throw error;
     }
   },
-  async assertPurchaserAvailable(purchaserId, excludeCompanyId) {
+  async assertPurchaserExists(purchaserId) {
     if (!purchaserId) return;
     const [purchaser] = await db.select({ id: purchasers.id }).from(purchasers).where(eq15(purchasers.id, purchaserId));
     if (!purchaser) {
       throw new Error("Purchaser not found");
     }
-    const conditions = [eq15(companies.purchaser_id, purchaserId)];
-    if (excludeCompanyId) {
-      conditions.push(ne(companies.id, excludeCompanyId));
-    }
-    const [existing] = await db.select({ id: companies.id, company_name: companies.company_name }).from(companies).where(and14(...conditions));
-    if (existing) {
-      throw new Error(
-        `Purchaser is already linked to company "${existing.company_name}". Each purchaser can only belong to one company.`
-      );
-    }
   },
   async createCompany(companyData) {
     try {
       const processed = normalizeCompanyPayload(companyData);
-      await this.assertPurchaserAvailable(processed.purchaser_id);
+      await this.assertPurchaserExists(processed.purchaser_id);
       const [newCompany] = await db.insert(companies).values(processed).returning();
       return newCompany;
     } catch (error) {
@@ -11610,7 +11633,7 @@ var companiesService = {
     try {
       const processed = normalizeCompanyPayload(companyData);
       if ("purchaser_id" in processed) {
-        await this.assertPurchaserAvailable(processed.purchaser_id, id);
+        await this.assertPurchaserExists(processed.purchaser_id);
       }
       const [updatedCompany] = await db.update(companies).set({ ...processed, updated_at: /* @__PURE__ */ new Date() }).where(eq15(companies.id, id)).returning();
       if (!updatedCompany) return null;
