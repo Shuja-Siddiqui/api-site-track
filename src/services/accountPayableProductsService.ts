@@ -67,6 +67,8 @@ export const accountPayableProductsService = {
           unit: productsInventory.unit,
           current_price: productsInventory.current_price,
           construction_category: productsInventory.construction_category,
+          company_id: productsInventory.company_id,
+          company_name: productsInventory.company_name,
           created_at: productsInventory.created_at,
           updated_at: productsInventory.updated_at,
           junction_id: accountPayableProductionJunction.id,
