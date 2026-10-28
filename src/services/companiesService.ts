@@ -6,7 +6,7 @@ import {
   type InsertCompany,
 } from '../shared/schema';
 import { db } from '../db';
-import { eq, or, like, desc, count, sql, isNotNull } from 'drizzle-orm';
+import { eq, or, and, ilike, desc, count, sql, isNotNull } from 'drizzle-orm';
 
 function normalizeCompanyPayload(data: Partial<InsertCompany>) {
   const normalized: Record<string, unknown> = { ...data };
@@ -28,18 +28,24 @@ export const companiesService = {
     try {
       let query = db.select().from(companies).orderBy(companies.company_name).$dynamic();
 
-      if (filters?.search) {
-        query = query.where(
+      const conditions = [];
+      if (filters?.search?.trim()) {
+        const pattern = `%${filters.search.trim()}%`;
+        conditions.push(
           or(
-            like(companies.company_name, `%${filters.search}%`),
-            like(companies.city, `%${filters.search}%`),
-            like(companies.tax_number, `%${filters.search}%`)
+            ilike(companies.company_name, pattern),
+            ilike(companies.city, pattern),
+            ilike(companies.tax_number, pattern)
           )
         );
       }
-
       if (filters?.city) {
-        query = query.where(eq(companies.city, filters.city));
+        conditions.push(eq(companies.city, filters.city));
+      }
+      if (conditions.length === 1) {
+        query = query.where(conditions[0]!);
+      } else if (conditions.length > 1) {
+        query = query.where(and(...conditions));
       }
 
       if (filters?.page && filters?.limit) {

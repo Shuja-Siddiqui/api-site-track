@@ -11533,7 +11533,7 @@ import { Router as Router15 } from "express";
 // src/services/companiesService.ts
 init_schema();
 init_db();
-import { eq as eq15, or as or15, like as like9, desc as desc14, count as count13, sql as sql15, isNotNull as isNotNull2 } from "drizzle-orm";
+import { eq as eq15, or as or15, and as and14, ilike as ilike2, desc as desc14, count as count13, sql as sql15, isNotNull as isNotNull2 } from "drizzle-orm";
 function normalizeCompanyPayload(data) {
   const normalized = { ...data };
   for (const key of ["company_address", "city", "tax_number", "letterhead_key", "purchaser_id"]) {
@@ -11547,17 +11547,24 @@ var companiesService = {
   async getAllCompanies(filters) {
     try {
       let query = db.select().from(companies).orderBy(companies.company_name).$dynamic();
-      if (filters?.search) {
-        query = query.where(
+      const conditions = [];
+      if (filters?.search?.trim()) {
+        const pattern = `%${filters.search.trim()}%`;
+        conditions.push(
           or15(
-            like9(companies.company_name, `%${filters.search}%`),
-            like9(companies.city, `%${filters.search}%`),
-            like9(companies.tax_number, `%${filters.search}%`)
+            ilike2(companies.company_name, pattern),
+            ilike2(companies.city, pattern),
+            ilike2(companies.tax_number, pattern)
           )
         );
       }
       if (filters?.city) {
-        query = query.where(eq15(companies.city, filters.city));
+        conditions.push(eq15(companies.city, filters.city));
+      }
+      if (conditions.length === 1) {
+        query = query.where(conditions[0]);
+      } else if (conditions.length > 1) {
+        query = query.where(and14(...conditions));
       }
       if (filters?.page && filters?.limit) {
         const offset = (filters.page - 1) * filters.limit;
@@ -11833,7 +11840,7 @@ import { Router as Router16 } from "express";
 // src/services/agenciesService.ts
 init_schema();
 init_db();
-import { eq as eq16, or as or16, like as like10, desc as desc15, count as count14, sql as sql16, isNotNull as isNotNull3 } from "drizzle-orm";
+import { eq as eq16, or as or16, like as like9, desc as desc15, count as count14, sql as sql16, isNotNull as isNotNull3 } from "drizzle-orm";
 function normalizeAgencyPayload(data) {
   const normalized = { ...data };
   for (const key of ["address", "city", "phone"]) {
@@ -11850,9 +11857,9 @@ var agenciesService = {
       if (filters?.search) {
         query = query.where(
           or16(
-            like10(agencies.agency_name, `%${filters.search}%`),
-            like10(agencies.city, `%${filters.search}%`),
-            like10(agencies.phone, `%${filters.search}%`)
+            like9(agencies.agency_name, `%${filters.search}%`),
+            like9(agencies.city, `%${filters.search}%`),
+            like9(agencies.phone, `%${filters.search}%`)
           )
         );
       }
