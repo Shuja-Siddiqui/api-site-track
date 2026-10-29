@@ -4358,6 +4358,44 @@ export const transactionsService = {
           throw new Error('At least one product return is required');
         }
 
+        // Company scope: same company as the original sale (ledger / AR company bucket)
+        let returnCompanyId =
+          typeof (transactionData as any).company_id === 'string'
+            ? (transactionData as any).company_id.trim()
+            : '';
+        if (!returnCompanyId && returns[0]?.transaction_id) {
+          const [origSale] = await tx
+            .select({ company_id: transactions.company_id })
+            .from(transactions)
+            .where(eq(transactions.id, returns[0].transaction_id))
+            .limit(1);
+          if (origSale?.company_id) {
+            returnCompanyId = String(origSale.company_id).trim();
+          }
+        }
+        if (!returnCompanyId && returns[0]?.batch_id) {
+          const [batchRow] = await tx
+            .select({ product_id: batchInventory.product_id })
+            .from(batchInventory)
+            .where(eq(batchInventory.id, returns[0].batch_id))
+            .limit(1);
+          if (batchRow?.product_id) {
+            const [prod] = await tx
+              .select({ company_id: productsInventory.company_id })
+              .from(productsInventory)
+              .where(eq(productsInventory.id, batchRow.product_id))
+              .limit(1);
+            if (prod?.company_id) {
+              returnCompanyId = String(prod.company_id).trim();
+            }
+          }
+        }
+        if (!returnCompanyId) {
+          throw new Error(
+            'Company is required for sale returns (set on original sale or return payload)'
+          );
+        }
+
         // Get source account (where refund is paid from)
         const [sourceAccount] = await tx
           .select()
@@ -4415,6 +4453,7 @@ export const transactionsService = {
           freight_source_account_id: allowTxnReturnFreight
             ? freightSourceAccountId
             : null,
+          company_id: returnCompanyId,
         });
 
         // Auto-calculate remaining_payment (goods only — freight is separate)
@@ -4716,6 +4755,15 @@ export const transactionsService = {
                 updated_at: sql`now()`,
               })
               .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+            if (returnAmount !== 0) {
+              await adjustArCompanyBalance({
+                accountReceivableId: processedTransaction.account_receivable_id,
+                companyId: returnCompanyId,
+                delta: -returnAmount,
+                tx,
+              });
+            }
           }
         }
 
@@ -4889,6 +4937,23 @@ export const transactionsService = {
 
       // 1) Sale reverse (reactivates exhausted batches)
       if (hasSaleReturns && payload.sale_return) {
+        let dispatchReturnCompanyId =
+          typeof (payload.sale_return as any).company_id === 'string'
+            ? String((payload.sale_return as any).company_id).trim()
+            : typeof (payload as any).company_id === 'string'
+              ? String((payload as any).company_id).trim()
+              : '';
+        if (!dispatchReturnCompanyId && payload.sale_return.returns?.[0]?.transaction_id) {
+          const [origSale] = await tx
+            .select({ company_id: transactions.company_id })
+            .from(transactions)
+            .where(eq(transactions.id, payload.sale_return.returns[0].transaction_id))
+            .limit(1);
+          if (origSale?.company_id) {
+            dispatchReturnCompanyId = String(origSale.company_id).trim();
+          }
+        }
+
         saleReturnResult = await this.createSaleReturnTransaction(
           {
             type: 'dispatch_sale_return',
@@ -4905,6 +4970,7 @@ export const transactionsService = {
               'Client dispatch sale return',
             user_id: payload.user_id || undefined,
             stock_destination: 'client',
+            company_id: dispatchReturnCompanyId || undefined,
           } as InsertTransaction,
           payload.sale_return.returns,
           tx
@@ -5322,6 +5388,22 @@ export const transactionsService = {
             .where(eq(accountPayables.id, accountPayableId));
         }
 
+        // Prefer sale return company, else original sale from return lines
+        let settlementCompanyId =
+          (saleReturnResult as any)?.company_id
+            ? String((saleReturnResult as any).company_id).trim()
+            : '';
+        if (!settlementCompanyId && payload.sale_return?.returns?.[0]?.transaction_id) {
+          const [origSale] = await tx
+            .select({ company_id: transactions.company_id })
+            .from(transactions)
+            .where(eq(transactions.id, payload.sale_return.returns[0].transaction_id))
+            .limit(1);
+          if (origSale?.company_id) {
+            settlementCompanyId = String(origSale.company_id).trim();
+          }
+        }
+
         if (Math.abs(arDelta) > 0.00001) {
           const [ar] = await tx
             .select({ id: accountReceivables.id, balance: accountReceivables.balance })
@@ -5335,6 +5417,15 @@ export const transactionsService = {
               updated_at: sql`now()`,
             })
             .where(eq(accountReceivables.id, payload.account_receivable_id));
+
+          if (settlementCompanyId) {
+            await adjustArCompanyBalance({
+              accountReceivableId: payload.account_receivable_id,
+              companyId: settlementCompanyId,
+              delta: arDelta,
+              tx,
+            });
+          }
         }
 
         const title =
@@ -5413,6 +5504,7 @@ export const transactionsService = {
             : undefined,
           account_payable_id: linkAp ? accountPayableId || undefined : undefined,
           source_account_id: sourceId || undefined,
+          company_id: settlementCompanyId || undefined,
           total_amount: split.amount.toFixed(2),
           paid_amount: bankMoved ? Math.abs(bankDelta).toFixed(2) : '0.00',
           remaining_payment: split.client.toFixed(2),

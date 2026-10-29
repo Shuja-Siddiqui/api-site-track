@@ -332,6 +332,7 @@ export const batchInventoryService = {
           sale_invoice_number: transactions.sale_invoice_number,
           receipt_invoice_number: transactions.receipt_invoice_number,
           account_receivable_id: transactions.account_receivable_id,
+          company_id: transactions.company_id,
           total_amount: transactions.total_amount,
           paid_amount: transactions.paid_amount,
           remaining_payment: transactions.remaining_payment,
@@ -634,6 +635,7 @@ export const batchInventoryService = {
         sale_invoice_number: string | null;
         total_amount: string | null;
         account_receivable_id: string | null;
+        company_id: string | null;
         customer_name: string | null;
         customer_city: string | null;
         customer_number: string | null;
@@ -666,6 +668,7 @@ export const batchInventoryService = {
             sale_invoice_number: transactions.sale_invoice_number,
             total_amount: transactions.total_amount,
             account_receivable_id: transactions.account_receivable_id,
+            company_id: transactions.company_id,
             customer_name: accountReceivables.name,
             customer_city: accountReceivables.city,
             customer_number: accountReceivables.number,
@@ -702,6 +705,7 @@ export const batchInventoryService = {
             ? String(saleRow.total_amount)
             : null,
           account_receivable_id: saleRow.account_receivable_id,
+          company_id: saleRow.company_id || null,
           customer_name: saleRow.customer_name,
           customer_city: saleRow.customer_city,
           customer_number: saleRow.customer_number,
