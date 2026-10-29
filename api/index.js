@@ -1406,6 +1406,7 @@ var init_batchInventoryService = __esm({
             sale_invoice_number: transactions.sale_invoice_number,
             receipt_invoice_number: transactions.receipt_invoice_number,
             account_receivable_id: transactions.account_receivable_id,
+            company_id: transactions.company_id,
             total_amount: transactions.total_amount,
             paid_amount: transactions.paid_amount,
             remaining_payment: transactions.remaining_payment,
@@ -1633,6 +1634,7 @@ var init_batchInventoryService = __esm({
               sale_invoice_number: transactions.sale_invoice_number,
               total_amount: transactions.total_amount,
               account_receivable_id: transactions.account_receivable_id,
+              company_id: transactions.company_id,
               customer_name: accountReceivables.name,
               customer_city: accountReceivables.city,
               customer_number: accountReceivables.number
@@ -1661,6 +1663,7 @@ var init_batchInventoryService = __esm({
               sale_invoice_number: saleRow.sale_invoice_number,
               total_amount: saleRow.total_amount ? String(saleRow.total_amount) : null,
               account_receivable_id: saleRow.account_receivable_id,
+              company_id: saleRow.company_id || null,
               customer_name: saleRow.customer_name,
               customer_city: saleRow.customer_city,
               customer_number: saleRow.customer_number
@@ -9735,6 +9738,27 @@ ${lossNotes.join("\n")}`;
         if (!returns || returns.length === 0) {
           throw new Error("At least one product return is required");
         }
+        let returnCompanyId = typeof transactionData.company_id === "string" ? transactionData.company_id.trim() : "";
+        if (!returnCompanyId && returns[0]?.transaction_id) {
+          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq12(transactions.id, returns[0].transaction_id)).limit(1);
+          if (origSale?.company_id) {
+            returnCompanyId = String(origSale.company_id).trim();
+          }
+        }
+        if (!returnCompanyId && returns[0]?.batch_id) {
+          const [batchRow] = await tx.select({ product_id: batchInventory.product_id }).from(batchInventory).where(eq12(batchInventory.id, returns[0].batch_id)).limit(1);
+          if (batchRow?.product_id) {
+            const [prod] = await tx.select({ company_id: productsInventory.company_id }).from(productsInventory).where(eq12(productsInventory.id, batchRow.product_id)).limit(1);
+            if (prod?.company_id) {
+              returnCompanyId = String(prod.company_id).trim();
+            }
+          }
+        }
+        if (!returnCompanyId) {
+          throw new Error(
+            "Company is required for sale returns (set on original sale or return payload)"
+          );
+        }
         const [sourceAccount] = await tx.select().from(accounts).where(eq12(accounts.id, transactionData.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
@@ -9754,7 +9778,8 @@ ${lossNotes.join("\n")}`;
           paid_amount: transactionData.paid_amount || "0.00",
           freight_amount: allowTxnReturnFreight ? persistedFreightAmount.toFixed(2) : "0.00",
           freight_paid: allowTxnReturnFreight && freightAmount > 0 ? freightPaid : false,
-          freight_source_account_id: allowTxnReturnFreight ? freightSourceAccountId : null
+          freight_source_account_id: allowTxnReturnFreight ? freightSourceAccountId : null,
+          company_id: returnCompanyId
         });
         const totalAmount = parseFloat(processedTransaction.total_amount?.toString() || "0");
         const paidAmount = parseFloat(processedTransaction.paid_amount?.toString() || "0");
@@ -9942,6 +9967,14 @@ ${transactionData.description}` : baseNote;
               balance: newBalance.toFixed(2),
               updated_at: sql13`now()`
             }).where(eq12(accountReceivables.id, processedTransaction.account_receivable_id));
+            if (returnAmount !== 0) {
+              await adjustArCompanyBalance({
+                accountReceivableId: processedTransaction.account_receivable_id,
+                companyId: returnCompanyId,
+                delta: -returnAmount,
+                tx
+              });
+            }
           }
         }
         await tx.update(accounts).set({
@@ -10014,6 +10047,13 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
       let purchaseReturnResult = null;
       const movedBatchIds = [];
       if (hasSaleReturns && payload.sale_return) {
+        let dispatchReturnCompanyId = typeof payload.sale_return.company_id === "string" ? String(payload.sale_return.company_id).trim() : typeof payload.company_id === "string" ? String(payload.company_id).trim() : "";
+        if (!dispatchReturnCompanyId && payload.sale_return.returns?.[0]?.transaction_id) {
+          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq12(transactions.id, payload.sale_return.returns[0].transaction_id)).limit(1);
+          if (origSale?.company_id) {
+            dispatchReturnCompanyId = String(origSale.company_id).trim();
+          }
+        }
         saleReturnResult = await this.createSaleReturnTransaction(
           {
             type: "dispatch_sale_return",
@@ -10025,7 +10065,8 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
             mode_of_payment: payload.sale_return.mode_of_payment || payload.mode_of_payment || "cash",
             description: payload.sale_return.description || payload.description || "Client dispatch sale return",
             user_id: payload.user_id || void 0,
-            stock_destination: "client"
+            stock_destination: "client",
+            company_id: dispatchReturnCompanyId || void 0
           },
           payload.sale_return.returns,
           tx
@@ -10269,6 +10310,13 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
             updated_at: sql13`now()`
           }).where(eq12(accountPayables.id, accountPayableId));
         }
+        let settlementCompanyId = saleReturnResult?.company_id ? String(saleReturnResult.company_id).trim() : "";
+        if (!settlementCompanyId && payload.sale_return?.returns?.[0]?.transaction_id) {
+          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq12(transactions.id, payload.sale_return.returns[0].transaction_id)).limit(1);
+          if (origSale?.company_id) {
+            settlementCompanyId = String(origSale.company_id).trim();
+          }
+        }
         if (Math.abs(arDelta) > 1e-5) {
           const [ar] = await tx.select({ id: accountReceivables.id, balance: accountReceivables.balance }).from(accountReceivables).where(eq12(accountReceivables.id, payload.account_receivable_id));
           if (!ar) throw new Error("Account receivable not found for freight settlement");
@@ -10276,6 +10324,14 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
             balance: (parseFloat(ar.balance.toString()) + arDelta).toFixed(2),
             updated_at: sql13`now()`
           }).where(eq12(accountReceivables.id, payload.account_receivable_id));
+          if (settlementCompanyId) {
+            await adjustArCompanyBalance({
+              accountReceivableId: payload.account_receivable_id,
+              companyId: settlementCompanyId,
+              delta: arDelta,
+              tx
+            });
+          }
         }
         const title = kind === "outbound" ? "Outbound freight settlement" : "Return freight settlement";
         const outboundClearedAp = kind === "outbound" && !originalClientPaidFreight && !originalCompanyPaidFreight;
@@ -10318,6 +10374,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           account_receivable_id: linkAr ? payload.account_receivable_id : void 0,
           account_payable_id: linkAp ? accountPayableId || void 0 : void 0,
           source_account_id: sourceId || void 0,
+          company_id: settlementCompanyId || void 0,
           total_amount: split.amount.toFixed(2),
           paid_amount: bankMoved ? Math.abs(bankDelta).toFixed(2) : "0.00",
           remaining_payment: split.client.toFixed(2),
