@@ -13,6 +13,7 @@ export const transactionsController = {
         account_payable_id: req.query.account_payable_id as string,
         account_receivable_id: req.query.account_receivable_id as string,
         agency_id: req.query.agency_id as string,
+        company_id: req.query.company_id as string,
         product_id: req.query.product_id as string,
         site_purchases: req.query.site_purchases as string,
         purchaser_id: req.query.purchaser_id as string,

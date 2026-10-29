@@ -8,6 +8,7 @@ const router = Router();
 router.get('/', accountReceivablesController.getAllAccountReceivables);
 router.get('/stats', accountReceivablesController.getAccountReceivableStats);
 router.get('/:id/inventory-history', accountReceivablesController.getInventoryHistory);
+router.get('/:id/company-balances', accountReceivablesController.getCompanyBalances);
 router.get('/:id', accountReceivablesController.getAccountReceivableById);
 router.post('/', createValidationMiddleware(insertAccountReceivableSchema), accountReceivablesController.createAccountReceivable);
 router.put('/:id', createValidationMiddleware(insertAccountReceivableSchema.partial()), accountReceivablesController.updateAccountReceivable);

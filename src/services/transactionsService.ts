@@ -26,6 +26,7 @@ const destAccounts = alias(accounts, 'destAccounts');
 const freightSourceAccounts = alias(accounts, 'freightSourceAccounts');
 import { db, insertWithDefaults } from '../db';
 import { eq, desc, asc, sql, count, and, or, like, gte, lte, inArray, isNotNull } from 'drizzle-orm';
+import { adjustArCompanyBalance } from './accountReceivablesService';
 // payablesService and receivablesService removed - functionality moved to transactionsService
 
 const toNumber = (value: string | number | null | undefined): number => {
@@ -162,11 +163,16 @@ async function allocateArReceiptToInvoices(params: {
   accountReceivableId: string;
   receiptAmount: number;
   clearFreightFirst: boolean;
+  companyId?: string | null;
   tx?: any;
 }) {
   const dbCtx = params.tx || db;
   let pool = Math.round(params.receiptAmount * 100) / 100;
   if (pool <= 0) return;
+
+  const companyFilter = params.companyId
+    ? eq(transactions.company_id, params.companyId)
+    : undefined;
 
   const bills = await dbCtx
     .select({
@@ -185,7 +191,8 @@ async function allocateArReceiptToInvoices(params: {
       and(
         eq(transactions.account_receivable_id, params.accountReceivableId),
         inArray(transactions.type, [...AR_BILL_TYPES]),
-        sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+        sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`,
+        companyFilter
       )
     )
     .orderBy(asc(transactions.created_at), asc(transactions.id));
@@ -201,7 +208,8 @@ async function allocateArReceiptToInvoices(params: {
       and(
         eq(transactions.account_receivable_id, params.accountReceivableId),
         inArray(transactions.type, [...AR_FREIGHT_SETTLEMENT_TYPES]),
-        sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+        sql`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`,
+        companyFilter
       )
     )
     .orderBy(asc(transactions.created_at), asc(transactions.id));
@@ -317,6 +325,7 @@ export const transactionsService = {
     account_payable_id?: string;
     account_receivable_id?: string;
     agency_id?: string;
+    company_id?: string;
     product_id?: string;
     site_purchases?: string;
     purchaser_id?: string;
@@ -349,6 +358,10 @@ export const transactionsService = {
 
       if (filters?.account_receivable_id) {
         conditions.push(eq(transactions.account_receivable_id, filters.account_receivable_id));
+      }
+
+      if (filters?.company_id) {
+        conditions.push(eq(transactions.company_id, filters.company_id));
       }
 
       if (filters?.agency_id) {
@@ -1276,6 +1289,21 @@ export const transactionsService = {
       // Handle receive_able transactions - update destination account balance and update receivable balance
       if (processedTransaction.type === 'receive_able' && processedTransaction.destination_account_id && processedTransaction.account_receivable_id && processedTransaction.paid_amount) {
         const receiptAmount = parseFloat(processedTransaction.paid_amount.toString());
+        const receiptCompanyId =
+          typeof (processedTransaction as any).company_id === 'string'
+            ? (processedTransaction as any).company_id.trim()
+            : '';
+        if (!receiptCompanyId) {
+          throw new Error('Company is required for client receipts');
+        }
+        const [receiptCompany] = await db
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, receiptCompanyId));
+        if (!receiptCompany) {
+          throw new Error('Selected company was not found');
+        }
+        (processedTransaction as any).company_id = receiptCompanyId;
         
         // Get destination account balance
         const [destAccount] = await db
@@ -1370,6 +1398,7 @@ export const transactionsService = {
             remaining_payment: remainingAfterReceipt.toFixed(2),
             opening_balance: destBalance.toString(),
             closing_balance: newDestBalance.toString(),
+            company_id: receiptCompanyId,
             updated_at: sql`now()`
           })
           .where(eq(transactions.id, newTransaction.id));
@@ -1384,11 +1413,18 @@ export const transactionsService = {
           })
           .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
 
+        await adjustArCompanyBalance({
+          accountReceivableId: processedTransaction.account_receivable_id,
+          companyId: receiptCompanyId,
+          delta: -receiptAmount,
+        });
+
         // Apply receipt onto open sale invoices / freight settlements (freight-first or goods-first)
         await allocateArReceiptToInvoices({
           accountReceivableId: processedTransaction.account_receivable_id,
           receiptAmount,
           clearFreightFirst: options?.clearFreightFirst === true,
+          companyId: receiptCompanyId,
         });
 
         return newTransaction;
@@ -1659,6 +1695,21 @@ export const transactionsService = {
       // Handle advance_sale_payment transactions - receive payment from client in advance
       if (processedTransaction.type === 'advance_sale_payment' && processedTransaction.destination_account_id && processedTransaction.account_receivable_id && processedTransaction.paid_amount) {
         const receiptAmount = parseFloat(processedTransaction.paid_amount.toString());
+        const advanceCompanyId =
+          typeof (processedTransaction as any).company_id === 'string'
+            ? (processedTransaction as any).company_id.trim()
+            : '';
+        if (!advanceCompanyId) {
+          throw new Error('Company is required for advance payment from client');
+        }
+        const [advanceCompany] = await db
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, advanceCompanyId));
+        if (!advanceCompany) {
+          throw new Error('Selected company was not found');
+        }
+        (processedTransaction as any).company_id = advanceCompanyId;
         
         // Get destination account balance
         const [destAccount] = await db
@@ -1764,6 +1815,12 @@ export const transactionsService = {
             updated_at: sql`now()`,
           })
           .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+        await adjustArCompanyBalance({
+          accountReceivableId: processedTransaction.account_receivable_id,
+          companyId: advanceCompanyId,
+          delta: -receiptAmount,
+        });
 
         return newTransaction;
       }
@@ -3060,6 +3117,13 @@ export const transactionsService = {
               updated_at: sql`now()`,
             })
             .where(eq(accountReceivables.id, processedTransaction.account_receivable_id));
+
+          await adjustArCompanyBalance({
+            accountReceivableId: processedTransaction.account_receivable_id,
+            companyId: saleCompanyId,
+            delta: remainingAmount,
+            tx,
+          });
         }
 
         return {

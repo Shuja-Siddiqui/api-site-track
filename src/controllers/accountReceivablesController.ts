@@ -1,5 +1,9 @@
 import { Request, Response } from 'express';
-import { accountReceivablesService } from '../services/accountReceivablesService';
+import {
+  accountReceivablesService,
+  getArCompanyBalance,
+  listArCompanyBalances,
+} from '../services/accountReceivablesService';
 import { insertAccountReceivableSchema } from '../shared/schema';
 import { z } from 'zod';
 
@@ -89,11 +93,14 @@ export const accountReceivablesController = {
           errors: error.errors
         });
       }
-      
-      res.status(500).json({
+
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      const isClientError =
+        /company|opening balance|duplicate/i.test(message);
+      res.status(isClientError ? 400 : 500).json({
         success: false,
-        message: 'Failed to create account receivable',
-        error: error instanceof Error ? error.message : 'Unknown error'
+        message: isClientError ? message : 'Failed to create account receivable',
+        error: message
       });
     }
   },
@@ -186,6 +193,43 @@ export const accountReceivablesController = {
       res.status(500).json({
         success: false,
         message: 'Failed to fetch inventory history',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+
+  async getCompanyBalances(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const accountReceivable =
+        await accountReceivablesService.getAccountReceivableById(id);
+      if (!accountReceivable) {
+        return res.status(404).json({
+          success: false,
+          message: 'Account Receivable not found',
+        });
+      }
+
+      const companyId = req.query.company_id as string | undefined;
+      if (companyId) {
+        const row = await getArCompanyBalance(id, companyId);
+        return res.json({
+          success: true,
+          data: row,
+        });
+      }
+
+      const rows = await listArCompanyBalances(id);
+      res.json({
+        success: true,
+        data: rows,
+        count: rows.length,
+      });
+    } catch (error) {
+      console.error('Error fetching AR company balances:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch company balances',
         error: error instanceof Error ? error.message : 'Unknown error',
       });
     }

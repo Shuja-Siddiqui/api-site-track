@@ -1,10 +1,13 @@
 import {
   accountReceivables,
+  accountReceivableCompanyBalances,
   agencies,
+  companies,
   transactions,
   transactionProductJunction,
   productsInventory,
   type AccountReceivable,
+  type AccountReceivableCompanyBalance,
   type InsertAccountReceivable,
 } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
@@ -15,6 +18,97 @@ function normalizeAgencyId<T extends { agency_id?: string | null }>(data: T): T 
     return { ...data, agency_id: null };
   }
   return data;
+}
+
+function parseMoney(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0;
+  const n = parseFloat(String(value));
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Adjust (or create) a per-company AR balance row by delta.
+ * Does not update the aggregate account_receivables.balance — callers update that separately
+ * (or use adjustArAndCompanyBalance).
+ */
+export async function adjustArCompanyBalance(params: {
+  accountReceivableId: string;
+  companyId: string;
+  delta: number;
+  tx?: any;
+}): Promise<AccountReceivableCompanyBalance> {
+  const dbCtx = params.tx || db;
+  const delta = Math.round(params.delta * 100) / 100;
+
+  const [existing] = await dbCtx
+    .select()
+    .from(accountReceivableCompanyBalances)
+    .where(
+      and(
+        eq(accountReceivableCompanyBalances.account_receivable_id, params.accountReceivableId),
+        eq(accountReceivableCompanyBalances.company_id, params.companyId)
+      )
+    )
+    .limit(1);
+
+  if (existing) {
+    const next = Math.round((parseMoney(existing.balance) + delta) * 100) / 100;
+    const [updated] = await dbCtx
+      .update(accountReceivableCompanyBalances)
+      .set({
+        balance: next.toFixed(2),
+        updated_at: sql`now()`,
+      })
+      .where(eq(accountReceivableCompanyBalances.id, existing.id))
+      .returning();
+    return updated;
+  }
+
+  const [created] = await dbCtx
+    .insert(accountReceivableCompanyBalances)
+    .values({
+      account_receivable_id: params.accountReceivableId,
+      company_id: params.companyId,
+      initial_balance: '0.00',
+      balance: delta.toFixed(2),
+    })
+    .returning();
+  return created;
+}
+
+export async function getArCompanyBalance(
+  accountReceivableId: string,
+  companyId: string
+): Promise<AccountReceivableCompanyBalance | null> {
+  const [row] = await db
+    .select()
+    .from(accountReceivableCompanyBalances)
+    .where(
+      and(
+        eq(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId),
+        eq(accountReceivableCompanyBalances.company_id, companyId)
+      )
+    )
+    .limit(1);
+  return row || null;
+}
+
+export async function listArCompanyBalances(accountReceivableId: string) {
+  return db
+    .select({
+      id: accountReceivableCompanyBalances.id,
+      account_receivable_id: accountReceivableCompanyBalances.account_receivable_id,
+      company_id: accountReceivableCompanyBalances.company_id,
+      company_name: companies.company_name,
+      initial_balance: accountReceivableCompanyBalances.initial_balance,
+      balance: accountReceivableCompanyBalances.balance,
+      created_at: accountReceivableCompanyBalances.created_at,
+      updated_at: accountReceivableCompanyBalances.updated_at,
+    })
+    .from(accountReceivableCompanyBalances)
+    .leftJoin(companies, eq(accountReceivableCompanyBalances.company_id, companies.id))
+    .where(eq(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId))
+    .orderBy(companies.company_name);
 }
 
 export const accountReceivablesService = {
@@ -178,10 +272,52 @@ export const accountReceivablesService = {
   // Create new account receivable
   async createAccountReceivable(accountReceivableData: InsertAccountReceivable): Promise<AccountReceivable> {
     try {
+      const companyBalancesInput = (accountReceivableData as any).company_balances as
+        | { company_id: string; initial_balance: string }[]
+        | undefined;
+
+      if (!Array.isArray(companyBalancesInput) || companyBalancesInput.length === 0) {
+        throw new Error('At least one company initial balance is required');
+      }
+
+      const seen = new Set<string>();
+      for (const row of companyBalancesInput) {
+        const cid = String(row.company_id || '').trim();
+        if (!cid) throw new Error('Company is required for each opening balance row');
+        if (seen.has(cid)) throw new Error('Duplicate company in opening balances');
+        seen.add(cid);
+      }
+
+      const companyIds = [...seen];
+      const existingCompanies = await db
+        .select({ id: companies.id })
+        .from(companies)
+        .where(inArray(companies.id, companyIds));
+      if (existingCompanies.length !== companyIds.length) {
+        throw new Error('One or more companies were not found');
+      }
+
+      const sumInitial = companyBalancesInput.reduce(
+        (acc, row) => acc + parseMoney(row.initial_balance),
+        0
+      );
+      const balanceValue = (Math.round(sumInitial * 100) / 100).toFixed(2);
+
+      const {
+        company_balances: _cb,
+        initial_balance: _ib,
+        ...arFields
+      } = accountReceivableData as InsertAccountReceivable & {
+        company_balances?: unknown;
+        initial_balance?: unknown;
+      };
+
       const processedAccountReceivable = await insertWithDefaults(
         'account_receivables',
-        normalizeAgencyId(accountReceivableData)
+        normalizeAgencyId(arFields as InsertAccountReceivable)
       );
+      delete (processedAccountReceivable as any).company_balances;
+      delete (processedAccountReceivable as any).initial_balance;
 
       // Generate next ar_id in the format 0000001, 0000002, ...
       const [lastAccountReceivable] = await db
@@ -201,23 +337,31 @@ export const accountReceivablesService = {
 
       const nextArId = nextNumber.toString().padStart(7, '0');
 
-      // Use initial_balance if provided, otherwise default to 0.00
-      const initialBalance = (accountReceivableData as any).initial_balance;
-      const balanceValue = initialBalance !== undefined && initialBalance !== null && initialBalance !== '' 
-        ? initialBalance.toString() 
-        : '0.00';
+      const newAccountReceivable = await db.transaction(async (tx) => {
+        const [created] = await tx
+          .insert(accountReceivables)
+          .values({
+            ...processedAccountReceivable,
+            ar_id: nextArId,
+            balance: balanceValue,
+            initial_balance: balanceValue,
+          })
+          .returning();
 
-      const [newAccountReceivable] = await db
-        .insert(accountReceivables)
-        .values({
-          ...processedAccountReceivable,
-          ar_id: nextArId,
-          balance: balanceValue,
-          initial_balance: initialBalance !== undefined && initialBalance !== null && initialBalance !== '' 
-            ? initialBalance.toString() 
-            : null,
-        })
-        .returning();
+        await tx.insert(accountReceivableCompanyBalances).values(
+          companyBalancesInput.map((row) => {
+            const amount = parseMoney(row.initial_balance).toFixed(2);
+            return {
+              account_receivable_id: created.id,
+              company_id: String(row.company_id).trim(),
+              initial_balance: amount,
+              balance: amount,
+            };
+          })
+        );
+
+        return created;
+      });
 
       return newAccountReceivable;
     } catch (error) {
@@ -229,10 +373,21 @@ export const accountReceivablesService = {
   // Update account receivable
   async updateAccountReceivable(id: string, accountReceivableData: Partial<InsertAccountReceivable>): Promise<AccountReceivable | null> {
     try {
+      const {
+        company_balances: _cb,
+        initial_balance: _ib,
+        ...safeFields
+      } = accountReceivableData as Partial<InsertAccountReceivable> & {
+        company_balances?: unknown;
+        initial_balance?: unknown;
+      };
       const processedAccountReceivable = await insertWithDefaults(
         'account_receivables',
-        normalizeAgencyId(accountReceivableData)
+        normalizeAgencyId(safeFields as Partial<InsertAccountReceivable>)
       );
+      delete (processedAccountReceivable as any).company_balances;
+      delete (processedAccountReceivable as any).initial_balance;
+      delete (processedAccountReceivable as any).balance;
       const [updatedAccountReceivable] = await db
         .update(accountReceivables)
         .set({ ...processedAccountReceivable, updated_at: new Date() })
