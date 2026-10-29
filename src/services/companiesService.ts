@@ -2,11 +2,12 @@ import {
   companies,
   productsInventory,
   purchasers,
+  purchasersProductJunction,
   type Company,
   type InsertCompany,
 } from '../shared/schema';
 import { db } from '../db';
-import { eq, or, and, ilike, desc, count, sql, isNotNull } from 'drizzle-orm';
+import { eq, or, and, ilike, desc, count, sql, isNotNull, inArray, ne } from 'drizzle-orm';
 
 function normalizeCompanyPayload(data: Partial<InsertCompany>) {
   const normalized: Record<string, unknown> = { ...data };
@@ -141,7 +142,60 @@ export const companiesService = {
     }
   },
 
-  async createCompany(companyData: InsertCompany): Promise<Company> {
+  /**
+   * Link every product of this company to the given purchaser (1 product → 1 purchaser).
+   * Clears other purchaser links on those products; no-op when purchaserId is empty.
+   */
+  async syncCompanyProductsToPurchaser(
+    companyId: string,
+    purchaserId: string | null | undefined
+  ): Promise<number> {
+    if (!purchaserId) return 0;
+
+    const companyProducts = await db
+      .select({ id: productsInventory.id })
+      .from(productsInventory)
+      .where(eq(productsInventory.company_id, companyId));
+
+    const productIds = companyProducts.map((p) => p.id);
+    if (productIds.length === 0) return 0;
+
+    await db
+      .delete(purchasersProductJunction)
+      .where(
+        and(
+          inArray(purchasersProductJunction.product_id, productIds),
+          ne(purchasersProductJunction.purchaser_id, purchaserId)
+        )
+      );
+
+    const existing = await db
+      .select({ product_id: purchasersProductJunction.product_id })
+      .from(purchasersProductJunction)
+      .where(
+        and(
+          eq(purchasersProductJunction.purchaser_id, purchaserId),
+          inArray(purchasersProductJunction.product_id, productIds)
+        )
+      );
+    const alreadyLinked = new Set(existing.map((r) => r.product_id));
+    const toInsert = productIds
+      .filter((id) => !alreadyLinked.has(id))
+      .map((product_id) => ({
+        purchaser_id: purchaserId,
+        product_id,
+      }));
+
+    if (toInsert.length > 0) {
+      await db.insert(purchasersProductJunction).values(toInsert);
+    }
+
+    return productIds.length;
+  },
+
+  async createCompany(
+    companyData: InsertCompany
+  ): Promise<{ company: Company; linkedProducts: number }> {
     try {
       const processed = normalizeCompanyPayload(companyData) as InsertCompany;
       await this.assertPurchaserExists(processed.purchaser_id);
@@ -150,14 +204,23 @@ export const companiesService = {
         .insert(companies)
         .values(processed as typeof companies.$inferInsert)
         .returning();
-      return newCompany;
+
+      const linkedProducts = await this.syncCompanyProductsToPurchaser(
+        newCompany.id,
+        processed.purchaser_id
+      );
+
+      return { company: newCompany, linkedProducts };
     } catch (error) {
       console.error('Error in createCompany service:', error);
       throw error;
     }
   },
 
-  async updateCompany(id: string, companyData: Partial<InsertCompany>): Promise<Company | null> {
+  async updateCompany(
+    id: string,
+    companyData: Partial<InsertCompany>
+  ): Promise<{ company: Company; linkedProducts: number } | null> {
     try {
       const processed = normalizeCompanyPayload(companyData) as Partial<InsertCompany>;
 
@@ -173,7 +236,6 @@ export const companiesService = {
 
       if (!updatedCompany) return null;
 
-      // Keep denormalized product company_name in sync
       if (processed.company_name) {
         await db
           .update(productsInventory)
@@ -181,7 +243,12 @@ export const companiesService = {
           .where(eq(productsInventory.company_id, id));
       }
 
-      return updatedCompany;
+      // Assign/change purchaser → sync all company products. Clear → leave links.
+      const linkedProducts = updatedCompany.purchaser_id
+        ? await this.syncCompanyProductsToPurchaser(id, updatedCompany.purchaser_id)
+        : 0;
+
+      return { company: updatedCompany, linkedProducts };
     } catch (error) {
       console.error('Error in updateCompany service:', error);
       throw error;

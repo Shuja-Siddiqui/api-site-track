@@ -68,12 +68,16 @@ export const companiesController = {
   async createCompany(req: Request, res: Response) {
     try {
       const validatedData = insertCompanySchema.parse(req.body);
-      const company = await companiesService.createCompany(validatedData);
+      const { company, linkedProducts } = await companiesService.createCompany(validatedData);
 
       res.status(201).json({
         success: true,
-        message: 'Company created successfully',
+        message:
+          linkedProducts > 0
+            ? `Company created successfully. Linked ${linkedProducts} product(s) to purchaser.`
+            : 'Company created successfully',
         data: company,
+        linkedProducts,
       });
     } catch (error) {
       console.error('Error creating company:', error);
@@ -101,19 +105,25 @@ export const companiesController = {
     try {
       const { id } = req.params;
       const validatedData = insertCompanySchema.partial().parse(req.body);
-      const company = await companiesService.updateCompany(id, validatedData);
+      const result = await companiesService.updateCompany(id, validatedData);
 
-      if (!company) {
+      if (!result) {
         return res.status(404).json({
           success: false,
           message: 'Company not found',
         });
       }
 
+      const { company, linkedProducts } = result;
+
       res.json({
         success: true,
-        message: 'Company updated successfully',
+        message:
+          linkedProducts > 0
+            ? `Company updated successfully. Linked ${linkedProducts} product(s) to purchaser.`
+            : 'Company updated successfully',
         data: company,
+        linkedProducts,
       });
     } catch (error) {
       console.error('Error updating company:', error);

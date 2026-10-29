@@ -11533,7 +11533,7 @@ import { Router as Router15 } from "express";
 // src/services/companiesService.ts
 init_schema();
 init_db();
-import { eq as eq15, or as or15, and as and14, ilike as ilike2, desc as desc14, count as count13, sql as sql15, isNotNull as isNotNull2 } from "drizzle-orm";
+import { eq as eq15, or as or15, and as and14, ilike as ilike2, desc as desc14, count as count13, sql as sql15, isNotNull as isNotNull2, inArray as inArray7, ne } from "drizzle-orm";
 function normalizeCompanyPayload(data) {
   const normalized = { ...data };
   for (const key of ["company_address", "city", "tax_number", "letterhead_key", "purchaser_id"]) {
@@ -11627,12 +11627,47 @@ var companiesService = {
       throw new Error("Purchaser not found");
     }
   },
+  /**
+   * Link every product of this company to the given purchaser (1 product → 1 purchaser).
+   * Clears other purchaser links on those products; no-op when purchaserId is empty.
+   */
+  async syncCompanyProductsToPurchaser(companyId, purchaserId) {
+    if (!purchaserId) return 0;
+    const companyProducts = await db.select({ id: productsInventory.id }).from(productsInventory).where(eq15(productsInventory.company_id, companyId));
+    const productIds = companyProducts.map((p) => p.id);
+    if (productIds.length === 0) return 0;
+    await db.delete(purchasersProductJunction).where(
+      and14(
+        inArray7(purchasersProductJunction.product_id, productIds),
+        ne(purchasersProductJunction.purchaser_id, purchaserId)
+      )
+    );
+    const existing = await db.select({ product_id: purchasersProductJunction.product_id }).from(purchasersProductJunction).where(
+      and14(
+        eq15(purchasersProductJunction.purchaser_id, purchaserId),
+        inArray7(purchasersProductJunction.product_id, productIds)
+      )
+    );
+    const alreadyLinked = new Set(existing.map((r) => r.product_id));
+    const toInsert = productIds.filter((id) => !alreadyLinked.has(id)).map((product_id) => ({
+      purchaser_id: purchaserId,
+      product_id
+    }));
+    if (toInsert.length > 0) {
+      await db.insert(purchasersProductJunction).values(toInsert);
+    }
+    return productIds.length;
+  },
   async createCompany(companyData) {
     try {
       const processed = normalizeCompanyPayload(companyData);
       await this.assertPurchaserExists(processed.purchaser_id);
       const [newCompany] = await db.insert(companies).values(processed).returning();
-      return newCompany;
+      const linkedProducts = await this.syncCompanyProductsToPurchaser(
+        newCompany.id,
+        processed.purchaser_id
+      );
+      return { company: newCompany, linkedProducts };
     } catch (error) {
       console.error("Error in createCompany service:", error);
       throw error;
@@ -11649,7 +11684,8 @@ var companiesService = {
       if (processed.company_name) {
         await db.update(productsInventory).set({ company_name: processed.company_name, updated_at: /* @__PURE__ */ new Date() }).where(eq15(productsInventory.company_id, id));
       }
-      return updatedCompany;
+      const linkedProducts = updatedCompany.purchaser_id ? await this.syncCompanyProductsToPurchaser(id, updatedCompany.purchaser_id) : 0;
+      return { company: updatedCompany, linkedProducts };
     } catch (error) {
       console.error("Error in updateCompany service:", error);
       throw error;
@@ -11740,11 +11776,12 @@ var companiesController = {
   async createCompany(req, res) {
     try {
       const validatedData = insertCompanySchema.parse(req.body);
-      const company = await companiesService.createCompany(validatedData);
+      const { company, linkedProducts } = await companiesService.createCompany(validatedData);
       res.status(201).json({
         success: true,
-        message: "Company created successfully",
-        data: company
+        message: linkedProducts > 0 ? `Company created successfully. Linked ${linkedProducts} product(s) to purchaser.` : "Company created successfully",
+        data: company,
+        linkedProducts
       });
     } catch (error) {
       console.error("Error creating company:", error);
@@ -11768,17 +11805,19 @@ var companiesController = {
     try {
       const { id } = req.params;
       const validatedData = insertCompanySchema.partial().parse(req.body);
-      const company = await companiesService.updateCompany(id, validatedData);
-      if (!company) {
+      const result = await companiesService.updateCompany(id, validatedData);
+      if (!result) {
         return res.status(404).json({
           success: false,
           message: "Company not found"
         });
       }
+      const { company, linkedProducts } = result;
       res.json({
         success: true,
-        message: "Company updated successfully",
-        data: company
+        message: linkedProducts > 0 ? `Company updated successfully. Linked ${linkedProducts} product(s) to purchaser.` : "Company updated successfully",
+        data: company,
+        linkedProducts
       });
     } catch (error) {
       console.error("Error updating company:", error);
