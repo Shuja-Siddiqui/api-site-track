@@ -708,6 +708,7 @@ export const transactionsService = {
           account_payable_id: transactions.account_payable_id,
           account_receivable_id: transactions.account_receivable_id,
           purchaser_id: transactions.purchaser_id,
+          company_id: transactions.company_id,
           stock_destination: transactions.stock_destination,
           payment_invoice_number: transactions.payment_invoice_number,
           purchase_invoice_number: transactions.purchase_invoice_number,
@@ -2616,6 +2617,22 @@ export const transactionsService = {
         
         // CRITICAL: Preserve destination_account_id before insertWithDefaults (it might convert empty strings to null)
         const destinationAccountId = transactionData.destination_account_id || null;
+
+        // Company scope for letterhead / future ledger isolation
+        const saleCompanyId =
+          typeof (transactionData as any).company_id === 'string'
+            ? (transactionData as any).company_id.trim()
+            : '';
+        if (!saleCompanyId) {
+          throw new Error('Company is required for sale transactions');
+        }
+        const [saleCompanyRow] = await tx
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, saleCompanyId));
+        if (!saleCompanyRow) {
+          throw new Error('Company not found');
+        }
         
         // Set correct semantic fields BEFORE insertWithDefaults
         // Accept transaction type from input (sale or advance_sale_inventory), default to 'sale'.
@@ -2640,6 +2657,7 @@ export const transactionsService = {
           paid_amount: advancePayment.toString(), // CRITICAL: Set paid_amount correctly
           remaining_payment: remainingPayment.toFixed(2),
           destination_account_id: destinationAccountId, // CRITICAL: Preserve destination_account_id
+          company_id: saleCompanyId,
           freight_amount: freightAmount.toFixed(2),
           freight_paid: freightPaid,
           freight_remaining: saleFreightRemaining.toFixed(2),
@@ -2805,6 +2823,11 @@ export const transactionsService = {
 
         if (!currentProduct) {
           throw new Error(`Product with ID ${product.product_id} not found`);
+        }
+        if (currentProduct.company_id !== saleCompanyId) {
+          throw new Error(
+            `Product "${currentProduct.name}" does not belong to the selected company`,
+          );
         }
 
         const currentQuantity = parseFloat(currentProduct.quantity.toString());
@@ -3124,6 +3147,32 @@ export const transactionsService = {
           processedTransaction.account_receivable_id = null;
         }
         (processedTransaction as any).stock_destination = stockDestination;
+
+        // Company scope (purchaser may cover many companies)
+        const companyId =
+          typeof (processedTransaction as any).company_id === 'string'
+            ? (processedTransaction as any).company_id.trim()
+            : '';
+        if (!companyId) {
+          throw new Error('Company is required for purchase transactions');
+        }
+        if (!processedTransaction.purchaser_id) {
+          throw new Error('Purchaser is required when company is set on a purchase');
+        }
+        const [companyRow] = await tx
+          .select({
+            id: companies.id,
+            purchaser_id: companies.purchaser_id,
+          })
+          .from(companies)
+          .where(eq(companies.id, companyId));
+        if (!companyRow) {
+          throw new Error('Company not found');
+        }
+        if (companyRow.purchaser_id !== processedTransaction.purchaser_id) {
+          throw new Error('Selected company is not assigned to this purchaser');
+        }
+        (processedTransaction as any).company_id = companyId;
         
         // Use calculated discounted total for transaction (discounted amounts are always used)
         const totalBillAmount = totalDiscountedAmount;
@@ -3330,6 +3379,11 @@ export const transactionsService = {
 
           if (!currentProduct) {
             throw new Error(`Product with ID ${productCalc.product_id} not found`);
+          }
+          if (currentProduct.company_id !== companyId) {
+            throw new Error(
+              `Product "${currentProduct.name}" does not belong to the selected company`,
+            );
           }
 
           const currentQuantity = parseFloat(currentProduct.quantity.toString());
@@ -3569,6 +3623,15 @@ export const transactionsService = {
         {
           ...salePayload.transaction,
           account_receivable_id: saleArId,
+          // Same company scope as the purchase (for future ledger isolation)
+          company_id:
+            (purchase.transaction as any).company_id ||
+            (purchaseTransaction as any).company_id ||
+            null,
+          purchaser_id:
+            purchase.transaction.purchaser_id ||
+            purchaseTransaction.purchaser_id ||
+            null,
           // Same dispatch as the purchase — must appear on Client Dispatch table
           stock_destination: 'client',
           freight_amount: saleFreightAmount.toFixed(2),

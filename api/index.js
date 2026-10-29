@@ -431,6 +431,8 @@ var init_schema = __esm({
       account_payable_id: varchar("account_payable_id").references(() => accountPayables.id),
       account_receivable_id: varchar("account_receivable_id").references(() => accountReceivables.id),
       purchaser_id: varchar("purchaser_id").references(() => purchasers.id),
+      /** Company scope for purchases (purchaser may cover many companies) */
+      company_id: varchar("company_id").references(() => companies.id),
       // Stock destination for purchase logistics: warehouse preserve vs dispatch to client
       stock_destination: stockDestinationEnum("stock_destination").notNull().default("warehouse"),
       profit_loss: decimal("profit_loss", { precision: 15, scale: 2 }),
@@ -439,7 +441,8 @@ var init_schema = __esm({
       updated_at: timestamp("updated_at").defaultNow().notNull()
     }, (table) => ({
       txnUidUnique: uniqueIndex("transactions_txn_uid_unique").on(table.txn_uid),
-      userIdIdx: index("transactions_user_id_idx").on(table.user_id)
+      userIdIdx: index("transactions_user_id_idx").on(table.user_id),
+      companyIdIdx: index("transactions_company_id_idx").on(table.company_id)
     }));
     batchStatusEnum = pgEnum("batch_status", ["active", "exhausted", "expired"]);
     batchInventory = pgTable("batch_inventory", {
@@ -657,6 +660,7 @@ var init_schema = __esm({
       account_payable_id: z.string().nullable().optional(),
       account_receivable_id: z.string().nullable().optional(),
       purchaser_id: z.string().nullable().optional(),
+      company_id: z.string().nullable().optional(),
       stock_destination: z.enum(["warehouse", "client"]).optional(),
       profit_loss: z.string().regex(/^-?\d+(\.\d{1,2})?$/, "Invalid profit/loss format").optional(),
       user_id: z.string().nullable().optional()
@@ -846,6 +850,10 @@ var init_schema = __esm({
       purchaser: one(purchasers, {
         fields: [transactions.purchaser_id],
         references: [purchasers.id]
+      }),
+      company: one(companies, {
+        fields: [transactions.company_id],
+        references: [companies.id]
       }),
       user: one(users, {
         fields: [transactions.user_id],
@@ -3924,9 +3932,15 @@ var accountPayableProductsService = {
       throw error;
     }
   },
-  // Get products by account payable ID
-  async getProductsByAccountPayable(accountPayableId) {
+  // Get products by account payable ID (optional company filter = vendor ∩ company)
+  async getProductsByAccountPayable(accountPayableId, companyId) {
     try {
+      const conditions = [
+        eq5(accountPayableProductionJunction.account_payable_id, accountPayableId)
+      ];
+      if (companyId) {
+        conditions.push(eq5(productsInventory.company_id, companyId));
+      }
       const products = await db.select({
         id: productsInventory.id,
         name: productsInventory.name,
@@ -3940,7 +3954,7 @@ var accountPayableProductsService = {
         updated_at: productsInventory.updated_at,
         junction_id: accountPayableProductionJunction.id,
         junction_created_at: accountPayableProductionJunction.created_at
-      }).from(accountPayableProductionJunction).leftJoin(productsInventory, eq5(accountPayableProductionJunction.product_id, productsInventory.id)).where(eq5(accountPayableProductionJunction.account_payable_id, accountPayableId)).orderBy(desc5(accountPayableProductionJunction.created_at));
+      }).from(accountPayableProductionJunction).leftJoin(productsInventory, eq5(accountPayableProductionJunction.product_id, productsInventory.id)).where(and5(...conditions)).orderBy(desc5(accountPayableProductionJunction.created_at));
       return products;
     } catch (error) {
       console.error("Error in getProductsByAccountPayable service:", error);
@@ -4393,11 +4407,15 @@ var accountPayablesController = {
       });
     }
   },
-  // Get products linked to an account payable
+  // Get products linked to an account payable (optional ?company_id= for vendor ∩ company)
   async getProductsForAccountPayable(req, res) {
     try {
       const { id } = req.params;
-      const products = await accountPayableProductsService.getProductsByAccountPayable(id);
+      const companyId = typeof req.query.company_id === "string" && req.query.company_id.trim() ? req.query.company_id.trim() : void 0;
+      const products = await accountPayableProductsService.getProductsByAccountPayable(
+        id,
+        companyId
+      );
       res.json({
         success: true,
         data: products,
@@ -4638,11 +4656,15 @@ var accountPayableProductsController = {
       });
     }
   },
-  // Get products by account payable ID
+  // Get products by account payable ID (optional ?company_id=)
   async getProductsByAccountPayable(req, res) {
     try {
       const { accountPayableId } = req.params;
-      const products = await accountPayableProductsService.getProductsByAccountPayable(accountPayableId);
+      const companyId = typeof req.query.company_id === "string" && req.query.company_id.trim() ? req.query.company_id.trim() : void 0;
+      const products = await accountPayableProductsService.getProductsByAccountPayable(
+        accountPayableId,
+        companyId
+      );
       res.json({
         success: true,
         data: products,
@@ -7389,6 +7411,7 @@ var transactionsService = {
         account_payable_id: transactions.account_payable_id,
         account_receivable_id: transactions.account_receivable_id,
         purchaser_id: transactions.purchaser_id,
+        company_id: transactions.company_id,
         stock_destination: transactions.stock_destination,
         payment_invoice_number: transactions.payment_invoice_number,
         purchase_invoice_number: transactions.purchase_invoice_number,
@@ -8485,6 +8508,14 @@ var transactionsService = {
           billFreightToClient: freightAmount > 0 && !clientPaidFreightDirect
         });
         const destinationAccountId = transactionData.destination_account_id || null;
+        const saleCompanyId = typeof transactionData.company_id === "string" ? transactionData.company_id.trim() : "";
+        if (!saleCompanyId) {
+          throw new Error("Company is required for sale transactions");
+        }
+        const [saleCompanyRow] = await tx.select({ id: companies.id }).from(companies).where(eq12(companies.id, saleCompanyId));
+        if (!saleCompanyRow) {
+          throw new Error("Company not found");
+        }
         const isDispatchSale = transactionData.stock_destination === "client";
         const transactionType = isDispatchSale ? "dispatch_sale" : transactionData.type === "advance_sale_inventory" || transactionData.type === "sale" ? transactionData.type : "sale";
         const saleFreightRemaining = freightAmount > 0 && !clientPaidFreightDirect ? freightAmount : 0;
@@ -8497,6 +8528,7 @@ var transactionsService = {
           remaining_payment: remainingPayment.toFixed(2),
           destination_account_id: destinationAccountId,
           // CRITICAL: Preserve destination_account_id
+          company_id: saleCompanyId,
           freight_amount: freightAmount.toFixed(2),
           freight_paid: freightPaid,
           freight_remaining: saleFreightRemaining.toFixed(2),
@@ -8600,6 +8632,11 @@ var transactionsService = {
           const [currentProduct] = await tx.select().from(productsInventory).where(eq12(productsInventory.id, product.product_id));
           if (!currentProduct) {
             throw new Error(`Product with ID ${product.product_id} not found`);
+          }
+          if (currentProduct.company_id !== saleCompanyId) {
+            throw new Error(
+              `Product "${currentProduct.name}" does not belong to the selected company`
+            );
           }
           const currentQuantity = parseFloat(currentProduct.quantity.toString());
           const saleQuantity = totalQuantity;
@@ -8790,6 +8827,24 @@ var transactionsService = {
           processedTransaction.account_receivable_id = null;
         }
         processedTransaction.stock_destination = stockDestination;
+        const companyId = typeof processedTransaction.company_id === "string" ? processedTransaction.company_id.trim() : "";
+        if (!companyId) {
+          throw new Error("Company is required for purchase transactions");
+        }
+        if (!processedTransaction.purchaser_id) {
+          throw new Error("Purchaser is required when company is set on a purchase");
+        }
+        const [companyRow] = await tx.select({
+          id: companies.id,
+          purchaser_id: companies.purchaser_id
+        }).from(companies).where(eq12(companies.id, companyId));
+        if (!companyRow) {
+          throw new Error("Company not found");
+        }
+        if (companyRow.purchaser_id !== processedTransaction.purchaser_id) {
+          throw new Error("Selected company is not assigned to this purchaser");
+        }
+        processedTransaction.company_id = companyId;
         const totalBillAmount = totalDiscountedAmount;
         const advancePayment = parseFloat(processedTransaction.paid_amount?.toString() || "0");
         const freightAmount = toNumber(processedTransaction.freight_amount);
@@ -8901,6 +8956,11 @@ var transactionsService = {
           const [currentProduct] = await tx.select().from(productsInventory).where(eq12(productsInventory.id, productCalc.product_id));
           if (!currentProduct) {
             throw new Error(`Product with ID ${productCalc.product_id} not found`);
+          }
+          if (currentProduct.company_id !== companyId) {
+            throw new Error(
+              `Product "${currentProduct.name}" does not belong to the selected company`
+            );
           }
           const currentQuantity = parseFloat(currentProduct.quantity.toString());
           const purchaseQuantity = parseFloat(productCalc.quantity);
@@ -9062,6 +9122,9 @@ var transactionsService = {
         {
           ...salePayload.transaction,
           account_receivable_id: saleArId,
+          // Same company scope as the purchase (for future ledger isolation)
+          company_id: purchase.transaction.company_id || purchaseTransaction.company_id || null,
+          purchaser_id: purchase.transaction.purchaser_id || purchaseTransaction.purchaser_id || null,
           // Same dispatch as the purchase — must appear on Client Dispatch table
           stock_destination: "client",
           freight_amount: saleFreightAmount.toFixed(2),
@@ -11560,6 +11623,9 @@ var companiesService = {
       }
       if (filters?.city) {
         conditions.push(eq15(companies.city, filters.city));
+      }
+      if (filters?.purchaser_id) {
+        conditions.push(eq15(companies.purchaser_id, filters.purchaser_id));
       }
       if (conditions.length === 1) {
         query = query.where(conditions[0]);

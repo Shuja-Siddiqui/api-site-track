@@ -23,11 +23,18 @@ export const accountPayableProductsController = {
     }
   },
 
-  // Get products by account payable ID
+  // Get products by account payable ID (optional ?company_id=)
   async getProductsByAccountPayable(req: Request, res: Response) {
     try {
       const { accountPayableId } = req.params;
-      const products = await accountPayableProductsService.getProductsByAccountPayable(accountPayableId);
+      const companyId =
+        typeof req.query.company_id === 'string' && req.query.company_id.trim()
+          ? req.query.company_id.trim()
+          : undefined;
+      const products = await accountPayableProductsService.getProductsByAccountPayable(
+        accountPayableId,
+        companyId,
+      );
       
       res.json({
         success: true,

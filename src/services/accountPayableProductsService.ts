@@ -56,9 +56,16 @@ export const accountPayableProductsService = {
     }
   },
 
-  // Get products by account payable ID
-  async getProductsByAccountPayable(accountPayableId: string) {
+  // Get products by account payable ID (optional company filter = vendor ∩ company)
+  async getProductsByAccountPayable(accountPayableId: string, companyId?: string) {
     try {
+      const conditions = [
+        eq(accountPayableProductionJunction.account_payable_id, accountPayableId),
+      ];
+      if (companyId) {
+        conditions.push(eq(productsInventory.company_id, companyId));
+      }
+
       const products = await db
         .select({
           id: productsInventory.id,
@@ -76,7 +83,7 @@ export const accountPayableProductsService = {
         })
         .from(accountPayableProductionJunction)
         .leftJoin(productsInventory, eq(accountPayableProductionJunction.product_id, productsInventory.id))
-        .where(eq(accountPayableProductionJunction.account_payable_id, accountPayableId))
+        .where(and(...conditions))
         .orderBy(desc(accountPayableProductionJunction.created_at));
       
       return products;

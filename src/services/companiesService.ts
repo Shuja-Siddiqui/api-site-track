@@ -23,6 +23,7 @@ export const companiesService = {
   async getAllCompanies(filters?: {
     search?: string;
     city?: string;
+    purchaser_id?: string;
     page?: number;
     limit?: number;
   }): Promise<Company[]> {
@@ -42,6 +43,9 @@ export const companiesService = {
       }
       if (filters?.city) {
         conditions.push(eq(companies.city, filters.city));
+      }
+      if (filters?.purchaser_id) {
+        conditions.push(eq(companies.purchaser_id, filters.purchaser_id));
       }
       if (conditions.length === 1) {
         query = query.where(conditions[0]!);

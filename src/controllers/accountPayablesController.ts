@@ -166,11 +166,18 @@ export const accountPayablesController = {
     }
   },
 
-  // Get products linked to an account payable
+  // Get products linked to an account payable (optional ?company_id= for vendor ∩ company)
   async getProductsForAccountPayable(req: Request, res: Response) {
     try {
       const { id } = req.params;
-      const products = await accountPayableProductsService.getProductsByAccountPayable(id);
+      const companyId =
+        typeof req.query.company_id === 'string' && req.query.company_id.trim()
+          ? req.query.company_id.trim()
+          : undefined;
+      const products = await accountPayableProductsService.getProductsByAccountPayable(
+        id,
+        companyId,
+      );
 
       res.json({
         success: true,
