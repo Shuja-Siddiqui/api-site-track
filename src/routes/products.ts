@@ -2,8 +2,11 @@ import { Router } from 'express';
 import { productsController } from '../controllers/productsController';
 import { createValidationMiddleware } from '../middleware/validation';
 import { insertProductSchema } from '../shared/schema';
+import { optionalAuth } from '../middleware/auth';
 
 const router = Router();
+
+router.use(optionalAuth);
 
 // Product CRUD routes
 router.get('/', productsController.getAllProducts);

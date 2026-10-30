@@ -18,6 +18,7 @@
     "test:dispatch": "node scripts/test-dispatch-logistics.mjs",
     "flush:dispatch": "node scripts/flush-dispatch-test-data.mjs",
     "flush:ops": "node scripts/flush-ops-data.js",
+    "test:accountant-isolation": "node scripts/test-accountant-dashboard-isolation.mjs",
     "import:products": "node scripts/import-products-from-backup.mjs",
     "case1:purchase": "node scripts/case1-vendor-freight-purchase.mjs",
     "db:dispatch-goods-types": "node scripts/add-dispatch-goods-types-enum.js",

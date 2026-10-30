@@ -1,9 +1,17 @@
 import { Router } from 'express';
 import { usersController } from '../controllers/usersController';
 import { validateUser } from '../middleware/validation';
-import { authenticateToken, requireAdmin } from '../middleware/auth';
+import { authenticateToken, requireAdmin, requireResource } from '../middleware/auth';
 
 const router = Router();
+
+// Company form assign dropdown — masters (admin + accountant), not full user mgmt
+router.get(
+  '/accountants',
+  authenticateToken,
+  requireResource('masters'),
+  usersController.getAccountants
+);
 
 // All user management routes require authentication and admin role
 router.use(authenticateToken);

@@ -2,8 +2,11 @@ import { Router } from 'express';
 import { accountPayablesController } from '../controllers/accountPayablesController';
 import { createValidationMiddleware } from '../middleware/validation';
 import { insertAccountPayableSchema } from '../shared/schema';
+import { optionalAuth } from '../middleware/auth';
 
 const router = Router();
+
+router.use(optionalAuth);
 
 // Account Payable CRUD routes
 router.get('/', accountPayablesController.getAllAccountPayables);

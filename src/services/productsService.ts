@@ -8,6 +8,7 @@ export const productsService = {
   async getAllProducts(filters?: {
     search?: string;
     company_id?: string;
+    company_ids?: string[];
     construction_category?: string;
     available_only?: boolean;
     page?: number;
@@ -31,6 +32,11 @@ export const productsService = {
       
       if (filters?.company_id) {
         conditions.push(eq(productsInventory.company_id, filters.company_id));
+      } else if (filters?.company_ids) {
+        if (filters.company_ids.length === 0) {
+          return { data: [], totalCount: 0 };
+        }
+        conditions.push(inArray(productsInventory.company_id, filters.company_ids));
       }
       
       if (filters?.construction_category) {

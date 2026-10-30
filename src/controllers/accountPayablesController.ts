@@ -4,12 +4,15 @@ import { accountPayableProductsService } from '../services/accountPayableProduct
 import { purchaserAccountPayablesService } from '../services/purchaserAccountPayablesService';
 import { insertAccountPayableSchema } from '../shared/schema';
 import { z } from 'zod';
+import { getAccountantScope, mergeCompanyScopeFilters } from '../utils/accountantScope';
 
 export const accountPayablesController = {
   // Get all accountPayables
   async getAllAccountPayables(req: Request, res: Response) {
     try {
-      const accountPayables = await accountPayablesService.getAllAccountPayables(req.query as any);
+      const scope = await getAccountantScope(req.user);
+      const filters = mergeCompanyScopeFilters({ ...(req.query as any) }, scope);
+      const accountPayables = await accountPayablesService.getAllAccountPayables(filters);
       res.json({
         success: true,
         data: accountPayables,

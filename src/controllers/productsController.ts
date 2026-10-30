@@ -2,17 +2,22 @@ import { Request, Response } from 'express';
 import { productsService } from '../services/productsService';
 import { insertProductSchema } from '../shared/schema';
 import { z } from 'zod';
+import { getAccountantScope, mergeCompanyScopeFilters } from '../utils/accountantScope';
 
 export const productsController = {
   // Get all products
   async getAllProducts(req: Request, res: Response) {
     try {
-      const filters = {
-        ...req.query,
-        page: req.query.page ? parseInt(req.query.page as string) : undefined,
-        limit: req.query.limit ? parseInt(req.query.limit as string) : undefined,
-        available_only: String(req.query.available_only) === 'true',
-      };
+      const scope = await getAccountantScope(req.user);
+      const filters = mergeCompanyScopeFilters(
+        {
+          ...req.query,
+          page: req.query.page ? parseInt(req.query.page as string) : undefined,
+          limit: req.query.limit ? parseInt(req.query.limit as string) : undefined,
+          available_only: String(req.query.available_only) === 'true',
+        },
+        scope
+      );
       const result = await productsService.getAllProducts(filters as any);
       res.json({
         success: true,
@@ -55,6 +60,18 @@ export const productsController = {
       const product = await productsService.getProductById(id);
       
       if (!product) {
+        return res.status(404).json({
+          success: false,
+          message: 'Product not found'
+        });
+      }
+
+      const scope = await getAccountantScope(req.user);
+      if (
+        scope.scoped &&
+        product.company_id &&
+        !scope.companyIds.includes(product.company_id)
+      ) {
         return res.status(404).json({
           success: false,
           message: 'Product not found'

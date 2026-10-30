@@ -2,11 +2,19 @@ import { Request, Response } from 'express';
 import { companiesService } from '../services/companiesService';
 import { insertCompanySchema } from '../shared/schema';
 import { z } from 'zod';
+import { getAccountantScope, mergeCompanyScopeFilters } from '../utils/accountantScope';
 
 export const companiesController = {
   async getAllCompanies(req: Request, res: Response) {
     try {
-      const companiesList = await companiesService.getAllCompanies(req.query as any);
+      const scope = await getAccountantScope(req.user);
+      const filters = mergeCompanyScopeFilters({ ...(req.query as any) }, scope);
+      // When scoped, restrict to assigned company rows (ids), not accountant_id query alone
+      if (scope.scoped) {
+        filters.company_ids = scope.companyIds;
+        delete filters.company_id;
+      }
+      const companiesList = await companiesService.getAllCompanies(filters);
       res.json({
         success: true,
         data: companiesList,
@@ -28,6 +36,14 @@ export const companiesController = {
       const company = await companiesService.getCompanyById(id);
 
       if (!company) {
+        return res.status(404).json({
+          success: false,
+          message: 'Company not found',
+        });
+      }
+
+      const scope = await getAccountantScope(req.user);
+      if (scope.scoped && !scope.companyIds.includes(company.id)) {
         return res.status(404).json({
           success: false,
           message: 'Company not found',

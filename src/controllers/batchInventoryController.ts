@@ -1,16 +1,19 @@
 import { Request, Response } from 'express';
 import { batchInventoryService } from '../services/batchInventoryService';
+import { getAccountantScope } from '../utils/accountantScope';
 
 export const batchInventoryController = {
   // Get all batches with optional filtering
   async getAllBatches(req: Request, res: Response) {
     try {
       const { productId, transactionId, includeExhausted } = req.query;
-      
+      const scope = await getAccountantScope(req.user);
+
       const filters = {
         productId: productId as string | undefined,
         transactionId: transactionId as string | undefined,
         includeExhausted: includeExhausted === 'true',
+        company_ids: scope.scoped ? scope.companyIds : undefined,
       };
 
       const batches = await batchInventoryService.getAllBatches(filters);

@@ -3,6 +3,7 @@ import {
   productsInventory,
   purchasers,
   purchasersProductJunction,
+  users,
   type Company,
   type InsertCompany,
 } from '../shared/schema';
@@ -11,7 +12,14 @@ import { eq, or, and, ilike, desc, count, sql, isNotNull, inArray, ne } from 'dr
 
 function normalizeCompanyPayload(data: Partial<InsertCompany>) {
   const normalized: Record<string, unknown> = { ...data };
-  for (const key of ['company_address', 'city', 'tax_number', 'letterhead_key', 'purchaser_id'] as const) {
+  for (const key of [
+    'company_address',
+    'city',
+    'tax_number',
+    'letterhead_key',
+    'purchaser_id',
+    'accountant_id',
+  ] as const) {
     if (normalized[key] === '') {
       normalized[key] = null;
     }
@@ -24,6 +32,8 @@ export const companiesService = {
     search?: string;
     city?: string;
     purchaser_id?: string;
+    accountant_id?: string;
+    company_ids?: string[];
     page?: number;
     limit?: number;
   }): Promise<Company[]> {
@@ -46,6 +56,15 @@ export const companiesService = {
       }
       if (filters?.purchaser_id) {
         conditions.push(eq(companies.purchaser_id, filters.purchaser_id));
+      }
+      if (filters?.accountant_id) {
+        conditions.push(eq(companies.accountant_id, filters.accountant_id));
+      }
+      if (filters?.company_ids) {
+        if (filters.company_ids.length === 0) {
+          return [];
+        }
+        conditions.push(inArray(companies.id, filters.company_ids));
       }
       if (conditions.length === 1) {
         query = query.where(conditions[0]!);
@@ -104,6 +123,24 @@ export const companiesService = {
     }
   },
 
+  async getCompaniesByAccountantId(accountantId: string): Promise<Company[]> {
+    try {
+      return await db
+        .select()
+        .from(companies)
+        .where(eq(companies.accountant_id, accountantId))
+        .orderBy(companies.company_name);
+    } catch (error) {
+      console.error('Error in getCompaniesByAccountantId service:', error);
+      throw error;
+    }
+  },
+
+  async getAccessibleCompanyIdsForAccountant(accountantId: string): Promise<string[]> {
+    const rows = await this.getCompaniesByAccountantId(accountantId);
+    return rows.map((c) => c.id);
+  },
+
   async getCompanyStats() {
     try {
       const [totalCompanies] = await db.select({ count: count() }).from(companies);
@@ -111,6 +148,10 @@ export const companiesService = {
         .select({ count: count() })
         .from(companies)
         .where(isNotNull(companies.purchaser_id));
+      const [withAccountant] = await db
+        .select({ count: count() })
+        .from(companies)
+        .where(isNotNull(companies.accountant_id));
 
       const cityBreakdown = await db
         .select({
@@ -125,6 +166,7 @@ export const companiesService = {
       return {
         totalCompanies: totalCompanies?.count || 0,
         withPurchaser: withPurchaser?.count || 0,
+        withAccountant: withAccountant?.count || 0,
         cityBreakdown,
       };
     } catch (error) {
@@ -143,6 +185,22 @@ export const companiesService = {
 
     if (!purchaser) {
       throw new Error('Purchaser not found');
+    }
+  },
+
+  async assertAccountantExists(accountantId: string | null | undefined) {
+    if (!accountantId) return;
+
+    const [user] = await db
+      .select({ id: users.id, role: users.role })
+      .from(users)
+      .where(eq(users.id, accountantId));
+
+    if (!user) {
+      throw new Error('Accountant user not found');
+    }
+    if (user.role !== 'accountant') {
+      throw new Error('Selected user is not an accountant');
     }
   },
 
@@ -203,6 +261,7 @@ export const companiesService = {
     try {
       const processed = normalizeCompanyPayload(companyData) as InsertCompany;
       await this.assertPurchaserExists(processed.purchaser_id);
+      await this.assertAccountantExists(processed.accountant_id);
 
       const [newCompany] = await db
         .insert(companies)
@@ -230,6 +289,9 @@ export const companiesService = {
 
       if ('purchaser_id' in processed) {
         await this.assertPurchaserExists(processed.purchaser_id);
+      }
+      if ('accountant_id' in processed) {
+        await this.assertAccountantExists(processed.accountant_id);
       }
 
       const [updatedCompany] = await db

@@ -119,10 +119,15 @@ export const accountReceivablesService = {
     city?: string;
     construction_category?: string;
     agency_id?: string;
+    company_ids?: string[];
     page?: number;
     limit?: number;
   }) {
     try {
+      if (filters?.company_ids && filters.company_ids.length === 0) {
+        return [];
+      }
+
       let query = db
         .select({
           id: accountReceivables.id,
@@ -185,7 +190,32 @@ export const accountReceivablesService = {
         query = query.limit(filters.limit).offset(offset);
       }
 
-      const accountReceivablesList = await query;
+      let accountReceivablesList = await query;
+
+      if (filters?.company_ids && filters.company_ids.length > 0) {
+        const viaBalances = await db
+          .selectDistinct({ id: accountReceivableCompanyBalances.account_receivable_id })
+          .from(accountReceivableCompanyBalances)
+          .where(inArray(accountReceivableCompanyBalances.company_id, filters.company_ids));
+
+        const viaTx = await db
+          .selectDistinct({ id: transactions.account_receivable_id })
+          .from(transactions)
+          .where(
+            and(
+              inArray(transactions.company_id, filters.company_ids),
+              sql`${transactions.account_receivable_id} IS NOT NULL`
+            )
+          );
+
+        const allowed = new Set(
+          [...viaBalances, ...viaTx]
+            .map((r) => r.id)
+            .filter((id): id is string => Boolean(id))
+        );
+        accountReceivablesList = accountReceivablesList.filter((ar) => allowed.has(ar.id));
+      }
+
       return accountReceivablesList;
     } catch (error) {
       console.error('Error in getAllAccountReceivables service:', error);

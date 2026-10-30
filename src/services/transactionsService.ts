@@ -326,6 +326,7 @@ export const transactionsService = {
     account_receivable_id?: string;
     agency_id?: string;
     company_id?: string;
+    company_ids?: string[];
     product_id?: string;
     site_purchases?: string;
     purchaser_id?: string;
@@ -362,6 +363,11 @@ export const transactionsService = {
 
       if (filters?.company_id) {
         conditions.push(eq(transactions.company_id, filters.company_id));
+      } else if (filters?.company_ids) {
+        if (filters.company_ids.length === 0) {
+          return [];
+        }
+        conditions.push(inArray(transactions.company_id, filters.company_ids));
       }
 
       if (filters?.agency_id) {
@@ -469,6 +475,7 @@ export const transactionsService = {
           account_payable_id: transactions.account_payable_id,
           account_receivable_id: transactions.account_receivable_id,
           purchaser_id: transactions.purchaser_id,
+          company_id: transactions.company_id,
           stock_destination: transactions.stock_destination,
           purchase_invoice_number: transactions.purchase_invoice_number,
           payment_invoice_number: transactions.payment_invoice_number,
@@ -3712,12 +3719,35 @@ export const transactionsService = {
   },
 
   // Get transaction statistics
-  async getTransactionStats() {
+  async getTransactionStats(filters?: { company_ids?: string[] }) {
     try {
+      if (filters?.company_ids && filters.company_ids.length === 0) {
+        return {
+          totalTransactions: 0,
+          totalAmount: 0,
+          averageAmount: 0,
+          maxAmount: 0,
+          minAmount: 0,
+          typeStats: [],
+          modeStats: [],
+          freightPaidCount: 0,
+          freightPaidGross: 0,
+          freightRecovered: 0,
+          freightPaidTotal: 0,
+          freightBilledIncome: 0,
+        };
+      }
+
+      const companyScope =
+        filters?.company_ids && filters.company_ids.length > 0
+          ? inArray(transactions.company_id, filters.company_ids)
+          : undefined;
+
       // Get total transactions count
       const [totalCountResult] = await db
         .select({ count: count() })
-        .from(transactions);
+        .from(transactions)
+        .where(companyScope);
 
       // Get total amount
       const [totalAmountResult] = await db
@@ -3727,7 +3757,8 @@ export const transactionsService = {
           maxAmount: sql<number>`COALESCE(MAX(${transactions.total_amount}), 0)`,
           minAmount: sql<number>`COALESCE(MIN(${transactions.total_amount}), 0)`
         })
-        .from(transactions);
+        .from(transactions)
+        .where(companyScope);
 
       // Get statistics by transaction type
       const typeStats = await db
@@ -3737,6 +3768,7 @@ export const transactionsService = {
           totalAmount: sql<number>`COALESCE(SUM(${transactions.total_amount}), 0)`
         })
         .from(transactions)
+        .where(companyScope)
         .groupBy(transactions.type)
         .orderBy(desc(count()));
 
@@ -3748,7 +3780,11 @@ export const transactionsService = {
           totalAmount: sql<number>`COALESCE(SUM(${transactions.total_amount}), 0)`
         })
         .from(transactions)
-        .where(sql`${transactions.mode_of_payment} IS NOT NULL`)
+        .where(
+          companyScope
+            ? and(sql`${transactions.mode_of_payment} IS NOT NULL`, companyScope)
+            : sql`${transactions.mode_of_payment} IS NOT NULL`
+        )
         .groupBy(transactions.mode_of_payment)
         .orderBy(desc(count()));
 
@@ -3775,7 +3811,8 @@ export const transactionsService = {
                 ${transactions.freight_paid} = false
                 AND ${transactions.type} IN ('purchase', 'advance_purchase_inventory', 'dispatch_purchase')
               )
-            )`
+            )`,
+            companyScope
           )
         );
 
@@ -3792,7 +3829,8 @@ export const transactionsService = {
             sql`${transactions.type} IN (
               'dispatch_return_freight_settlement',
               'dispatch_outbound_freight_settlement'
-            )`
+            )`,
+            companyScope
           )
         );
 
@@ -3816,7 +3854,8 @@ export const transactionsService = {
                 ${transactions.freight_paid} = true
                 AND ${transactions.freight_source_account_id} IS NOT NULL
               )
-            )`
+            )`,
+            companyScope
           )
         );
 

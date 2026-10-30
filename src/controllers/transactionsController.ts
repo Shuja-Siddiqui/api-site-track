@@ -2,30 +2,35 @@ import { Request, Response } from 'express';
 import { transactionsService } from '../services/transactionsService';
 import { insertTransactionSchema, insertTransactionSchemaPartial } from '../shared/schema';
 import { z } from 'zod';
+import { getAccountantScope, mergeCompanyScopeFilters } from '../utils/accountantScope';
 
 export const transactionsController = {
   // Get all transactions
   async getAllTransactions(req: Request, res: Response) {
     try {
-      const filters = {
-        search: req.query.search as string,
-        type: req.query.type as string,
-        account_payable_id: req.query.account_payable_id as string,
-        account_receivable_id: req.query.account_receivable_id as string,
-        agency_id: req.query.agency_id as string,
-        company_id: req.query.company_id as string,
-        product_id: req.query.product_id as string,
-        site_purchases: req.query.site_purchases as string,
-        purchaser_id: req.query.purchaser_id as string,
-        source_account_id: req.query.source_account_id as string,
-        destination_account_id: req.query.destination_account_id as string,
-        mode_of_payment: req.query.mode_of_payment as string,
-        stock_destination: req.query.stock_destination as string,
-        date_from: req.query.date_from as string,
-        date_to: req.query.date_to as string,
-        page: req.query.page ? parseInt(req.query.page as string) : undefined,
-        limit: req.query.limit ? parseInt(req.query.limit as string) : undefined,
-      };
+      const scope = await getAccountantScope(req.user);
+      const filters = mergeCompanyScopeFilters(
+        {
+          search: req.query.search as string,
+          type: req.query.type as string,
+          account_payable_id: req.query.account_payable_id as string,
+          account_receivable_id: req.query.account_receivable_id as string,
+          agency_id: req.query.agency_id as string,
+          company_id: req.query.company_id as string,
+          product_id: req.query.product_id as string,
+          site_purchases: req.query.site_purchases as string,
+          purchaser_id: req.query.purchaser_id as string,
+          source_account_id: req.query.source_account_id as string,
+          destination_account_id: req.query.destination_account_id as string,
+          mode_of_payment: req.query.mode_of_payment as string,
+          stock_destination: req.query.stock_destination as string,
+          date_from: req.query.date_from as string,
+          date_to: req.query.date_to as string,
+          page: req.query.page ? parseInt(req.query.page as string) : undefined,
+          limit: req.query.limit ? parseInt(req.query.limit as string) : undefined,
+        },
+        scope
+      );
 
       const transactions = await transactionsService.getAllTransactions(filters);
       res.json({
@@ -46,7 +51,10 @@ export const transactionsController = {
   // Get transaction statistics
   async getTransactionStats(req: Request, res: Response) {
     try {
-      const stats = await transactionsService.getTransactionStats();
+      const scope = await getAccountantScope(req.user);
+      const stats = await transactionsService.getTransactionStats(
+        scope.scoped ? { company_ids: scope.companyIds } : undefined
+      );
       res.json({
         success: true,
         data: stats
@@ -68,6 +76,19 @@ export const transactionsController = {
       const transaction = await transactionsService.getTransactionById(id);
       
       if (!transaction) {
+        return res.status(404).json({
+          success: false,
+          message: 'Transaction not found'
+        });
+      }
+
+      const scope = await getAccountantScope(req.user);
+      const txCompanyId = (transaction as any).company_id as string | null | undefined;
+      if (
+        scope.scoped &&
+        txCompanyId &&
+        !scope.companyIds.includes(txCompanyId)
+      ) {
         return res.status(404).json({
           success: false,
           message: 'Transaction not found'

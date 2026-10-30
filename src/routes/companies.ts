@@ -2,9 +2,11 @@ import { Router } from 'express';
 import { companiesController } from '../controllers/companiesController';
 import { createValidationMiddleware } from '../middleware/validation';
 import { insertCompanySchema } from '../shared/schema';
-import { authenticateToken, requireResource } from '../middleware/auth';
+import { authenticateToken, optionalAuth, requireResource } from '../middleware/auth';
 
 const router = Router();
+
+router.use(optionalAuth);
 
 router.get('/', companiesController.getAllCompanies);
 router.get('/stats', companiesController.getCompanyStats);

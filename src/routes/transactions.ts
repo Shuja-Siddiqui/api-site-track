@@ -1,8 +1,11 @@
 import { Router } from 'express';
 import { transactionsController } from '../controllers/transactionsController';
 import { validateTransaction } from '../middleware/validation';
+import { optionalAuth } from '../middleware/auth';
 
 const router = Router();
+
+router.use(optionalAuth);
 
 // Transaction CRUD routes
 router.get('/', transactionsController.getAllTransactions);

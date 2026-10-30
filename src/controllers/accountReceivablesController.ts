@@ -6,12 +6,15 @@ import {
 } from '../services/accountReceivablesService';
 import { insertAccountReceivableSchema } from '../shared/schema';
 import { z } from 'zod';
+import { getAccountantScope } from '../utils/accountantScope';
 
 export const accountReceivablesController = {
-  // Get all account receivables
+  // AR masters are global for accountants. Ledgers / P&L / txs stay company-scoped via transactions.company_id.
   async getAllAccountReceivables(req: Request, res: Response) {
     try {
-      const accountReceivables = await accountReceivablesService.getAllAccountReceivables(req.query as any);
+      const accountReceivables = await accountReceivablesService.getAllAccountReceivables(
+        req.query as any
+      );
       res.json({
         success: true,
         data: accountReceivables,
@@ -210,8 +213,13 @@ export const accountReceivablesController = {
         });
       }
 
+      const scope = await getAccountantScope(req.user);
       const companyId = req.query.company_id as string | undefined;
+
       if (companyId) {
+        if (scope.scoped && !scope.companyIds.includes(companyId)) {
+          return res.json({ success: true, data: null });
+        }
         const row = await getArCompanyBalance(id, companyId);
         return res.json({
           success: true,
@@ -219,7 +227,10 @@ export const accountReceivablesController = {
         });
       }
 
-      const rows = await listArCompanyBalances(id);
+      let rows = await listArCompanyBalances(id);
+      if (scope.scoped) {
+        rows = rows.filter((r) => scope.companyIds.includes(r.company_id));
+      }
       res.json({
         success: true,
         data: rows,

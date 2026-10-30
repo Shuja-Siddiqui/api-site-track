@@ -1,6 +1,13 @@
-import { accountPayables, transactions, type AccountPayable, type InsertAccountPayable } from '../shared/schema';
+import {
+  accountPayables,
+  accountPayableProductionJunction,
+  productsInventory,
+  transactions,
+  type AccountPayable,
+  type InsertAccountPayable,
+} from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, count, and, or, like } from 'drizzle-orm';
+import { eq, desc, sql, count, and, or, like, inArray } from 'drizzle-orm';
 
 export const accountPayablesService = {
   // Get all account payables with optional filtering and pagination
@@ -8,15 +15,48 @@ export const accountPayablesService = {
     search?: string;
     city?: string;
     status?: string;
+    company_ids?: string[];
     page?: number;
     limit?: number;
   }) {
     try {
+      if (filters?.company_ids && filters.company_ids.length === 0) {
+        return [];
+      }
+
       // Start with base query
       let accountPayablesList = await db
         .select()
         .from(accountPayables)
         .orderBy(desc(accountPayables.created_at));
+
+      if (filters?.company_ids && filters.company_ids.length > 0) {
+        const viaProducts = await db
+          .selectDistinct({ id: accountPayableProductionJunction.account_payable_id })
+          .from(accountPayableProductionJunction)
+          .innerJoin(
+            productsInventory,
+            eq(accountPayableProductionJunction.product_id, productsInventory.id)
+          )
+          .where(inArray(productsInventory.company_id, filters.company_ids));
+
+        const viaTx = await db
+          .selectDistinct({ id: transactions.account_payable_id })
+          .from(transactions)
+          .where(
+            and(
+              inArray(transactions.company_id, filters.company_ids),
+              sql`${transactions.account_payable_id} IS NOT NULL`
+            )
+          );
+
+        const allowed = new Set(
+          [...viaProducts, ...viaTx]
+            .map((r) => r.id)
+            .filter((id): id is string => Boolean(id))
+        );
+        accountPayablesList = accountPayablesList.filter((ap) => allowed.has(ap.id));
+      }
       
       // Apply filters
       if (filters?.search) {

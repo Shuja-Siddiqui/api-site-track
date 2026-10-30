@@ -23,6 +23,32 @@ export const usersController = {
     }
   },
 
+  /** Lightweight list for company assign dropdown (masters) */
+  async getAccountants(req: Request, res: Response) {
+    try {
+      const users = await usersService.getAllUsers({ role: 'accountant' } as any);
+      const data = users.map((u: any) => ({
+        id: u.id,
+        name: u.name,
+        email: u.email,
+        status: u.status,
+        role: u.role,
+      }));
+      res.json({
+        success: true,
+        data,
+        count: data.length,
+      });
+    } catch (error) {
+      console.error('Error fetching accountants:', error);
+      res.status(500).json({
+        success: false,
+        message: 'Failed to fetch accountants',
+        error: error instanceof Error ? error.message : 'Unknown error',
+      });
+    }
+  },
+
   // Get user statistics
   async getUserStats(req: Request, res: Response) {
     try {
