@@ -1319,6 +1319,7 @@ var init_batchInventoryService = __esm({
             purchase_transaction_date: transactions.date,
             purchase_invoice_number: transactions.purchase_invoice_number,
             account_payable_id: transactions.account_payable_id,
+            company_id: transactions.company_id,
             purchase_freight_amount: transactions.freight_amount,
             purchase_freight_paid: transactions.freight_paid,
             // Account payable (vendor) details
@@ -9476,6 +9477,30 @@ var transactionsService = {
         if (!returns || returns.length === 0) {
           throw new Error("At least one product return is required");
         }
+        let returnCompanyId = typeof transactionData.company_id === "string" ? transactionData.company_id.trim() : "";
+        if (!returnCompanyId && returns[0]?.batch_id) {
+          const [batchRow] = await tx.select({
+            product_id: batchInventory.product_id,
+            purchase_transaction_id: batchInventory.transaction_id
+          }).from(batchInventory).where(eq12(batchInventory.id, returns[0].batch_id)).limit(1);
+          if (batchRow?.purchase_transaction_id) {
+            const [origPurchase] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq12(transactions.id, batchRow.purchase_transaction_id)).limit(1);
+            if (origPurchase?.company_id) {
+              returnCompanyId = String(origPurchase.company_id).trim();
+            }
+          }
+          if (!returnCompanyId && batchRow?.product_id) {
+            const [prod] = await tx.select({ company_id: productsInventory.company_id }).from(productsInventory).where(eq12(productsInventory.id, batchRow.product_id)).limit(1);
+            if (prod?.company_id) {
+              returnCompanyId = String(prod.company_id).trim();
+            }
+          }
+        }
+        if (!returnCompanyId) {
+          throw new Error(
+            "Company is required for purchase returns (set on original purchase or return payload)"
+          );
+        }
         const [destinationAccount] = await tx.select().from(accounts).where(eq12(accounts.id, transactionData.destination_account_id));
         if (!destinationAccount) {
           throw new Error("Destination account not found");
@@ -9495,7 +9520,8 @@ var transactionsService = {
           paid_amount: transactionData.paid_amount || "0.00",
           freight_amount: persistedFreightAmount.toFixed(2),
           freight_paid: freightAmount > 0 ? freightPaid : false,
-          freight_source_account_id: freightSourceAccountId
+          freight_source_account_id: freightSourceAccountId,
+          company_id: returnCompanyId
         });
         const totalAmount = parseFloat(processedTransaction.total_amount?.toString() || "0");
         const paidAmount = parseFloat(processedTransaction.paid_amount?.toString() || "0");
@@ -10120,6 +10146,19 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           ...item,
           batch_id: warehouseBatchBySource.get(item.batch_id) || item.batch_id
         }));
+        let dispatchPurchaseReturnCompanyId = typeof payload.purchase_return.company_id === "string" ? String(payload.purchase_return.company_id).trim() : typeof payload.company_id === "string" ? String(payload.company_id).trim() : "";
+        if (!dispatchPurchaseReturnCompanyId && remappedPurchaseReturns[0]?.batch_id) {
+          const [batchRow] = await tx.select({
+            product_id: batchInventory.product_id,
+            purchase_transaction_id: batchInventory.transaction_id
+          }).from(batchInventory).where(eq12(batchInventory.id, remappedPurchaseReturns[0].batch_id)).limit(1);
+          if (batchRow?.purchase_transaction_id) {
+            const [origPurchase] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq12(transactions.id, batchRow.purchase_transaction_id)).limit(1);
+            if (origPurchase?.company_id) {
+              dispatchPurchaseReturnCompanyId = String(origPurchase.company_id).trim();
+            }
+          }
+        }
         purchaseReturnResult = await this.createPurchaseReturnTransaction(
           {
             type: "dispatch_purchase_return",
@@ -10131,7 +10170,8 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
             description: payload.purchase_return.description || payload.description || "Client dispatch vendor return",
             user_id: payload.user_id || void 0,
             stock_destination: "client",
-            account_receivable_id: payload.account_receivable_id
+            account_receivable_id: payload.account_receivable_id,
+            company_id: dispatchPurchaseReturnCompanyId || void 0
           },
           remappedPurchaseReturns,
           tx

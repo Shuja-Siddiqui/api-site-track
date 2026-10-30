@@ -3893,6 +3893,47 @@ export const transactionsService = {
           throw new Error('At least one product return is required');
         }
 
+        // Company scope: same company as the original purchase (dashboard / ledger)
+        let returnCompanyId =
+          typeof (transactionData as any).company_id === 'string'
+            ? (transactionData as any).company_id.trim()
+            : '';
+        if (!returnCompanyId && returns[0]?.batch_id) {
+          const [batchRow] = await tx
+            .select({
+              product_id: batchInventory.product_id,
+              purchase_transaction_id: batchInventory.transaction_id,
+            })
+            .from(batchInventory)
+            .where(eq(batchInventory.id, returns[0].batch_id))
+            .limit(1);
+          if (batchRow?.purchase_transaction_id) {
+            const [origPurchase] = await tx
+              .select({ company_id: transactions.company_id })
+              .from(transactions)
+              .where(eq(transactions.id, batchRow.purchase_transaction_id))
+              .limit(1);
+            if (origPurchase?.company_id) {
+              returnCompanyId = String(origPurchase.company_id).trim();
+            }
+          }
+          if (!returnCompanyId && batchRow?.product_id) {
+            const [prod] = await tx
+              .select({ company_id: productsInventory.company_id })
+              .from(productsInventory)
+              .where(eq(productsInventory.id, batchRow.product_id))
+              .limit(1);
+            if (prod?.company_id) {
+              returnCompanyId = String(prod.company_id).trim();
+            }
+          }
+        }
+        if (!returnCompanyId) {
+          throw new Error(
+            'Company is required for purchase returns (set on original purchase or return payload)'
+          );
+        }
+
         // Get destination account
         const [destinationAccount] = await tx
           .select()
@@ -3951,6 +3992,7 @@ export const transactionsService = {
           freight_amount: persistedFreightAmount.toFixed(2),
           freight_paid: freightAmount > 0 ? freightPaid : false,
           freight_source_account_id: freightSourceAccountId,
+          company_id: returnCompanyId,
         });
 
         // Auto-calculate remaining_payment (goods only — freight is separate)
@@ -5054,6 +5096,33 @@ export const transactionsService = {
           batch_id: warehouseBatchBySource.get(item.batch_id) || item.batch_id,
         }));
 
+        let dispatchPurchaseReturnCompanyId =
+          typeof (payload.purchase_return as any).company_id === 'string'
+            ? String((payload.purchase_return as any).company_id).trim()
+            : typeof (payload as any).company_id === 'string'
+              ? String((payload as any).company_id).trim()
+              : '';
+        if (!dispatchPurchaseReturnCompanyId && remappedPurchaseReturns[0]?.batch_id) {
+          const [batchRow] = await tx
+            .select({
+              product_id: batchInventory.product_id,
+              purchase_transaction_id: batchInventory.transaction_id,
+            })
+            .from(batchInventory)
+            .where(eq(batchInventory.id, remappedPurchaseReturns[0].batch_id))
+            .limit(1);
+          if (batchRow?.purchase_transaction_id) {
+            const [origPurchase] = await tx
+              .select({ company_id: transactions.company_id })
+              .from(transactions)
+              .where(eq(transactions.id, batchRow.purchase_transaction_id))
+              .limit(1);
+            if (origPurchase?.company_id) {
+              dispatchPurchaseReturnCompanyId = String(origPurchase.company_id).trim();
+            }
+          }
+        }
+
         purchaseReturnResult = await this.createPurchaseReturnTransaction(
           {
             type: 'dispatch_purchase_return',
@@ -5070,6 +5139,7 @@ export const transactionsService = {
             user_id: payload.user_id || undefined,
             stock_destination: 'client',
             account_receivable_id: payload.account_receivable_id,
+            company_id: dispatchPurchaseReturnCompanyId || undefined,
           } as InsertTransaction,
           remappedPurchaseReturns,
           tx

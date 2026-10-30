@@ -221,6 +221,7 @@ export const batchInventoryService = {
           purchase_transaction_date: transactions.date,
           purchase_invoice_number: transactions.purchase_invoice_number,
           account_payable_id: transactions.account_payable_id,
+          company_id: transactions.company_id,
           purchase_freight_amount: transactions.freight_amount,
           purchase_freight_paid: transactions.freight_paid,
           // Account payable (vendor) details
