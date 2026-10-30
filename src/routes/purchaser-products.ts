@@ -2,8 +2,11 @@ import { Router } from 'express';
 import { purchaserProductsController } from '../controllers/purchaserProductsController';
 import { createValidationMiddleware } from '../middleware/validation';
 import { insertPurchasersProductJunctionSchema } from '../shared/schema';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
+
+router.use(authenticateToken);
 
 // Purchaser-Product Junction CRUD routes
 router.get('/', purchaserProductsController.getAllPurchaserProducts);

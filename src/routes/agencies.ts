@@ -6,12 +6,14 @@ import { authenticateToken, requireResource } from '../middleware/auth';
 
 const router = Router();
 
+router.use(authenticateToken);
+
 router.get('/', agenciesController.getAllAgencies);
 router.get('/stats', agenciesController.getAgencyStats);
 router.get('/:id/detail', agenciesController.getAgencyDetail);
 router.get('/:id', agenciesController.getAgencyById);
-router.post('/', authenticateToken, requireResource('masters'), createValidationMiddleware(insertAgencySchema), agenciesController.createAgency);
-router.put('/:id', authenticateToken, requireResource('masters'), createValidationMiddleware(insertAgencySchema.partial()), agenciesController.updateAgency);
-router.delete('/:id', authenticateToken, requireResource('masters'), agenciesController.deleteAgency);
+router.post('/', requireResource('masters'), createValidationMiddleware(insertAgencySchema), agenciesController.createAgency);
+router.put('/:id', requireResource('masters'), createValidationMiddleware(insertAgencySchema.partial()), agenciesController.updateAgency);
+router.delete('/:id', requireResource('masters'), agenciesController.deleteAgency);
 
 export default router;

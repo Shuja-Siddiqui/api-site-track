@@ -3719,7 +3719,7 @@ export const transactionsService = {
   },
 
   // Get transaction statistics
-  async getTransactionStats(filters?: { company_ids?: string[] }) {
+  async getTransactionStats(filters?: { company_ids?: string[]; purchaser_id?: string }) {
     try {
       if (filters?.company_ids && filters.company_ids.length === 0) {
         return {
@@ -3738,10 +3738,19 @@ export const transactionsService = {
         };
       }
 
+      const scopeParts = [];
+      if (filters?.company_ids && filters.company_ids.length > 0) {
+        scopeParts.push(inArray(transactions.company_id, filters.company_ids));
+      }
+      if (filters?.purchaser_id) {
+        scopeParts.push(eq(transactions.purchaser_id, filters.purchaser_id));
+      }
       const companyScope =
-        filters?.company_ids && filters.company_ids.length > 0
-          ? inArray(transactions.company_id, filters.company_ids)
-          : undefined;
+        scopeParts.length === 0
+          ? undefined
+          : scopeParts.length === 1
+            ? scopeParts[0]
+            : and(...scopeParts);
 
       // Get total transactions count
       const [totalCountResult] = await db

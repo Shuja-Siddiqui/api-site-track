@@ -2,12 +2,22 @@ import { Request, Response } from 'express';
 import { purchaserProductsService } from '../services/purchaserProductsService';
 import { insertPurchasersProductJunctionSchema } from '../shared/schema';
 import { z } from 'zod';
+import { getRoleCompanyScope } from '../utils/purchaserScope';
+import { productsService } from '../services/productsService';
 
 export const purchaserProductsController = {
   // Get all purchaser-product relationships
   async getAllPurchaserProducts(req: Request, res: Response) {
     try {
-      const relationships = await purchaserProductsService.getAllPurchaserProducts(req.query as any);
+      const scope = await getRoleCompanyScope(req.user);
+      const filters = { ...(req.query as any) };
+      if (scope.kind === 'purchaser' && scope.scoped) {
+        if (!scope.purchaserId) {
+          return res.json({ success: true, data: [], count: 0 });
+        }
+        filters.purchaserId = scope.purchaserId;
+      }
+      const relationships = await purchaserProductsService.getAllPurchaserProducts(filters);
       res.json({
         success: true,
         data: relationships,
@@ -26,7 +36,20 @@ export const purchaserProductsController = {
   // Get products by purchaser ID
   async getProductsByPurchaser(req: Request, res: Response) {
     try {
-      const { purchaserId } = req.params;
+      let { purchaserId } = req.params;
+      const scope = await getRoleCompanyScope(req.user);
+      if (scope.kind === 'purchaser' && scope.scoped) {
+        if (!scope.purchaserId) {
+          return res.json({ success: true, data: [], count: 0 });
+        }
+        if (purchaserId !== scope.purchaserId) {
+          return res.status(403).json({
+            success: false,
+            message: 'Cannot access another purchaser products',
+          });
+        }
+        purchaserId = scope.purchaserId;
+      }
       const products = await purchaserProductsService.getProductsByPurchaser(purchaserId);
       
       res.json({
@@ -116,7 +139,28 @@ export const purchaserProductsController = {
   // Create purchaser-product relationship
   async createPurchaserProduct(req: Request, res: Response) {
     try {
-      const validatedData = insertPurchasersProductJunctionSchema.parse(req.body);
+      const scope = await getRoleCompanyScope(req.user);
+      let body = { ...req.body };
+      if (scope.kind === 'purchaser' && scope.scoped) {
+        if (!scope.purchaserId || scope.companyIds.length === 0) {
+          return res.status(403).json({
+            success: false,
+            message: 'No companies assigned to this purchaser',
+          });
+        }
+        body.purchaser_id = scope.purchaserId;
+        const product = await productsService.getProductById(String(body.product_id || ''));
+        if (
+          !product?.company_id ||
+          !scope.companyIds.includes(product.company_id)
+        ) {
+          return res.status(403).json({
+            success: false,
+            message: 'Product is outside purchaser scope',
+          });
+        }
+      }
+      const validatedData = insertPurchasersProductJunctionSchema.parse(body);
       const relationship = await purchaserProductsService.createPurchaserProduct(validatedData);
       
       res.status(201).json({

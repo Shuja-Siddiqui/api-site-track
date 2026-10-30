@@ -2,11 +2,12 @@ import { Router } from 'express';
 import { accountReceivablesController } from '../controllers/accountReceivablesController';
 import { createValidationMiddleware } from '../middleware/validation';
 import { insertAccountReceivableSchema } from '../shared/schema';
-import { optionalAuth } from '../middleware/auth';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
 
-router.use(optionalAuth);
+/** Require JWT — missing token must 401 (never return unscoped global data). */
+router.use(authenticateToken);
 
 router.get('/', accountReceivablesController.getAllAccountReceivables);
 router.get('/stats', accountReceivablesController.getAccountReceivableStats);

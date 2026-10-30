@@ -2,11 +2,12 @@ import { Router } from 'express';
 import { productsController } from '../controllers/productsController';
 import { createValidationMiddleware } from '../middleware/validation';
 import { insertProductSchema } from '../shared/schema';
-import { optionalAuth } from '../middleware/auth';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
 
-router.use(optionalAuth);
+/** Require JWT — missing token must 401 (never return unscoped global data). */
+router.use(authenticateToken);
 
 // Product CRUD routes
 router.get('/', productsController.getAllProducts);

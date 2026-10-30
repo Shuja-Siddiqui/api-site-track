@@ -192,6 +192,11 @@ export const purchaserProductsService = {
   // Create purchaser-product relationship
   async createPurchaserProduct(relationshipData: InsertPurchasersProductJunction): Promise<PurchasersProductJunction> {
     try {
+      // 1 product → 1 purchaser: replace any existing link for this product
+      await db
+        .delete(purchasersProductJunction)
+        .where(eq(purchasersProductJunction.product_id, relationshipData.product_id));
+
       const processedRelationship = await insertWithDefaults('purchasers_product_junction', relationshipData);
       const [newRelationship] = await db
         .insert(purchasersProductJunction)

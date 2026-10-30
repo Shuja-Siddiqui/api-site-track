@@ -141,6 +141,28 @@ export const companiesService = {
     return rows.map((c) => c.id);
   },
 
+  async getAccessibleCompanyIdsForPurchaser(purchaserId: string): Promise<string[]> {
+    const rows = await this.getCompaniesByPurchaserId(purchaserId);
+    return rows.map((c) => c.id);
+  },
+
+  /** Remove all purchaser↔product links for products belonging to this company. */
+  async clearCompanyProductPurchaserLinks(companyId: string): Promise<number> {
+    const companyProducts = await db
+      .select({ id: productsInventory.id })
+      .from(productsInventory)
+      .where(eq(productsInventory.company_id, companyId));
+
+    const productIds = companyProducts.map((p) => p.id);
+    if (productIds.length === 0) return 0;
+
+    await db
+      .delete(purchasersProductJunction)
+      .where(inArray(purchasersProductJunction.product_id, productIds));
+
+    return productIds.length;
+  },
+
   async getCompanyStats() {
     try {
       const [totalCompanies] = await db.select({ count: count() }).from(companies);
@@ -309,10 +331,13 @@ export const companiesService = {
           .where(eq(productsInventory.company_id, id));
       }
 
-      // Assign/change purchaser → sync all company products. Clear → leave links.
-      const linkedProducts = updatedCompany.purchaser_id
-        ? await this.syncCompanyProductsToPurchaser(id, updatedCompany.purchaser_id)
-        : 0;
+      // Assign/change purchaser → sync all company products. Clear → remove links.
+      let linkedProducts = 0;
+      if ('purchaser_id' in processed) {
+        linkedProducts = updatedCompany.purchaser_id
+          ? await this.syncCompanyProductsToPurchaser(id, updatedCompany.purchaser_id)
+          : await this.clearCompanyProductPurchaserLinks(id);
+      }
 
       return { company: updatedCompany, linkedProducts };
     } catch (error) {

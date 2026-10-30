@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { transactionsController } from '../controllers/transactionsController';
 import { validateTransaction } from '../middleware/validation';
-import { optionalAuth } from '../middleware/auth';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
 
-router.use(optionalAuth);
+/** Require JWT — missing token must 401 (never return unscoped global data). */
+router.use(authenticateToken);
 
 // Transaction CRUD routes
 router.get('/', transactionsController.getAllTransactions);

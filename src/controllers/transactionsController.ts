@@ -2,14 +2,14 @@ import { Request, Response } from 'express';
 import { transactionsService } from '../services/transactionsService';
 import { insertTransactionSchema, insertTransactionSchemaPartial } from '../shared/schema';
 import { z } from 'zod';
-import { getAccountantScope, mergeCompanyScopeFilters } from '../utils/accountantScope';
+import { getRoleCompanyScope, mergePurchaserScopeFilters } from '../utils/purchaserScope';
 
 export const transactionsController = {
   // Get all transactions
   async getAllTransactions(req: Request, res: Response) {
     try {
-      const scope = await getAccountantScope(req.user);
-      const filters = mergeCompanyScopeFilters(
+      const scope = await getRoleCompanyScope(req.user);
+      const filters = mergePurchaserScopeFilters(
         {
           search: req.query.search as string,
           type: req.query.type as string,
@@ -51,9 +51,16 @@ export const transactionsController = {
   // Get transaction statistics
   async getTransactionStats(req: Request, res: Response) {
     try {
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       const stats = await transactionsService.getTransactionStats(
-        scope.scoped ? { company_ids: scope.companyIds } : undefined
+        scope.scoped
+          ? {
+              company_ids: scope.companyIds,
+              ...(scope.kind === 'purchaser' && scope.purchaserId
+                ? { purchaser_id: scope.purchaserId }
+                : {}),
+            }
+          : undefined
       );
       res.json({
         success: true,
@@ -82,13 +89,32 @@ export const transactionsController = {
         });
       }
 
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       const txCompanyId = (transaction as any).company_id as string | null | undefined;
+      const txPurchaserId = (transaction as any).purchaser_id as string | null | undefined;
       if (
         scope.scoped &&
         txCompanyId &&
         !scope.companyIds.includes(txCompanyId)
       ) {
+        return res.status(404).json({
+          success: false,
+          message: 'Transaction not found'
+        });
+      }
+      if (
+        scope.kind === 'purchaser' &&
+        scope.scoped &&
+        scope.purchaserId &&
+        txPurchaserId &&
+        txPurchaserId !== scope.purchaserId
+      ) {
+        return res.status(404).json({
+          success: false,
+          message: 'Transaction not found'
+        });
+      }
+      if (scope.kind === 'purchaser' && scope.scoped && !txCompanyId) {
         return res.status(404).json({
           success: false,
           message: 'Transaction not found'
@@ -355,7 +381,20 @@ export const transactionsController = {
   // Get transactions by purchaser
   async getTransactionsByPurchaser(req: Request, res: Response) {
     try {
-      const { purchaserId } = req.params;
+      let { purchaserId } = req.params;
+      const scope = await getRoleCompanyScope(req.user);
+      if (scope.kind === 'purchaser' && scope.scoped) {
+        if (!scope.purchaserId) {
+          return res.json({ success: true, data: [], count: 0 });
+        }
+        if (purchaserId !== scope.purchaserId) {
+          return res.status(403).json({
+            success: false,
+            message: 'Cannot access another purchaser ledger',
+          });
+        }
+        purchaserId = scope.purchaserId;
+      }
       const transactions = await transactionsService.getTransactionsByPurchaser(purchaserId);
       
       res.json({
@@ -912,7 +951,26 @@ export const transactionsController = {
         });
       }
 
-      const validatedTransaction = insertTransactionSchema.parse(transaction);
+      const scope = await getRoleCompanyScope(req.user);
+      let purchasePayload = { ...transaction };
+      if (scope.kind === 'purchaser' && scope.scoped) {
+        if (!scope.purchaserId || scope.companyIds.length === 0) {
+          return res.status(403).json({
+            success: false,
+            message: 'No companies assigned to this purchaser',
+          });
+        }
+        purchasePayload.purchaser_id = scope.purchaserId;
+        const companyId = String(purchasePayload.company_id || '').trim();
+        if (!companyId || !scope.companyIds.includes(companyId)) {
+          return res.status(403).json({
+            success: false,
+            message: 'Company is outside purchaser scope',
+          });
+        }
+      }
+
+      const validatedTransaction = insertTransactionSchema.parse(purchasePayload);
 
       // Same-moment sale: atomic purchase + dispatch + sale
       if (sale?.transaction && sale?.products) {

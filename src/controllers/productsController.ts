@@ -2,14 +2,14 @@ import { Request, Response } from 'express';
 import { productsService } from '../services/productsService';
 import { insertProductSchema } from '../shared/schema';
 import { z } from 'zod';
-import { getAccountantScope, mergeCompanyScopeFilters } from '../utils/accountantScope';
+import { getRoleCompanyScope, mergePurchaserScopeFilters } from '../utils/purchaserScope';
 
 export const productsController = {
   // Get all products
   async getAllProducts(req: Request, res: Response) {
     try {
-      const scope = await getAccountantScope(req.user);
-      const filters = mergeCompanyScopeFilters(
+      const scope = await getRoleCompanyScope(req.user);
+      const filters = mergePurchaserScopeFilters(
         {
           ...req.query,
           page: req.query.page ? parseInt(req.query.page as string) : undefined,
@@ -66,12 +66,18 @@ export const productsController = {
         });
       }
 
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       if (
         scope.scoped &&
         product.company_id &&
         !scope.companyIds.includes(product.company_id)
       ) {
+        return res.status(404).json({
+          success: false,
+          message: 'Product not found'
+        });
+      }
+      if (scope.scoped && scope.kind === 'purchaser' && !product.company_id) {
         return res.status(404).json({
           success: false,
           message: 'Product not found'
@@ -95,7 +101,17 @@ export const productsController = {
   // Create new product
   async createProduct(req: Request, res: Response) {
     try {
+      const scope = await getRoleCompanyScope(req.user);
       const validatedData = insertProductSchema.parse(req.body);
+      if (scope.kind === 'purchaser' && scope.scoped) {
+        const companyId = validatedData.company_id?.trim() || '';
+        if (!companyId || !scope.companyIds.includes(companyId)) {
+          return res.status(403).json({
+            success: false,
+            message: 'Company is outside purchaser scope',
+          });
+        }
+      }
       const product = await productsService.createProduct(validatedData);
       
       res.status(201).json({
@@ -126,8 +142,38 @@ export const productsController = {
   async updateProduct(req: Request, res: Response) {
     try {
       const { id } = req.params;
+      const scope = await getRoleCompanyScope(req.user);
+      if (scope.scoped) {
+        const existing = await productsService.getProductById(id);
+        if (!existing) {
+          return res.status(404).json({
+            success: false,
+            message: 'Product not found',
+          });
+        }
+        if (
+          !existing.company_id ||
+          !scope.companyIds.includes(existing.company_id)
+        ) {
+          return res.status(404).json({
+            success: false,
+            message: 'Product not found',
+          });
+        }
+      }
       const validatedData = insertProductSchema.partial().parse(req.body);
-      
+      if (
+        scope.kind === 'purchaser' &&
+        scope.scoped &&
+        validatedData.company_id &&
+        !scope.companyIds.includes(validatedData.company_id)
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: 'Company is outside purchaser scope',
+        });
+      }
+
       const product = await productsService.updateProduct(id, validatedData);
       
       if (!product) {

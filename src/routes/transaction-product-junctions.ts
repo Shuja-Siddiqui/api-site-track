@@ -1,7 +1,10 @@
 import { Router } from 'express';
 import { transactionProductJunctionController } from '../controllers/transactionProductJunctionController';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
+
+router.use(authenticateToken);
 
 // Transaction Product Junction CRUD routes
 router.get('/', transactionProductJunctionController.getAllTransactionProductJunctions);

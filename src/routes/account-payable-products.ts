@@ -2,8 +2,11 @@ import { Router } from 'express';
 import { accountPayableProductsController } from '../controllers/accountPayableProductsController';
 import { createValidationMiddleware } from '../middleware/validation';
 import { insertAccountPayableProductionJunctionSchema } from '../shared/schema';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
+
+router.use(authenticateToken);
 
 // Account Payable-Product Junction CRUD routes
 router.get('/', accountPayableProductsController.getAllAccountPayableProducts);

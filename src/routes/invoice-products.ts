@@ -2,8 +2,11 @@ import { Router } from 'express';
 import { invoiceProductsController } from '../controllers/invoiceProductsController';
 import { createValidationMiddleware } from '../middleware/validation';
 import { insertInvoiceProductJunctionSchema } from '../shared/schema';
+import { authenticateToken } from '../middleware/auth';
 
 const router = Router();
+
+router.use(authenticateToken);
 
 router.get('/', invoiceProductsController.getAllInvoiceProducts);
 router.get('/invoice/:invoiceId', invoiceProductsController.getProductsByInvoice);

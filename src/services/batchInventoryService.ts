@@ -1239,6 +1239,7 @@ export const batchInventoryService = {
     transactionId?: string;
     includeExhausted?: boolean;
     company_ids?: string[];
+    purchaser_id?: string;
   }) {
     try {
       if (filters?.company_ids && filters.company_ids.length === 0) {
@@ -1261,6 +1262,10 @@ export const batchInventoryService = {
 
       if (filters?.company_ids && filters.company_ids.length > 0) {
         conditions.push(inArray(productsInventory.company_id, filters.company_ids));
+      }
+
+      if (filters?.purchaser_id) {
+        conditions.push(eq(batchInventory.purchaser_id, filters.purchaser_id));
       }
 
       const batches = await db

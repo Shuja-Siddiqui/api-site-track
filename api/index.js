@@ -2081,6 +2081,9 @@ var init_batchInventoryService = __esm({
           if (filters?.company_ids && filters.company_ids.length > 0) {
             conditions.push(inArray2(productsInventory.company_id, filters.company_ids));
           }
+          if (filters?.purchaser_id) {
+            conditions.push(eq2(batchInventory.purchaser_id, filters.purchaser_id));
+          }
           const batches = await db.select({
             id: batchInventory.id,
             product_id: batchInventory.product_id,
@@ -3251,20 +3254,6 @@ function requireResource(resource) {
     next();
   };
 }
-function optionalAuth(req, res, next) {
-  const token = extractTokenFromHeader(req.headers.authorization);
-  if (token) {
-    const payload = verifyAccessToken(token);
-    if (payload) {
-      req.user = {
-        userId: payload.userId,
-        email: payload.email,
-        role: payload.role
-      };
-    }
-  }
-  next();
-}
 
 // src/routes/accounts.ts
 var router = Router();
@@ -3588,6 +3577,11 @@ var productsService = {
 init_schema();
 import { z as z4 } from "zod";
 
+// src/utils/purchaserScope.ts
+init_db();
+init_schema();
+import { eq as eq5 } from "drizzle-orm";
+
 // src/services/companiesService.ts
 init_schema();
 init_db();
@@ -3691,6 +3685,18 @@ var companiesService = {
     const rows = await this.getCompaniesByAccountantId(accountantId);
     return rows.map((c) => c.id);
   },
+  async getAccessibleCompanyIdsForPurchaser(purchaserId) {
+    const rows = await this.getCompaniesByPurchaserId(purchaserId);
+    return rows.map((c) => c.id);
+  },
+  /** Remove all purchaser↔product links for products belonging to this company. */
+  async clearCompanyProductPurchaserLinks(companyId) {
+    const companyProducts = await db.select({ id: productsInventory.id }).from(productsInventory).where(eq4(productsInventory.company_id, companyId));
+    const productIds = companyProducts.map((p) => p.id);
+    if (productIds.length === 0) return 0;
+    await db.delete(purchasersProductJunction).where(inArray4(purchasersProductJunction.product_id, productIds));
+    return productIds.length;
+  },
   async getCompanyStats() {
     try {
       const [totalCompanies] = await db.select({ count: count3() }).from(companies);
@@ -3789,7 +3795,10 @@ var companiesService = {
       if (processed.company_name) {
         await db.update(productsInventory).set({ company_name: processed.company_name, updated_at: /* @__PURE__ */ new Date() }).where(eq4(productsInventory.company_id, id));
       }
-      const linkedProducts = updatedCompany.purchaser_id ? await this.syncCompanyProductsToPurchaser(id, updatedCompany.purchaser_id) : 0;
+      let linkedProducts = 0;
+      if ("purchaser_id" in processed) {
+        linkedProducts = updatedCompany.purchaser_id ? await this.syncCompanyProductsToPurchaser(id, updatedCompany.purchaser_id) : await this.clearCompanyProductPurchaserLinks(id);
+      }
       return { company: updatedCompany, linkedProducts };
     } catch (error) {
       console.error("Error in updateCompany service:", error);
@@ -3843,13 +3852,46 @@ function mergeCompanyScopeFilters(filters, scope) {
   return { ...filters, company_ids: scope.companyIds };
 }
 
+// src/utils/purchaserScope.ts
+async function getPurchaserScope(user) {
+  if (!user || user.role !== "purchaser") {
+    return { scoped: false, companyIds: null, purchaserId: null };
+  }
+  const [row] = await db.select({ purchaser_id: users.purchaser_id }).from(users).where(eq5(users.id, user.userId)).limit(1);
+  const purchaserId = row?.purchaser_id?.trim() || null;
+  if (!purchaserId) {
+    return { scoped: true, companyIds: [], purchaserId: "" };
+  }
+  const companyIds = await companiesService.getAccessibleCompanyIdsForPurchaser(purchaserId);
+  return { scoped: true, companyIds, purchaserId };
+}
+async function getRoleCompanyScope(user) {
+  const accountant = await getAccountantScope(user);
+  if (accountant.scoped) {
+    return { ...accountant, kind: "accountant", purchaserId: null };
+  }
+  if (user?.role === "purchaser") {
+    const purchaser = await getPurchaserScope(user);
+    return { ...purchaser, kind: "purchaser" };
+  }
+  return { scoped: false, companyIds: null, kind: "none", purchaserId: null };
+}
+function mergePurchaserScopeFilters(filters, scope) {
+  const withCompany = mergeCompanyScopeFilters(filters, scope);
+  const purchaserId = "purchaserId" in scope && scope.scoped && scope.purchaserId ? scope.purchaserId : null;
+  if (purchaserId) {
+    return { ...withCompany, purchaser_id: purchaserId };
+  }
+  return withCompany;
+}
+
 // src/controllers/productsController.ts
 var productsController = {
   // Get all products
   async getAllProducts(req, res) {
     try {
-      const scope = await getAccountantScope(req.user);
-      const filters = mergeCompanyScopeFilters(
+      const scope = await getRoleCompanyScope(req.user);
+      const filters = mergePurchaserScopeFilters(
         {
           ...req.query,
           page: req.query.page ? parseInt(req.query.page) : void 0,
@@ -3902,8 +3944,14 @@ var productsController = {
           message: "Product not found"
         });
       }
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       if (scope.scoped && product.company_id && !scope.companyIds.includes(product.company_id)) {
+        return res.status(404).json({
+          success: false,
+          message: "Product not found"
+        });
+      }
+      if (scope.scoped && scope.kind === "purchaser" && !product.company_id) {
         return res.status(404).json({
           success: false,
           message: "Product not found"
@@ -3925,7 +3973,17 @@ var productsController = {
   // Create new product
   async createProduct(req, res) {
     try {
+      const scope = await getRoleCompanyScope(req.user);
       const validatedData = insertProductSchema.parse(req.body);
+      if (scope.kind === "purchaser" && scope.scoped) {
+        const companyId = validatedData.company_id?.trim() || "";
+        if (!companyId || !scope.companyIds.includes(companyId)) {
+          return res.status(403).json({
+            success: false,
+            message: "Company is outside purchaser scope"
+          });
+        }
+      }
       const product = await productsService.createProduct(validatedData);
       res.status(201).json({
         success: true,
@@ -3952,7 +4010,29 @@ var productsController = {
   async updateProduct(req, res) {
     try {
       const { id } = req.params;
+      const scope = await getRoleCompanyScope(req.user);
+      if (scope.scoped) {
+        const existing = await productsService.getProductById(id);
+        if (!existing) {
+          return res.status(404).json({
+            success: false,
+            message: "Product not found"
+          });
+        }
+        if (!existing.company_id || !scope.companyIds.includes(existing.company_id)) {
+          return res.status(404).json({
+            success: false,
+            message: "Product not found"
+          });
+        }
+      }
       const validatedData = insertProductSchema.partial().parse(req.body);
+      if (scope.kind === "purchaser" && scope.scoped && validatedData.company_id && !scope.companyIds.includes(validatedData.company_id)) {
+        return res.status(403).json({
+          success: false,
+          message: "Company is outside purchaser scope"
+        });
+      }
       const product = await productsService.updateProduct(id, validatedData);
       if (!product) {
         return res.status(404).json({
@@ -4029,7 +4109,7 @@ var productsController = {
 // src/routes/products.ts
 init_schema();
 var router2 = Router2();
-router2.use(optionalAuth);
+router2.use(authenticateToken);
 router2.get("/", productsController.getAllProducts);
 router2.get("/stats", productsController.getProductStats);
 router2.get("/:id", productsController.getProductById);
@@ -4045,7 +4125,7 @@ import { Router as Router3 } from "express";
 // src/services/accountPayablesService.ts
 init_schema();
 init_db();
-import { eq as eq5, desc as desc5, sql as sql6, count as count4, and as and5, or as or5, like as like3, inArray as inArray5 } from "drizzle-orm";
+import { eq as eq6, desc as desc5, sql as sql6, count as count4, and as and5, or as or5, like as like3, inArray as inArray5 } from "drizzle-orm";
 var accountPayablesService = {
   // Get all account payables with optional filtering and pagination
   async getAllAccountPayables(filters) {
@@ -4057,7 +4137,7 @@ var accountPayablesService = {
       if (filters?.company_ids && filters.company_ids.length > 0) {
         const viaProducts = await db.selectDistinct({ id: accountPayableProductionJunction.account_payable_id }).from(accountPayableProductionJunction).innerJoin(
           productsInventory,
-          eq5(accountPayableProductionJunction.product_id, productsInventory.id)
+          eq6(accountPayableProductionJunction.product_id, productsInventory.id)
         ).where(inArray5(productsInventory.company_id, filters.company_ids));
         const viaTx = await db.selectDistinct({ id: transactions.account_payable_id }).from(transactions).where(
           and5(
@@ -4118,7 +4198,7 @@ var accountPayablesService = {
   // Get account payable by ID
   async getAccountPayableById(id) {
     try {
-      const [accountPayable] = await db.select().from(accountPayables).where(eq5(accountPayables.id, id));
+      const [accountPayable] = await db.select().from(accountPayables).where(eq6(accountPayables.id, id));
       return accountPayable || null;
     } catch (error) {
       console.error("Error in getAccountPayableById service:", error);
@@ -4158,7 +4238,7 @@ var accountPayablesService = {
       const [updatedAccountPayable] = await db.update(accountPayables).set({
         ...accountPayableData,
         updated_at: sql6`now()`
-      }).where(eq5(accountPayables.id, id)).returning();
+      }).where(eq6(accountPayables.id, id)).returning();
       return updatedAccountPayable || null;
     } catch (error) {
       console.error("Error in updateAccountPayable service:", error);
@@ -4195,17 +4275,17 @@ var accountPayablesService = {
             0
           )
         `
-    }).from(transactions).where(eq5(transactions.account_payable_id, accountPayableId));
+    }).from(transactions).where(eq6(transactions.account_payable_id, accountPayableId));
     const balance = parseFloat(result?.totalRemaining?.toString() || "0");
     await db.update(accountPayables).set({
       balance: balance.toFixed(2),
       updated_at: sql6`now()`
-    }).where(eq5(accountPayables.id, accountPayableId));
+    }).where(eq6(accountPayables.id, accountPayableId));
   },
   // Delete account payable
   async deleteAccountPayable(id) {
     try {
-      const result = await db.delete(accountPayables).where(eq5(accountPayables.id, id));
+      const result = await db.delete(accountPayables).where(eq6(accountPayables.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -4219,7 +4299,7 @@ var accountPayablesService = {
   // Get account payables by city
   async getAccountPayablesByCity(city) {
     try {
-      const accountPayablesList = await db.select().from(accountPayables).where(eq5(accountPayables.city, city)).orderBy(desc5(accountPayables.created_at));
+      const accountPayablesList = await db.select().from(accountPayables).where(eq6(accountPayables.city, city)).orderBy(desc5(accountPayables.created_at));
       return accountPayablesList;
     } catch (error) {
       console.error("Error in getAccountPayablesByCity service:", error);
@@ -4229,7 +4309,7 @@ var accountPayablesService = {
   // Get account payables by status
   async getAccountPayablesByStatus(status) {
     try {
-      const accountPayablesList = await db.select().from(accountPayables).where(eq5(accountPayables.status, status)).orderBy(desc5(accountPayables.created_at));
+      const accountPayablesList = await db.select().from(accountPayables).where(eq6(accountPayables.status, status)).orderBy(desc5(accountPayables.created_at));
       return accountPayablesList;
     } catch (error) {
       console.error("Error in getAccountPayablesByStatus service:", error);
@@ -4258,7 +4338,7 @@ var accountPayablesService = {
 // src/services/accountPayableProductsService.ts
 init_schema();
 init_db();
-import { eq as eq6, desc as desc6, count as count5, and as and6, or as or6 } from "drizzle-orm";
+import { eq as eq7, desc as desc6, count as count5, and as and6, or as or6 } from "drizzle-orm";
 var accountPayableProductsService = {
   // Get all account payable-product relationships with account payable and product details
   async getAllAccountPayableProducts(filters) {
@@ -4283,12 +4363,12 @@ var accountPayableProductsService = {
           current_price: productsInventory.current_price,
           construction_category: productsInventory.construction_category
         }
-      }).from(accountPayableProductionJunction).leftJoin(accountPayables, eq6(accountPayableProductionJunction.account_payable_id, accountPayables.id)).leftJoin(productsInventory, eq6(accountPayableProductionJunction.product_id, productsInventory.id)).orderBy(desc6(accountPayableProductionJunction.created_at)).$dynamic();
+      }).from(accountPayableProductionJunction).leftJoin(accountPayables, eq7(accountPayableProductionJunction.account_payable_id, accountPayables.id)).leftJoin(productsInventory, eq7(accountPayableProductionJunction.product_id, productsInventory.id)).orderBy(desc6(accountPayableProductionJunction.created_at)).$dynamic();
       if (filters?.accountPayableId) {
-        query = query.where(eq6(accountPayableProductionJunction.account_payable_id, filters.accountPayableId));
+        query = query.where(eq7(accountPayableProductionJunction.account_payable_id, filters.accountPayableId));
       }
       if (filters?.productId) {
-        query = query.where(eq6(accountPayableProductionJunction.product_id, filters.productId));
+        query = query.where(eq7(accountPayableProductionJunction.product_id, filters.productId));
       }
       const relationships = await query;
       return relationships;
@@ -4301,10 +4381,10 @@ var accountPayableProductsService = {
   async getProductsByAccountPayable(accountPayableId, companyId) {
     try {
       const conditions = [
-        eq6(accountPayableProductionJunction.account_payable_id, accountPayableId)
+        eq7(accountPayableProductionJunction.account_payable_id, accountPayableId)
       ];
       if (companyId) {
-        conditions.push(eq6(productsInventory.company_id, companyId));
+        conditions.push(eq7(productsInventory.company_id, companyId));
       }
       const products = await db.select({
         id: productsInventory.id,
@@ -4319,7 +4399,7 @@ var accountPayableProductsService = {
         updated_at: productsInventory.updated_at,
         junction_id: accountPayableProductionJunction.id,
         junction_created_at: accountPayableProductionJunction.created_at
-      }).from(accountPayableProductionJunction).leftJoin(productsInventory, eq6(accountPayableProductionJunction.product_id, productsInventory.id)).where(and6(...conditions)).orderBy(desc6(accountPayableProductionJunction.created_at));
+      }).from(accountPayableProductionJunction).leftJoin(productsInventory, eq7(accountPayableProductionJunction.product_id, productsInventory.id)).where(and6(...conditions)).orderBy(desc6(accountPayableProductionJunction.created_at));
       return products;
     } catch (error) {
       console.error("Error in getProductsByAccountPayable service:", error);
@@ -4340,7 +4420,7 @@ var accountPayableProductsService = {
         updated_at: accountPayables.updated_at,
         junction_id: accountPayableProductionJunction.id,
         junction_created_at: accountPayableProductionJunction.created_at
-      }).from(accountPayableProductionJunction).leftJoin(accountPayables, eq6(accountPayableProductionJunction.account_payable_id, accountPayables.id)).where(eq6(accountPayableProductionJunction.product_id, productId)).orderBy(desc6(accountPayableProductionJunction.created_at));
+      }).from(accountPayableProductionJunction).leftJoin(accountPayables, eq7(accountPayableProductionJunction.account_payable_id, accountPayables.id)).where(eq7(accountPayableProductionJunction.product_id, productId)).orderBy(desc6(accountPayableProductionJunction.created_at));
       return accountPayablesList;
     } catch (error) {
       console.error("Error in getAccountPayablesByProduct service:", error);
@@ -4355,12 +4435,12 @@ var accountPayableProductsService = {
         account_payable_id: accountPayableProductionJunction.account_payable_id,
         account_payable_name: accountPayables.name,
         product_count: count5(accountPayableProductionJunction.product_id)
-      }).from(accountPayableProductionJunction).leftJoin(accountPayables, eq6(accountPayableProductionJunction.account_payable_id, accountPayables.id)).groupBy(accountPayableProductionJunction.account_payable_id, accountPayables.name).orderBy(desc6(count5(accountPayableProductionJunction.product_id)));
+      }).from(accountPayableProductionJunction).leftJoin(accountPayables, eq7(accountPayableProductionJunction.account_payable_id, accountPayables.id)).groupBy(accountPayableProductionJunction.account_payable_id, accountPayables.name).orderBy(desc6(count5(accountPayableProductionJunction.product_id)));
       const productStats = await db.select({
         product_id: accountPayableProductionJunction.product_id,
         product_name: productsInventory.name,
         account_payable_count: count5(accountPayableProductionJunction.account_payable_id)
-      }).from(accountPayableProductionJunction).leftJoin(productsInventory, eq6(accountPayableProductionJunction.product_id, productsInventory.id)).groupBy(accountPayableProductionJunction.product_id, productsInventory.name).orderBy(desc6(count5(accountPayableProductionJunction.account_payable_id)));
+      }).from(accountPayableProductionJunction).leftJoin(productsInventory, eq7(accountPayableProductionJunction.product_id, productsInventory.id)).groupBy(accountPayableProductionJunction.product_id, productsInventory.name).orderBy(desc6(count5(accountPayableProductionJunction.account_payable_id)));
       return {
         totalRelationships: totalRelationships?.count || 0,
         accountPayableStats,
@@ -4385,7 +4465,7 @@ var accountPayableProductsService = {
   // Delete account payable-product relationship by ID
   async deleteAccountPayableProduct(id) {
     try {
-      const result = await db.delete(accountPayableProductionJunction).where(eq6(accountPayableProductionJunction.id, id));
+      const result = await db.delete(accountPayableProductionJunction).where(eq7(accountPayableProductionJunction.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -4401,8 +4481,8 @@ var accountPayableProductsService = {
     try {
       const result = await db.delete(accountPayableProductionJunction).where(
         and6(
-          eq6(accountPayableProductionJunction.account_payable_id, accountPayableId),
-          eq6(accountPayableProductionJunction.product_id, productId)
+          eq7(accountPayableProductionJunction.account_payable_id, accountPayableId),
+          eq7(accountPayableProductionJunction.product_id, productId)
         )
       );
       const deleted = (result.rowCount ?? 0) > 0;
@@ -4420,8 +4500,8 @@ var accountPayableProductsService = {
     try {
       const [relationship] = await db.select({ id: accountPayableProductionJunction.id }).from(accountPayableProductionJunction).where(
         and6(
-          eq6(accountPayableProductionJunction.account_payable_id, accountPayableId),
-          eq6(accountPayableProductionJunction.product_id, productId)
+          eq7(accountPayableProductionJunction.account_payable_id, accountPayableId),
+          eq7(accountPayableProductionJunction.product_id, productId)
         )
       );
       return !!relationship;
@@ -4448,8 +4528,8 @@ var accountPayableProductsService = {
         initial_balance: accountPayables.initial_balance,
         created_at: accountPayables.created_at,
         updated_at: accountPayables.updated_at
-      }).from(accountPayableProductionJunction).leftJoin(accountPayables, eq6(accountPayableProductionJunction.account_payable_id, accountPayables.id)).where(
-        or6(...productIds.map((productId) => eq6(accountPayableProductionJunction.product_id, productId)))
+      }).from(accountPayableProductionJunction).leftJoin(accountPayables, eq7(accountPayableProductionJunction.account_payable_id, accountPayables.id)).where(
+        or6(...productIds.map((productId) => eq7(accountPayableProductionJunction.product_id, productId)))
       ).orderBy(accountPayables.name);
       return accountPayables2;
     } catch (error) {
@@ -4462,7 +4542,7 @@ var accountPayableProductsService = {
 // src/services/purchaserAccountPayablesService.ts
 init_schema();
 init_db();
-import { eq as eq7, desc as desc7, count as count6, and as and7 } from "drizzle-orm";
+import { eq as eq8, desc as desc7, count as count6, and as and7 } from "drizzle-orm";
 var purchaserAccountPayablesService = {
   // Get all purchaser-account payable relationships with purchaser and account payable details
   async getAllPurchaserAccountPayables(filters) {
@@ -4485,12 +4565,12 @@ var purchaserAccountPayablesService = {
           status: accountPayables.status,
           city: accountPayables.city
         }
-      }).from(purchaserAccountPayableJunction).leftJoin(purchasers, eq7(purchaserAccountPayableJunction.purchaser_id, purchasers.id)).leftJoin(accountPayables, eq7(purchaserAccountPayableJunction.account_payable_id, accountPayables.id)).orderBy(desc7(purchaserAccountPayableJunction.created_at)).$dynamic();
+      }).from(purchaserAccountPayableJunction).leftJoin(purchasers, eq8(purchaserAccountPayableJunction.purchaser_id, purchasers.id)).leftJoin(accountPayables, eq8(purchaserAccountPayableJunction.account_payable_id, accountPayables.id)).orderBy(desc7(purchaserAccountPayableJunction.created_at)).$dynamic();
       if (filters?.purchaserId) {
-        query = query.where(eq7(purchaserAccountPayableJunction.purchaser_id, filters.purchaserId));
+        query = query.where(eq8(purchaserAccountPayableJunction.purchaser_id, filters.purchaserId));
       }
       if (filters?.accountPayableId) {
-        query = query.where(eq7(purchaserAccountPayableJunction.account_payable_id, filters.accountPayableId));
+        query = query.where(eq8(purchaserAccountPayableJunction.account_payable_id, filters.accountPayableId));
       }
       const relationships = await query;
       return relationships;
@@ -4513,7 +4593,7 @@ var purchaserAccountPayablesService = {
         updated_at: accountPayables.updated_at,
         junction_id: purchaserAccountPayableJunction.id,
         junction_created_at: purchaserAccountPayableJunction.created_at
-      }).from(purchaserAccountPayableJunction).leftJoin(accountPayables, eq7(purchaserAccountPayableJunction.account_payable_id, accountPayables.id)).where(eq7(purchaserAccountPayableJunction.purchaser_id, purchaserId)).orderBy(desc7(purchaserAccountPayableJunction.created_at));
+      }).from(purchaserAccountPayableJunction).leftJoin(accountPayables, eq8(purchaserAccountPayableJunction.account_payable_id, accountPayables.id)).where(eq8(purchaserAccountPayableJunction.purchaser_id, purchaserId)).orderBy(desc7(purchaserAccountPayableJunction.created_at));
       return accountPayables2;
     } catch (error) {
       console.error("Error in getAccountPayablesByPurchaser service:", error);
@@ -4534,7 +4614,7 @@ var purchaserAccountPayablesService = {
         updated_at: purchasers.updated_at,
         junction_id: purchaserAccountPayableJunction.id,
         junction_created_at: purchaserAccountPayableJunction.created_at
-      }).from(purchaserAccountPayableJunction).leftJoin(purchasers, eq7(purchaserAccountPayableJunction.purchaser_id, purchasers.id)).where(eq7(purchaserAccountPayableJunction.account_payable_id, accountPayableId)).orderBy(desc7(purchaserAccountPayableJunction.created_at));
+      }).from(purchaserAccountPayableJunction).leftJoin(purchasers, eq8(purchaserAccountPayableJunction.purchaser_id, purchasers.id)).where(eq8(purchaserAccountPayableJunction.account_payable_id, accountPayableId)).orderBy(desc7(purchaserAccountPayableJunction.created_at));
       return purchasers3;
     } catch (error) {
       console.error("Error in getPurchasersByAccountPayable service:", error);
@@ -4549,12 +4629,12 @@ var purchaserAccountPayablesService = {
         purchaser_id: purchaserAccountPayableJunction.purchaser_id,
         purchaser_name: purchasers.name,
         account_payable_count: count6(purchaserAccountPayableJunction.account_payable_id)
-      }).from(purchaserAccountPayableJunction).leftJoin(purchasers, eq7(purchaserAccountPayableJunction.purchaser_id, purchasers.id)).groupBy(purchaserAccountPayableJunction.purchaser_id, purchasers.name).orderBy(desc7(count6(purchaserAccountPayableJunction.account_payable_id)));
+      }).from(purchaserAccountPayableJunction).leftJoin(purchasers, eq8(purchaserAccountPayableJunction.purchaser_id, purchasers.id)).groupBy(purchaserAccountPayableJunction.purchaser_id, purchasers.name).orderBy(desc7(count6(purchaserAccountPayableJunction.account_payable_id)));
       const accountPayableStats = await db.select({
         account_payable_id: purchaserAccountPayableJunction.account_payable_id,
         account_payable_name: accountPayables.name,
         purchaser_count: count6(purchaserAccountPayableJunction.purchaser_id)
-      }).from(purchaserAccountPayableJunction).leftJoin(accountPayables, eq7(purchaserAccountPayableJunction.account_payable_id, accountPayables.id)).groupBy(purchaserAccountPayableJunction.account_payable_id, accountPayables.name).orderBy(desc7(count6(purchaserAccountPayableJunction.purchaser_id)));
+      }).from(purchaserAccountPayableJunction).leftJoin(accountPayables, eq8(purchaserAccountPayableJunction.account_payable_id, accountPayables.id)).groupBy(purchaserAccountPayableJunction.account_payable_id, accountPayables.name).orderBy(desc7(count6(purchaserAccountPayableJunction.purchaser_id)));
       return {
         totalRelationships: totalRelationships?.count || 0,
         purchaserStats,
@@ -4579,7 +4659,7 @@ var purchaserAccountPayablesService = {
   // Delete purchaser-account payable relationship by ID
   async deletePurchaserAccountPayable(id) {
     try {
-      const result = await db.delete(purchaserAccountPayableJunction).where(eq7(purchaserAccountPayableJunction.id, id));
+      const result = await db.delete(purchaserAccountPayableJunction).where(eq8(purchaserAccountPayableJunction.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -4595,8 +4675,8 @@ var purchaserAccountPayablesService = {
     try {
       const result = await db.delete(purchaserAccountPayableJunction).where(
         and7(
-          eq7(purchaserAccountPayableJunction.purchaser_id, purchaserId),
-          eq7(purchaserAccountPayableJunction.account_payable_id, accountPayableId)
+          eq8(purchaserAccountPayableJunction.purchaser_id, purchaserId),
+          eq8(purchaserAccountPayableJunction.account_payable_id, accountPayableId)
         )
       );
       const deleted = (result.rowCount ?? 0) > 0;
@@ -4614,8 +4694,8 @@ var purchaserAccountPayablesService = {
     try {
       const [relationship] = await db.select({ id: purchaserAccountPayableJunction.id }).from(purchaserAccountPayableJunction).where(
         and7(
-          eq7(purchaserAccountPayableJunction.purchaser_id, purchaserId),
-          eq7(purchaserAccountPayableJunction.account_payable_id, accountPayableId)
+          eq8(purchaserAccountPayableJunction.purchaser_id, purchaserId),
+          eq8(purchaserAccountPayableJunction.account_payable_id, accountPayableId)
         )
       );
       return !!relationship;
@@ -4821,7 +4901,7 @@ var accountPayablesController = {
 // src/routes/account-payables.ts
 init_schema();
 var router3 = Router3();
-router3.use(optionalAuth);
+router3.use(authenticateToken);
 router3.get("/", accountPayablesController.getAllAccountPayables);
 router3.get("/stats", accountPayablesController.getAccountPayableStats);
 router3.get("/:id/products", accountPayablesController.getProductsForAccountPayable);
@@ -4842,12 +4922,13 @@ var batchInventoryController = {
   async getAllBatches(req, res) {
     try {
       const { productId, transactionId, includeExhausted } = req.query;
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       const filters = {
         productId,
         transactionId,
         includeExhausted: includeExhausted === "true",
-        company_ids: scope.scoped ? scope.companyIds : void 0
+        company_ids: scope.scoped ? scope.companyIds : void 0,
+        purchaser_id: scope.kind === "purchaser" && scope.purchaserId ? scope.purchaserId : void 0
       };
       const batches = await batchInventoryService.getAllBatches(filters);
       res.status(200).json({
@@ -5189,6 +5270,7 @@ var accountPayableProductsController = {
 // src/routes/account-payable-products.ts
 init_schema();
 var router5 = Router5();
+router5.use(authenticateToken);
 router5.get("/", accountPayableProductsController.getAllAccountPayableProducts);
 router5.get("/account-payable/:accountPayableId", accountPayableProductsController.getProductsByAccountPayable);
 router5.get("/product/:productId", accountPayableProductsController.getAccountPayablesByProduct);
@@ -5205,7 +5287,7 @@ import { Router as Router6 } from "express";
 // src/services/accountReceivablesService.ts
 init_schema();
 init_db();
-import { eq as eq8, desc as desc8, sql as sql9, count as count7, and as and8, or as or8, like as like4, inArray as inArray6 } from "drizzle-orm";
+import { eq as eq9, desc as desc8, sql as sql9, count as count7, and as and8, or as or8, like as like4, inArray as inArray6 } from "drizzle-orm";
 function normalizeAgencyId(data) {
   if (data.agency_id === "") {
     return { ...data, agency_id: null };
@@ -5222,8 +5304,8 @@ async function adjustArCompanyBalance(params) {
   const delta = Math.round(params.delta * 100) / 100;
   const [existing] = await dbCtx.select().from(accountReceivableCompanyBalances).where(
     and8(
-      eq8(accountReceivableCompanyBalances.account_receivable_id, params.accountReceivableId),
-      eq8(accountReceivableCompanyBalances.company_id, params.companyId)
+      eq9(accountReceivableCompanyBalances.account_receivable_id, params.accountReceivableId),
+      eq9(accountReceivableCompanyBalances.company_id, params.companyId)
     )
   ).limit(1);
   if (existing) {
@@ -5231,7 +5313,7 @@ async function adjustArCompanyBalance(params) {
     const [updated] = await dbCtx.update(accountReceivableCompanyBalances).set({
       balance: next.toFixed(2),
       updated_at: sql9`now()`
-    }).where(eq8(accountReceivableCompanyBalances.id, existing.id)).returning();
+    }).where(eq9(accountReceivableCompanyBalances.id, existing.id)).returning();
     return updated;
   }
   const [created] = await dbCtx.insert(accountReceivableCompanyBalances).values({
@@ -5245,8 +5327,8 @@ async function adjustArCompanyBalance(params) {
 async function getArCompanyBalance(accountReceivableId, companyId) {
   const [row] = await db.select().from(accountReceivableCompanyBalances).where(
     and8(
-      eq8(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId),
-      eq8(accountReceivableCompanyBalances.company_id, companyId)
+      eq9(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId),
+      eq9(accountReceivableCompanyBalances.company_id, companyId)
     )
   ).limit(1);
   return row || null;
@@ -5261,7 +5343,7 @@ async function listArCompanyBalances(accountReceivableId) {
     balance: accountReceivableCompanyBalances.balance,
     created_at: accountReceivableCompanyBalances.created_at,
     updated_at: accountReceivableCompanyBalances.updated_at
-  }).from(accountReceivableCompanyBalances).leftJoin(companies, eq8(accountReceivableCompanyBalances.company_id, companies.id)).where(eq8(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId)).orderBy(companies.company_name);
+  }).from(accountReceivableCompanyBalances).leftJoin(companies, eq9(accountReceivableCompanyBalances.company_id, companies.id)).where(eq9(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId)).orderBy(companies.company_name);
 }
 var accountReceivablesService = {
   // Get all account receivables with filtering and pagination
@@ -5286,7 +5368,7 @@ var accountReceivablesService = {
         agency_name: agencies.agency_name,
         created_at: accountReceivables.created_at,
         updated_at: accountReceivables.updated_at
-      }).from(accountReceivables).leftJoin(agencies, eq8(accountReceivables.agency_id, agencies.id)).orderBy(desc8(accountReceivables.created_at)).$dynamic();
+      }).from(accountReceivables).leftJoin(agencies, eq9(accountReceivables.agency_id, agencies.id)).orderBy(desc8(accountReceivables.created_at)).$dynamic();
       if (filters?.search) {
         query = query.where(
           or8(
@@ -5298,21 +5380,21 @@ var accountReceivablesService = {
         );
       }
       if (filters?.status) {
-        query = query.where(eq8(accountReceivables.status, filters.status));
+        query = query.where(eq9(accountReceivables.status, filters.status));
       }
       if (filters?.city) {
-        query = query.where(eq8(accountReceivables.city, filters.city));
+        query = query.where(eq9(accountReceivables.city, filters.city));
       }
       if (filters?.construction_category) {
         query = query.where(
-          eq8(
+          eq9(
             accountReceivables.construction_category,
             filters.construction_category
           )
         );
       }
       if (filters?.agency_id) {
-        query = query.where(eq8(accountReceivables.agency_id, filters.agency_id));
+        query = query.where(eq9(accountReceivables.agency_id, filters.agency_id));
       }
       if (filters?.page && filters?.limit) {
         const offset = (filters.page - 1) * filters.limit;
@@ -5357,7 +5439,7 @@ var accountReceivablesService = {
         agency_name: agencies.agency_name,
         created_at: accountReceivables.created_at,
         updated_at: accountReceivables.updated_at
-      }).from(accountReceivables).leftJoin(agencies, eq8(accountReceivables.agency_id, agencies.id)).where(eq8(accountReceivables.id, id));
+      }).from(accountReceivables).leftJoin(agencies, eq9(accountReceivables.agency_id, agencies.id)).where(eq9(accountReceivables.id, id));
       return accountReceivable || null;
     } catch (error) {
       console.error("Error in getAccountReceivableById service:", error);
@@ -5476,7 +5558,7 @@ var accountReceivablesService = {
       delete processedAccountReceivable.company_balances;
       delete processedAccountReceivable.initial_balance;
       delete processedAccountReceivable.balance;
-      const [updatedAccountReceivable] = await db.update(accountReceivables).set({ ...processedAccountReceivable, updated_at: /* @__PURE__ */ new Date() }).where(eq8(accountReceivables.id, id)).returning();
+      const [updatedAccountReceivable] = await db.update(accountReceivables).set({ ...processedAccountReceivable, updated_at: /* @__PURE__ */ new Date() }).where(eq9(accountReceivables.id, id)).returning();
       return updatedAccountReceivable || null;
     } catch (error) {
       console.error("Error in updateAccountReceivable service:", error);
@@ -5502,17 +5584,17 @@ var accountReceivablesService = {
             0
           )
         `
-    }).from(transactions).where(eq8(transactions.account_receivable_id, accountReceivableId));
+    }).from(transactions).where(eq9(transactions.account_receivable_id, accountReceivableId));
     const balance = parseFloat(result?.totalRemaining?.toString() || "0");
     await db.update(accountReceivables).set({
       balance: balance.toFixed(2),
       updated_at: sql9`now()`
-    }).where(eq8(accountReceivables.id, accountReceivableId));
+    }).where(eq9(accountReceivables.id, accountReceivableId));
   },
   // Delete account receivable
   async deleteAccountReceivable(id) {
     try {
-      const result = await db.delete(accountReceivables).where(eq8(accountReceivables.id, id));
+      const result = await db.delete(accountReceivables).where(eq9(accountReceivables.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -5554,11 +5636,11 @@ var accountReceivablesService = {
         stock_destination: transactions.stock_destination
       }).from(transactionProductJunction).innerJoin(
         transactions,
-        eq8(transactionProductJunction.transaction_id, transactions.id)
+        eq9(transactionProductJunction.transaction_id, transactions.id)
       ).leftJoin(
         productsInventory,
-        eq8(transactionProductJunction.product_id, productsInventory.id)
-      ).where(eq8(transactions.account_receivable_id, accountReceivableId)).orderBy(desc8(transactionProductJunction.created_at));
+        eq9(transactionProductJunction.product_id, productsInventory.id)
+      ).where(eq9(transactions.account_receivable_id, accountReceivableId)).orderBy(desc8(transactionProductJunction.created_at));
       const purchaseTxnIds = [
         ...new Set(
           history.filter((row) => (row.type === "purchase" || row.type === "dispatch_purchase") && row.transaction_id).map((row) => row.transaction_id)
@@ -5834,7 +5916,7 @@ var accountReceivablesController = {
 // src/routes/account-receivables.ts
 init_schema();
 var router6 = Router6();
-router6.use(optionalAuth);
+router6.use(authenticateToken);
 router6.get("/", accountReceivablesController.getAllAccountReceivables);
 router6.get("/stats", accountReceivablesController.getAccountReceivableStats);
 router6.get("/:id/inventory-history", accountReceivablesController.getInventoryHistory);
@@ -5851,7 +5933,7 @@ import { Router as Router7 } from "express";
 // src/services/purchasersService.ts
 init_schema();
 init_db();
-import { eq as eq9, desc as desc9, sql as sql10, count as count8, or as or9, like as like5 } from "drizzle-orm";
+import { eq as eq10, desc as desc9, sql as sql10, count as count8, or as or9, like as like5 } from "drizzle-orm";
 import { randomBytes } from "crypto";
 
 // src/utils/password.ts
@@ -5905,7 +5987,7 @@ var purchasersService = {
   // Get all purchasers with filtering and pagination
   async getAllPurchasers(filters) {
     try {
-      let query = db.select(purchaserWithCompanySelect).from(purchasers).leftJoin(companies, eq9(companies.purchaser_id, purchasers.id)).orderBy(desc9(purchasers.created_at)).$dynamic();
+      let query = db.select(purchaserWithCompanySelect).from(purchasers).leftJoin(companies, eq10(companies.purchaser_id, purchasers.id)).orderBy(desc9(purchasers.created_at)).$dynamic();
       if (filters?.search) {
         query = query.where(
           or9(
@@ -5917,10 +5999,10 @@ var purchasersService = {
         );
       }
       if (filters?.status) {
-        query = query.where(eq9(purchasers.status, filters.status));
+        query = query.where(eq10(purchasers.status, filters.status));
       }
       if (filters?.city) {
-        query = query.where(eq9(purchasers.city, filters.city));
+        query = query.where(eq10(purchasers.city, filters.city));
       }
       if (filters?.page && filters?.limit) {
         const offset = (filters.page - 1) * filters.limit;
@@ -5936,7 +6018,7 @@ var purchasersService = {
   // Get purchaser by ID
   async getPurchaserById(id) {
     try {
-      const rows = await db.select(purchaserWithCompanySelect).from(purchasers).leftJoin(companies, eq9(companies.purchaser_id, purchasers.id)).where(eq9(purchasers.id, id));
+      const rows = await db.select(purchaserWithCompanySelect).from(purchasers).leftJoin(companies, eq10(companies.purchaser_id, purchasers.id)).where(eq10(purchasers.id, id));
       const [purchaser] = aggregatePurchaserCompanies(rows);
       return purchaser || null;
     } catch (error) {
@@ -5976,7 +6058,7 @@ var purchasersService = {
         if (!email) {
           return { purchaser: newPurchaser, userCreated: false };
         }
-        const [existingUser] = await tx.select({ id: users.id }).from(users).where(eq9(users.email, email)).limit(1);
+        const [existingUser] = await tx.select({ id: users.id }).from(users).where(eq10(users.email, email)).limit(1);
         if (existingUser) {
           const err = new Error("A user with this email already exists");
           err.statusCode = 409;
@@ -6005,7 +6087,7 @@ var purchasersService = {
   async updatePurchaser(id, purchaserData) {
     try {
       const processedPurchaser = await insertWithDefaults("purchasers", purchaserData);
-      const [updatedPurchaser] = await db.update(purchasers).set({ ...processedPurchaser, updated_at: /* @__PURE__ */ new Date() }).where(eq9(purchasers.id, id)).returning();
+      const [updatedPurchaser] = await db.update(purchasers).set({ ...processedPurchaser, updated_at: /* @__PURE__ */ new Date() }).where(eq10(purchasers.id, id)).returning();
       return updatedPurchaser || null;
     } catch (error) {
       console.error("Error in updatePurchaser service:", error);
@@ -6015,12 +6097,12 @@ var purchasersService = {
   // Delete purchaser
   async deletePurchaser(id) {
     try {
-      const [existing] = await db.select({ id: purchasers.id, name: purchasers.name }).from(purchasers).where(eq9(purchasers.id, id)).limit(1);
+      const [existing] = await db.select({ id: purchasers.id, name: purchasers.name }).from(purchasers).where(eq10(purchasers.id, id)).limit(1);
       if (!existing) {
         return { success: false, message: "Purchaser not found" };
       }
-      const [txCount] = await db.select({ n: count8() }).from(transactions).where(eq9(transactions.purchaser_id, id));
-      const [batchCount] = await db.select({ n: count8() }).from(batchInventory).where(eq9(batchInventory.purchaser_id, id));
+      const [txCount] = await db.select({ n: count8() }).from(transactions).where(eq10(transactions.purchaser_id, id));
+      const [batchCount] = await db.select({ n: count8() }).from(batchInventory).where(eq10(batchInventory.purchaser_id, id));
       const txs = Number(txCount?.n ?? 0);
       const batches = Number(batchCount?.n ?? 0);
       if (txs > 0 || batches > 0) {
@@ -6034,13 +6116,13 @@ var purchasersService = {
         err.statusCode = 409;
         throw err;
       }
-      await db.delete(purchasersProductJunction).where(eq9(purchasersProductJunction.purchaser_id, id));
-      await db.delete(purchaserAccountPayableJunction).where(eq9(purchaserAccountPayableJunction.purchaser_id, id));
-      const linkedUsers = await db.select({ id: users.id }).from(users).where(eq9(users.purchaser_id, id));
+      await db.delete(purchasersProductJunction).where(eq10(purchasersProductJunction.purchaser_id, id));
+      await db.delete(purchaserAccountPayableJunction).where(eq10(purchaserAccountPayableJunction.purchaser_id, id));
+      const linkedUsers = await db.select({ id: users.id }).from(users).where(eq10(users.purchaser_id, id));
       if (linkedUsers.length > 0) {
-        await db.delete(users).where(eq9(users.purchaser_id, id));
+        await db.delete(users).where(eq10(users.purchaser_id, id));
       }
-      const result = await db.delete(purchasers).where(eq9(purchasers.id, id));
+      const result = await db.delete(purchasers).where(eq10(purchasers.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       const removedLogins = linkedUsers.length;
       return {
@@ -6216,6 +6298,7 @@ var purchasersController = {
 // src/routes/purchasers.ts
 init_schema();
 var router7 = Router7();
+router7.use(authenticateToken);
 router7.get("/", purchasersController.getAllPurchasers);
 router7.get("/stats", purchasersController.getPurchaserStats);
 router7.get("/:id", purchasersController.getPurchaserById);
@@ -6230,7 +6313,7 @@ import { Router as Router8 } from "express";
 // src/services/purchaserProductsService.ts
 init_schema();
 init_db();
-import { eq as eq10, desc as desc10, count as count9, and as and9, inArray as inArray7 } from "drizzle-orm";
+import { eq as eq11, desc as desc10, count as count9, and as and9, inArray as inArray7 } from "drizzle-orm";
 var purchaserProductsService = {
   // Get all purchaser-product relationships with purchaser and product details
   async getAllPurchaserProducts(filters) {
@@ -6255,12 +6338,12 @@ var purchaserProductsService = {
           current_price: productsInventory.current_price,
           construction_category: productsInventory.construction_category
         }
-      }).from(purchasersProductJunction).leftJoin(purchasers, eq10(purchasersProductJunction.purchaser_id, purchasers.id)).leftJoin(productsInventory, eq10(purchasersProductJunction.product_id, productsInventory.id)).orderBy(desc10(purchasersProductJunction.created_at)).$dynamic();
+      }).from(purchasersProductJunction).leftJoin(purchasers, eq11(purchasersProductJunction.purchaser_id, purchasers.id)).leftJoin(productsInventory, eq11(purchasersProductJunction.product_id, productsInventory.id)).orderBy(desc10(purchasersProductJunction.created_at)).$dynamic();
       if (filters?.purchaserId) {
-        query = query.where(eq10(purchasersProductJunction.purchaser_id, filters.purchaserId));
+        query = query.where(eq11(purchasersProductJunction.purchaser_id, filters.purchaserId));
       }
       if (filters?.productId) {
-        query = query.where(eq10(purchasersProductJunction.product_id, filters.productId));
+        query = query.where(eq11(purchasersProductJunction.product_id, filters.productId));
       }
       const relationships = await query;
       return relationships;
@@ -6283,7 +6366,7 @@ var purchaserProductsService = {
         updated_at: productsInventory.updated_at,
         junction_id: purchasersProductJunction.id,
         junction_created_at: purchasersProductJunction.created_at
-      }).from(purchasersProductJunction).leftJoin(productsInventory, eq10(purchasersProductJunction.product_id, productsInventory.id)).where(eq10(purchasersProductJunction.purchaser_id, purchaserId)).orderBy(desc10(purchasersProductJunction.created_at));
+      }).from(purchasersProductJunction).leftJoin(productsInventory, eq11(purchasersProductJunction.product_id, productsInventory.id)).where(eq11(purchasersProductJunction.purchaser_id, purchaserId)).orderBy(desc10(purchasersProductJunction.created_at));
       return products;
     } catch (error) {
       console.error("Error in getProductsByPurchaser service:", error);
@@ -6304,7 +6387,7 @@ var purchaserProductsService = {
         updated_at: purchasers.updated_at,
         junction_id: purchasersProductJunction.id,
         junction_created_at: purchasersProductJunction.created_at
-      }).from(purchasersProductJunction).leftJoin(purchasers, eq10(purchasersProductJunction.purchaser_id, purchasers.id)).where(eq10(purchasersProductJunction.product_id, productId)).orderBy(desc10(purchasersProductJunction.created_at));
+      }).from(purchasersProductJunction).leftJoin(purchasers, eq11(purchasersProductJunction.purchaser_id, purchasers.id)).where(eq11(purchasersProductJunction.product_id, productId)).orderBy(desc10(purchasersProductJunction.created_at));
       return purchasersList;
     } catch (error) {
       console.error("Error in getPurchasersByProduct service:", error);
@@ -6326,7 +6409,7 @@ var purchaserProductsService = {
         status: purchasers.status,
         created_at: purchasers.created_at,
         updated_at: purchasers.updated_at
-      }).from(purchasersProductJunction).leftJoin(purchasers, eq10(purchasersProductJunction.purchaser_id, purchasers.id)).where(inArray7(purchasersProductJunction.product_id, productIds)).orderBy(purchasers.name);
+      }).from(purchasersProductJunction).leftJoin(purchasers, eq11(purchasersProductJunction.purchaser_id, purchasers.id)).where(inArray7(purchasersProductJunction.product_id, productIds)).orderBy(purchasers.name);
       const uniquePurchasers = purchasersList.reduce((acc, purchaser) => {
         if (purchaser.id && !acc.find((p) => p.id === purchaser.id)) {
           acc.push(purchaser);
@@ -6347,12 +6430,12 @@ var purchaserProductsService = {
         purchaser_id: purchasersProductJunction.purchaser_id,
         purchaser_name: purchasers.name,
         product_count: count9(purchasersProductJunction.product_id)
-      }).from(purchasersProductJunction).leftJoin(purchasers, eq10(purchasersProductJunction.purchaser_id, purchasers.id)).groupBy(purchasersProductJunction.purchaser_id, purchasers.name).orderBy(desc10(count9(purchasersProductJunction.product_id)));
+      }).from(purchasersProductJunction).leftJoin(purchasers, eq11(purchasersProductJunction.purchaser_id, purchasers.id)).groupBy(purchasersProductJunction.purchaser_id, purchasers.name).orderBy(desc10(count9(purchasersProductJunction.product_id)));
       const productStats = await db.select({
         product_id: purchasersProductJunction.product_id,
         product_name: productsInventory.name,
         purchaser_count: count9(purchasersProductJunction.purchaser_id)
-      }).from(purchasersProductJunction).leftJoin(productsInventory, eq10(purchasersProductJunction.product_id, productsInventory.id)).groupBy(purchasersProductJunction.product_id, productsInventory.name).orderBy(desc10(count9(purchasersProductJunction.purchaser_id)));
+      }).from(purchasersProductJunction).leftJoin(productsInventory, eq11(purchasersProductJunction.product_id, productsInventory.id)).groupBy(purchasersProductJunction.product_id, productsInventory.name).orderBy(desc10(count9(purchasersProductJunction.purchaser_id)));
       return {
         totalRelationships: totalRelationships?.count || 0,
         purchaserStats,
@@ -6366,6 +6449,7 @@ var purchaserProductsService = {
   // Create purchaser-product relationship
   async createPurchaserProduct(relationshipData) {
     try {
+      await db.delete(purchasersProductJunction).where(eq11(purchasersProductJunction.product_id, relationshipData.product_id));
       const processedRelationship = await insertWithDefaults("purchasers_product_junction", relationshipData);
       const [newRelationship] = await db.insert(purchasersProductJunction).values(processedRelationship).returning();
       return newRelationship;
@@ -6377,7 +6461,7 @@ var purchaserProductsService = {
   // Delete purchaser-product relationship by ID
   async deletePurchaserProduct(id) {
     try {
-      const result = await db.delete(purchasersProductJunction).where(eq10(purchasersProductJunction.id, id));
+      const result = await db.delete(purchasersProductJunction).where(eq11(purchasersProductJunction.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -6393,8 +6477,8 @@ var purchaserProductsService = {
     try {
       const result = await db.delete(purchasersProductJunction).where(
         and9(
-          eq10(purchasersProductJunction.purchaser_id, purchaserId),
-          eq10(purchasersProductJunction.product_id, productId)
+          eq11(purchasersProductJunction.purchaser_id, purchaserId),
+          eq11(purchasersProductJunction.product_id, productId)
         )
       );
       const deleted = (result.rowCount ?? 0) > 0;
@@ -6412,8 +6496,8 @@ var purchaserProductsService = {
     try {
       const [relationship] = await db.select({ id: purchasersProductJunction.id }).from(purchasersProductJunction).where(
         and9(
-          eq10(purchasersProductJunction.purchaser_id, purchaserId),
-          eq10(purchasersProductJunction.product_id, productId)
+          eq11(purchasersProductJunction.purchaser_id, purchaserId),
+          eq11(purchasersProductJunction.product_id, productId)
         )
       );
       return !!relationship;
@@ -6431,7 +6515,15 @@ var purchaserProductsController = {
   // Get all purchaser-product relationships
   async getAllPurchaserProducts(req, res) {
     try {
-      const relationships = await purchaserProductsService.getAllPurchaserProducts(req.query);
+      const scope = await getRoleCompanyScope(req.user);
+      const filters = { ...req.query };
+      if (scope.kind === "purchaser" && scope.scoped) {
+        if (!scope.purchaserId) {
+          return res.json({ success: true, data: [], count: 0 });
+        }
+        filters.purchaserId = scope.purchaserId;
+      }
+      const relationships = await purchaserProductsService.getAllPurchaserProducts(filters);
       res.json({
         success: true,
         data: relationships,
@@ -6449,7 +6541,20 @@ var purchaserProductsController = {
   // Get products by purchaser ID
   async getProductsByPurchaser(req, res) {
     try {
-      const { purchaserId } = req.params;
+      let { purchaserId } = req.params;
+      const scope = await getRoleCompanyScope(req.user);
+      if (scope.kind === "purchaser" && scope.scoped) {
+        if (!scope.purchaserId) {
+          return res.json({ success: true, data: [], count: 0 });
+        }
+        if (purchaserId !== scope.purchaserId) {
+          return res.status(403).json({
+            success: false,
+            message: "Cannot access another purchaser products"
+          });
+        }
+        purchaserId = scope.purchaserId;
+      }
       const products = await purchaserProductsService.getProductsByPurchaser(purchaserId);
       res.json({
         success: true,
@@ -6530,7 +6635,25 @@ var purchaserProductsController = {
   // Create purchaser-product relationship
   async createPurchaserProduct(req, res) {
     try {
-      const validatedData = insertPurchasersProductJunctionSchema.parse(req.body);
+      const scope = await getRoleCompanyScope(req.user);
+      let body = { ...req.body };
+      if (scope.kind === "purchaser" && scope.scoped) {
+        if (!scope.purchaserId || scope.companyIds.length === 0) {
+          return res.status(403).json({
+            success: false,
+            message: "No companies assigned to this purchaser"
+          });
+        }
+        body.purchaser_id = scope.purchaserId;
+        const product = await productsService.getProductById(String(body.product_id || ""));
+        if (!product?.company_id || !scope.companyIds.includes(product.company_id)) {
+          return res.status(403).json({
+            success: false,
+            message: "Product is outside purchaser scope"
+          });
+        }
+      }
+      const validatedData = insertPurchasersProductJunctionSchema.parse(body);
       const relationship = await purchaserProductsService.createPurchaserProduct(validatedData);
       res.status(201).json({
         success: true,
@@ -6606,6 +6729,7 @@ var purchaserProductsController = {
 // src/routes/purchaser-products.ts
 init_schema();
 var router8 = Router8();
+router8.use(authenticateToken);
 router8.get("/", purchaserProductsController.getAllPurchaserProducts);
 router8.get("/purchaser/:purchaserId", purchaserProductsController.getProductsByPurchaser);
 router8.get("/product/:productId", purchaserProductsController.getPurchasersByProduct);
@@ -6775,6 +6899,7 @@ var purchaserAccountPayablesController = {
 // src/routes/purchaser-account-payables.ts
 init_schema();
 var router9 = Router9();
+router9.use(authenticateToken);
 router9.get("/", purchaserAccountPayablesController.getAllPurchaserAccountPayables);
 router9.get("/purchaser/:purchaserId", purchaserAccountPayablesController.getAccountPayablesByPurchaser);
 router9.get("/account-payable/:accountPayableId", purchaserAccountPayablesController.getPurchasersByAccountPayable);
@@ -6790,7 +6915,7 @@ import { Router as Router10 } from "express";
 // src/services/invoicesService.ts
 init_schema();
 init_db();
-import { eq as eq11, desc as desc11, sql as sql12, count as count10, or as or11, like as like6 } from "drizzle-orm";
+import { eq as eq12, desc as desc11, sql as sql12, count as count10, or as or11, like as like6 } from "drizzle-orm";
 var invoicesService = {
   // Get all invoices with filtering and pagination
   async getAllInvoices(filters) {
@@ -6809,7 +6934,7 @@ var invoicesService = {
           number: accountReceivables.number,
           city: accountReceivables.city
         }
-      }).from(invoices).leftJoin(accountReceivables, eq11(invoices.account_receivable_id, accountReceivables.id)).orderBy(desc11(invoices.created_at)).$dynamic();
+      }).from(invoices).leftJoin(accountReceivables, eq12(invoices.account_receivable_id, accountReceivables.id)).orderBy(desc11(invoices.created_at)).$dynamic();
       if (filters?.search) {
         query = query.where(
           or11(
@@ -6821,11 +6946,11 @@ var invoicesService = {
       }
       if (filters?.status) {
         query = query.where(
-          eq11(invoices.status, filters.status)
+          eq12(invoices.status, filters.status)
         );
       }
       if (filters?.account_receivable_id) {
-        query = query.where(eq11(invoices.account_receivable_id, filters.account_receivable_id));
+        query = query.where(eq12(invoices.account_receivable_id, filters.account_receivable_id));
       }
       if (filters?.page && filters?.limit) {
         const offset = (filters.page - 1) * filters.limit;
@@ -6858,7 +6983,7 @@ var invoicesService = {
           address: accountReceivables.address,
           status: accountReceivables.status
         }
-      }).from(invoices).leftJoin(accountReceivables, eq11(invoices.account_receivable_id, accountReceivables.id)).where(eq11(invoices.id, id));
+      }).from(invoices).leftJoin(accountReceivables, eq12(invoices.account_receivable_id, accountReceivables.id)).where(eq12(invoices.id, id));
       if (!invoice) {
         return null;
       }
@@ -6876,7 +7001,7 @@ var invoicesService = {
           current_price: productsInventory.current_price,
           construction_category: productsInventory.construction_category
         }
-      }).from(invoiceProductJunction).leftJoin(productsInventory, eq11(invoiceProductJunction.product_id, productsInventory.id)).where(eq11(invoiceProductJunction.invoice_id, id)).orderBy(desc11(invoiceProductJunction.created_at));
+      }).from(invoiceProductJunction).leftJoin(productsInventory, eq12(invoiceProductJunction.product_id, productsInventory.id)).where(eq12(invoiceProductJunction.invoice_id, id)).orderBy(desc11(invoiceProductJunction.created_at));
       return {
         ...invoice,
         products: invoiceProducts
@@ -6902,7 +7027,7 @@ var invoicesService = {
         account_receivable_name: accountReceivables.name,
         invoice_count: count10(invoices.id),
         total_amount: sql12`COALESCE(SUM(${invoices.total_amount}), 0)`
-      }).from(invoices).leftJoin(accountReceivables, eq11(invoices.account_receivable_id, accountReceivables.id)).groupBy(invoices.account_receivable_id, accountReceivables.name).orderBy(desc11(count10(invoices.id)));
+      }).from(invoices).leftJoin(accountReceivables, eq12(invoices.account_receivable_id, accountReceivables.id)).groupBy(invoices.account_receivable_id, accountReceivables.name).orderBy(desc11(count10(invoices.id)));
       return {
         totalInvoices: totalInvoices?.count || 0,
         totalAmount: totalAmount[0]?.total || 0,
@@ -6929,7 +7054,7 @@ var invoicesService = {
   async updateInvoice(id, invoiceData) {
     try {
       const processedInvoice = await insertWithDefaults("invoices", invoiceData);
-      const [updatedInvoice] = await db.update(invoices).set({ ...processedInvoice, updated_at: /* @__PURE__ */ new Date() }).where(eq11(invoices.id, id)).returning();
+      const [updatedInvoice] = await db.update(invoices).set({ ...processedInvoice, updated_at: /* @__PURE__ */ new Date() }).where(eq12(invoices.id, id)).returning();
       return updatedInvoice || null;
     } catch (error) {
       console.error("Error in updateInvoice service:", error);
@@ -6939,8 +7064,8 @@ var invoicesService = {
   // Delete invoice
   async deleteInvoice(id) {
     try {
-      await db.delete(invoiceProductJunction).where(eq11(invoiceProductJunction.invoice_id, id));
-      const result = await db.delete(invoices).where(eq11(invoices.id, id));
+      await db.delete(invoiceProductJunction).where(eq12(invoiceProductJunction.invoice_id, id));
+      const result = await db.delete(invoices).where(eq12(invoices.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -7104,6 +7229,7 @@ var invoicesController = {
 // src/routes/invoices.ts
 init_schema();
 var router10 = Router10();
+router10.use(authenticateToken);
 router10.get("/", invoicesController.getAllInvoices);
 router10.get("/stats", invoicesController.getInvoiceStats);
 router10.get("/:id", invoicesController.getInvoiceById);
@@ -7118,7 +7244,7 @@ import { Router as Router11 } from "express";
 // src/services/invoiceProductsService.ts
 init_schema();
 init_db();
-import { eq as eq12, desc as desc12, sql as sql13, count as count11, and as and11 } from "drizzle-orm";
+import { eq as eq13, desc as desc12, sql as sql13, count as count11, and as and11 } from "drizzle-orm";
 var invoiceProductsService = {
   // Get all invoice-product relationships with invoice and product details
   async getAllInvoiceProducts(filters) {
@@ -7149,12 +7275,12 @@ var invoiceProductsService = {
           current_price: productsInventory.current_price,
           construction_category: productsInventory.construction_category
         }
-      }).from(invoiceProductJunction).leftJoin(invoices, eq12(invoiceProductJunction.invoice_id, invoices.id)).leftJoin(accountReceivables, eq12(invoices.account_receivable_id, accountReceivables.id)).leftJoin(productsInventory, eq12(invoiceProductJunction.product_id, productsInventory.id)).orderBy(desc12(invoiceProductJunction.created_at)).$dynamic();
+      }).from(invoiceProductJunction).leftJoin(invoices, eq13(invoiceProductJunction.invoice_id, invoices.id)).leftJoin(accountReceivables, eq13(invoices.account_receivable_id, accountReceivables.id)).leftJoin(productsInventory, eq13(invoiceProductJunction.product_id, productsInventory.id)).orderBy(desc12(invoiceProductJunction.created_at)).$dynamic();
       if (filters?.invoiceId) {
-        query = query.where(eq12(invoiceProductJunction.invoice_id, filters.invoiceId));
+        query = query.where(eq13(invoiceProductJunction.invoice_id, filters.invoiceId));
       }
       if (filters?.productId) {
-        query = query.where(eq12(invoiceProductJunction.product_id, filters.productId));
+        query = query.where(eq13(invoiceProductJunction.product_id, filters.productId));
       }
       const relationships = await query;
       return relationships;
@@ -7179,7 +7305,7 @@ var invoiceProductsService = {
         units_of_product: invoiceProductJunction.units_of_product,
         amount_of_product: invoiceProductJunction.amount_of_product,
         junction_created_at: invoiceProductJunction.created_at
-      }).from(invoiceProductJunction).leftJoin(productsInventory, eq12(invoiceProductJunction.product_id, productsInventory.id)).where(eq12(invoiceProductJunction.invoice_id, invoiceId)).orderBy(desc12(invoiceProductJunction.created_at));
+      }).from(invoiceProductJunction).leftJoin(productsInventory, eq13(invoiceProductJunction.product_id, productsInventory.id)).where(eq13(invoiceProductJunction.invoice_id, invoiceId)).orderBy(desc12(invoiceProductJunction.created_at));
       return products;
     } catch (error) {
       console.error("Error in getProductsByInvoice service:", error);
@@ -7195,14 +7321,14 @@ var invoiceProductsService = {
         invoice_number: invoices.invoice_number,
         product_count: count11(invoiceProductJunction.product_id),
         total_amount: sql13`COALESCE(SUM(${invoiceProductJunction.amount_of_product}), 0)`
-      }).from(invoiceProductJunction).leftJoin(invoices, eq12(invoiceProductJunction.invoice_id, invoices.id)).groupBy(invoiceProductJunction.invoice_id, invoices.invoice_number).orderBy(desc12(count11(invoiceProductJunction.product_id)));
+      }).from(invoiceProductJunction).leftJoin(invoices, eq13(invoiceProductJunction.invoice_id, invoices.id)).groupBy(invoiceProductJunction.invoice_id, invoices.invoice_number).orderBy(desc12(count11(invoiceProductJunction.product_id)));
       const productStats = await db.select({
         product_id: invoiceProductJunction.product_id,
         product_name: productsInventory.name,
         invoice_count: count11(invoiceProductJunction.invoice_id),
         total_units: sql13`COALESCE(SUM(${invoiceProductJunction.units_of_product}), 0)`,
         total_amount: sql13`COALESCE(SUM(${invoiceProductJunction.amount_of_product}), 0)`
-      }).from(invoiceProductJunction).leftJoin(productsInventory, eq12(invoiceProductJunction.product_id, productsInventory.id)).groupBy(invoiceProductJunction.product_id, productsInventory.name).orderBy(desc12(count11(invoiceProductJunction.invoice_id)));
+      }).from(invoiceProductJunction).leftJoin(productsInventory, eq13(invoiceProductJunction.product_id, productsInventory.id)).groupBy(invoiceProductJunction.product_id, productsInventory.name).orderBy(desc12(count11(invoiceProductJunction.invoice_id)));
       return {
         totalRelationships: totalRelationships?.count || 0,
         invoiceStats,
@@ -7228,7 +7354,7 @@ var invoiceProductsService = {
   async updateInvoiceProduct(id, relationshipData) {
     try {
       const processedRelationship = await insertWithDefaults("invoice_product_junction", relationshipData);
-      const [updatedRelationship] = await db.update(invoiceProductJunction).set({ ...processedRelationship, updated_at: /* @__PURE__ */ new Date() }).where(eq12(invoiceProductJunction.id, id)).returning();
+      const [updatedRelationship] = await db.update(invoiceProductJunction).set({ ...processedRelationship, updated_at: /* @__PURE__ */ new Date() }).where(eq13(invoiceProductJunction.id, id)).returning();
       return updatedRelationship || null;
     } catch (error) {
       console.error("Error in updateInvoiceProduct service:", error);
@@ -7238,7 +7364,7 @@ var invoiceProductsService = {
   // Delete invoice-product relationship by ID
   async deleteInvoiceProduct(id) {
     try {
-      const result = await db.delete(invoiceProductJunction).where(eq12(invoiceProductJunction.id, id));
+      const result = await db.delete(invoiceProductJunction).where(eq13(invoiceProductJunction.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -7254,8 +7380,8 @@ var invoiceProductsService = {
     try {
       const result = await db.delete(invoiceProductJunction).where(
         and11(
-          eq12(invoiceProductJunction.invoice_id, invoiceId),
-          eq12(invoiceProductJunction.product_id, productId)
+          eq13(invoiceProductJunction.invoice_id, invoiceId),
+          eq13(invoiceProductJunction.product_id, productId)
         )
       );
       const deleted = (result.rowCount ?? 0) > 0;
@@ -7273,8 +7399,8 @@ var invoiceProductsService = {
     try {
       const [relationship] = await db.select({ id: invoiceProductJunction.id }).from(invoiceProductJunction).where(
         and11(
-          eq12(invoiceProductJunction.invoice_id, invoiceId),
-          eq12(invoiceProductJunction.product_id, productId)
+          eq13(invoiceProductJunction.invoice_id, invoiceId),
+          eq13(invoiceProductJunction.product_id, productId)
         )
       );
       return !!relationship;
@@ -7454,6 +7580,7 @@ var invoiceProductsController = {
 // src/routes/invoice-products.ts
 init_schema();
 var router11 = Router11();
+router11.use(authenticateToken);
 router11.get("/", invoiceProductsController.getAllInvoiceProducts);
 router11.get("/invoice/:invoiceId", invoiceProductsController.getProductsByInvoice);
 router11.get("/stats", invoiceProductsController.getInvoiceProductStats);
@@ -7471,7 +7598,7 @@ init_schema();
 init_batchInventoryService();
 init_db();
 import { alias as alias3 } from "drizzle-orm/pg-core";
-import { eq as eq13, desc as desc13, asc as asc3, sql as sql14, count as count12, and as and12, or as or13, like as like7, gte as gte2, lte, inArray as inArray8, isNotNull as isNotNull2 } from "drizzle-orm";
+import { eq as eq14, desc as desc13, asc as asc3, sql as sql14, count as count12, and as and12, or as or13, like as like7, gte as gte2, lte, inArray as inArray8, isNotNull as isNotNull2 } from "drizzle-orm";
 var sourceAccounts2 = alias3(accounts, "sourceAccounts");
 var destAccounts2 = alias3(accounts, "destAccounts");
 var freightSourceAccounts2 = alias3(accounts, "freightSourceAccounts");
@@ -7500,7 +7627,7 @@ async function allocateApPaymentToInvoices(params) {
     created_at: transactions.created_at
   }).from(transactions).where(
     and12(
-      eq13(transactions.account_payable_id, params.accountPayableId),
+      eq14(transactions.account_payable_id, params.accountPayableId),
       inArray8(transactions.type, [...AP_BILL_TYPES]),
       sql14`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
     )
@@ -7524,7 +7651,7 @@ async function allocateApPaymentToInvoices(params) {
       remaining_payment: newRemaining.toFixed(2),
       freight_remaining: "0.00",
       updated_at: sql14`now()`
-    }).where(eq13(transactions.id, bill.id));
+    }).where(eq14(transactions.id, bill.id));
     bill.remaining_payment = newRemaining.toFixed(2);
     bill.freight_remaining = "0.00";
     pool2 = Math.round((pool2 - unpaidFrt) * 100) / 100;
@@ -7540,7 +7667,7 @@ async function allocateApPaymentToInvoices(params) {
     await dbCtx.update(transactions).set({
       remaining_payment: newRemaining.toFixed(2),
       updated_at: sql14`now()`
-    }).where(eq13(transactions.id, bill.id));
+    }).where(eq14(transactions.id, bill.id));
     bill.remaining_payment = newRemaining.toFixed(2);
     pool2 = Math.round((pool2 - apply) * 100) / 100;
   };
@@ -7565,7 +7692,7 @@ async function allocateArReceiptToInvoices(params) {
   const dbCtx = params.tx || db;
   let pool2 = Math.round(params.receiptAmount * 100) / 100;
   if (pool2 <= 0) return;
-  const companyFilter = params.companyId ? eq13(transactions.company_id, params.companyId) : void 0;
+  const companyFilter = params.companyId ? eq14(transactions.company_id, params.companyId) : void 0;
   const bills = await dbCtx.select({
     id: transactions.id,
     total_amount: transactions.total_amount,
@@ -7578,7 +7705,7 @@ async function allocateArReceiptToInvoices(params) {
     created_at: transactions.created_at
   }).from(transactions).where(
     and12(
-      eq13(transactions.account_receivable_id, params.accountReceivableId),
+      eq14(transactions.account_receivable_id, params.accountReceivableId),
       inArray8(transactions.type, [...AR_BILL_TYPES]),
       sql14`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`,
       companyFilter
@@ -7590,7 +7717,7 @@ async function allocateArReceiptToInvoices(params) {
     created_at: transactions.created_at
   }).from(transactions).where(
     and12(
-      eq13(transactions.account_receivable_id, params.accountReceivableId),
+      eq14(transactions.account_receivable_id, params.accountReceivableId),
       inArray8(transactions.type, [...AR_FREIGHT_SETTLEMENT_TYPES]),
       sql14`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`,
       companyFilter
@@ -7616,7 +7743,7 @@ async function allocateArReceiptToInvoices(params) {
       remaining_payment: newRemaining.toFixed(2),
       freight_remaining: "0.00",
       updated_at: sql14`now()`
-    }).where(eq13(transactions.id, bill.id));
+    }).where(eq14(transactions.id, bill.id));
     bill.remaining_payment = newRemaining.toFixed(2);
     bill.freight_remaining = "0.00";
     pool2 = Math.round((pool2 - unpaidFrt) * 100) / 100;
@@ -7632,7 +7759,7 @@ async function allocateArReceiptToInvoices(params) {
     await dbCtx.update(transactions).set({
       remaining_payment: newRemaining.toFixed(2),
       updated_at: sql14`now()`
-    }).where(eq13(transactions.id, bill.id));
+    }).where(eq14(transactions.id, bill.id));
     bill.remaining_payment = newRemaining.toFixed(2);
     pool2 = Math.round((pool2 - apply) * 100) / 100;
   };
@@ -7645,7 +7772,7 @@ async function allocateArReceiptToInvoices(params) {
     await dbCtx.update(transactions).set({
       remaining_payment: newRemaining.toFixed(2),
       updated_at: sql14`now()`
-    }).where(eq13(transactions.id, row.id));
+    }).where(eq14(transactions.id, row.id));
     row.remaining_payment = newRemaining.toFixed(2);
     pool2 = Math.round((pool2 - apply) * 100) / 100;
   };
@@ -7674,19 +7801,19 @@ var transactionsService = {
       if (filters?.type) {
         const types = filters.type.split(",").map((t) => t.trim()).filter((t) => t);
         if (types.length === 1) {
-          conditions.push(eq13(transactions.type, types[0]));
+          conditions.push(eq14(transactions.type, types[0]));
         } else if (types.length > 1) {
           conditions.push(inArray8(transactions.type, types));
         }
       }
       if (filters?.account_payable_id) {
-        conditions.push(eq13(transactions.account_payable_id, filters.account_payable_id));
+        conditions.push(eq14(transactions.account_payable_id, filters.account_payable_id));
       }
       if (filters?.account_receivable_id) {
-        conditions.push(eq13(transactions.account_receivable_id, filters.account_receivable_id));
+        conditions.push(eq14(transactions.account_receivable_id, filters.account_receivable_id));
       }
       if (filters?.company_id) {
-        conditions.push(eq13(transactions.company_id, filters.company_id));
+        conditions.push(eq14(transactions.company_id, filters.company_id));
       } else if (filters?.company_ids) {
         if (filters.company_ids.length === 0) {
           return [];
@@ -7724,7 +7851,7 @@ var transactionsService = {
         if (filters.stock_destination === "client") {
           conditions.push(
             or13(
-              eq13(transactions.stock_destination, "client"),
+              eq14(transactions.stock_destination, "client"),
               and12(
                 inArray8(transactions.type, [
                   "sale_return",
@@ -7738,21 +7865,21 @@ var transactionsService = {
           );
         } else {
           conditions.push(
-            eq13(transactions.stock_destination, filters.stock_destination)
+            eq14(transactions.stock_destination, filters.stock_destination)
           );
         }
       }
       if (filters?.purchaser_id) {
-        conditions.push(eq13(transactions.purchaser_id, filters.purchaser_id));
+        conditions.push(eq14(transactions.purchaser_id, filters.purchaser_id));
       }
       if (filters?.source_account_id) {
-        conditions.push(eq13(transactions.source_account_id, filters.source_account_id));
+        conditions.push(eq14(transactions.source_account_id, filters.source_account_id));
       }
       if (filters?.destination_account_id) {
-        conditions.push(eq13(transactions.destination_account_id, filters.destination_account_id));
+        conditions.push(eq14(transactions.destination_account_id, filters.destination_account_id));
       }
       if (filters?.mode_of_payment) {
-        conditions.push(eq13(transactions.mode_of_payment, filters.mode_of_payment));
+        conditions.push(eq14(transactions.mode_of_payment, filters.mode_of_payment));
       }
       if (filters?.date_from) {
         conditions.push(gte2(transactions.date, new Date(filters.date_from)));
@@ -7806,7 +7933,7 @@ var transactionsService = {
         account_receivable_name: accountReceivables.name,
         purchaser_name: purchasers.name,
         user_name: users.name
-      }).from(transactions).leftJoin(sourceAccounts2, eq13(transactions.source_account_id, sourceAccounts2.id)).leftJoin(destAccounts2, eq13(transactions.destination_account_id, destAccounts2.id)).leftJoin(freightSourceAccounts2, eq13(transactions.freight_source_account_id, freightSourceAccounts2.id)).leftJoin(accountPayables, eq13(transactions.account_payable_id, accountPayables.id)).leftJoin(accountReceivables, eq13(transactions.account_receivable_id, accountReceivables.id)).leftJoin(purchasers, eq13(transactions.purchaser_id, purchasers.id)).leftJoin(users, eq13(transactions.user_id, users.id)).orderBy(desc13(transactions.created_at));
+      }).from(transactions).leftJoin(sourceAccounts2, eq14(transactions.source_account_id, sourceAccounts2.id)).leftJoin(destAccounts2, eq14(transactions.destination_account_id, destAccounts2.id)).leftJoin(freightSourceAccounts2, eq14(transactions.freight_source_account_id, freightSourceAccounts2.id)).leftJoin(accountPayables, eq14(transactions.account_payable_id, accountPayables.id)).leftJoin(accountReceivables, eq14(transactions.account_receivable_id, accountReceivables.id)).leftJoin(purchasers, eq14(transactions.purchaser_id, purchasers.id)).leftJoin(users, eq14(transactions.user_id, users.id)).orderBy(desc13(transactions.created_at));
       let transactionsList;
       if (conditions.length > 0) {
         transactionsList = await baseQuery.where(and12(...conditions));
@@ -7892,7 +8019,7 @@ var transactionsService = {
             product_unit: productsInventory.unit,
             product_current_price: productsInventory.current_price,
             product_company_name: companies.company_name
-          }).from(transactionProductJunction).leftJoin(productsInventory, eq13(transactionProductJunction.product_id, productsInventory.id)).leftJoin(companies, eq13(transactionProductJunction.company_id, companies.id)).where(inArray8(transactionProductJunction.transaction_id, transactionIds));
+          }).from(transactionProductJunction).leftJoin(productsInventory, eq14(transactionProductJunction.product_id, productsInventory.id)).leftJoin(companies, eq14(transactionProductJunction.company_id, companies.id)).where(inArray8(transactionProductJunction.transaction_id, transactionIds));
           for (const junction of allProductJunctions) {
             if (!productJunctionsMap.has(junction.transaction_id)) {
               productJunctionsMap.set(junction.transaction_id, []);
@@ -7920,7 +8047,7 @@ var transactionsService = {
   // Get transaction by ID
   async getTransactionById(id) {
     try {
-      const [transaction] = await db.select().from(transactions).where(eq13(transactions.id, id));
+      const [transaction] = await db.select().from(transactions).where(eq14(transactions.id, id));
       return transaction || null;
     } catch (error) {
       console.error("Error in getTransactionById service:", error);
@@ -8004,7 +8131,7 @@ var transactionsService = {
           city: purchasers.city
         },
         user_name: users.name
-      }).from(transactions).leftJoin(sourceAccounts2, eq13(transactions.source_account_id, sourceAccounts2.id)).leftJoin(destAccounts2, eq13(transactions.destination_account_id, destAccounts2.id)).leftJoin(freightSourceAccounts2, eq13(transactions.freight_source_account_id, freightSourceAccounts2.id)).leftJoin(accountPayables, eq13(transactions.account_payable_id, accountPayables.id)).leftJoin(accountReceivables, eq13(transactions.account_receivable_id, accountReceivables.id)).leftJoin(purchasers, eq13(transactions.purchaser_id, purchasers.id)).leftJoin(users, eq13(transactions.user_id, users.id)).where(eq13(transactions.id, id));
+      }).from(transactions).leftJoin(sourceAccounts2, eq14(transactions.source_account_id, sourceAccounts2.id)).leftJoin(destAccounts2, eq14(transactions.destination_account_id, destAccounts2.id)).leftJoin(freightSourceAccounts2, eq14(transactions.freight_source_account_id, freightSourceAccounts2.id)).leftJoin(accountPayables, eq14(transactions.account_payable_id, accountPayables.id)).leftJoin(accountReceivables, eq14(transactions.account_receivable_id, accountReceivables.id)).leftJoin(purchasers, eq14(transactions.purchaser_id, purchasers.id)).leftJoin(users, eq14(transactions.user_id, users.id)).where(eq14(transactions.id, id));
       if (!transaction) {
         return null;
       }
@@ -8025,7 +8152,7 @@ var transactionsService = {
           product_unit: productsInventory.unit,
           product_current_price: productsInventory.current_price,
           product_company_name: companies.company_name
-        }).from(transactionProductJunction).leftJoin(productsInventory, eq13(transactionProductJunction.product_id, productsInventory.id)).leftJoin(companies, eq13(transactionProductJunction.company_id, companies.id)).where(eq13(transactionProductJunction.transaction_id, id)).orderBy(transactionProductJunction.created_at);
+        }).from(transactionProductJunction).leftJoin(productsInventory, eq14(transactionProductJunction.product_id, productsInventory.id)).leftJoin(companies, eq14(transactionProductJunction.company_id, companies.id)).where(eq14(transactionProductJunction.transaction_id, id)).orderBy(transactionProductJunction.created_at);
         return {
           ...transaction,
           productJunctions
@@ -8065,8 +8192,8 @@ var transactionsService = {
         if (processedTransaction.source_account_id === processedTransaction.destination_account_id) {
           throw new Error("Source and destination accounts must be different for transfer transactions");
         }
-        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.source_account_id));
-        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
+        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.destination_account_id));
         if (sourceAccount && destAccount) {
           const sourceBalance = parseFloat(sourceAccount.balance.toString());
           const destBalance = parseFloat(destAccount.balance.toString());
@@ -8122,11 +8249,11 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newSourceBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, processedTransaction.source_account_id));
+          }).where(eq14(accounts.id, processedTransaction.source_account_id));
           await db.update(accounts).set({
             balance: newDestBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, processedTransaction.destination_account_id));
+          }).where(eq14(accounts.id, processedTransaction.destination_account_id));
           const [transferOutTransaction] = await db.insert(transactions).values(transferOutData).returning();
           const [transferInTransaction] = await db.insert(transactions).values(transferInData).returning();
           return transferOutTransaction;
@@ -8136,7 +8263,7 @@ var transactionsService = {
         const paymentAmount = parseFloat(processedTransaction.paid_amount.toString());
         const accountPayableBalance = parseFloat(processedTransaction.total_amount?.toString() || "0");
         const remainingAfterPayment = parseFloat(processedTransaction.remaining_payment?.toString() || "0");
-        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.source_account_id));
+        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
         }
@@ -8150,7 +8277,7 @@ var transactionsService = {
         await db.update(accounts).set({
           balance: newSourceBalance,
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, processedTransaction.source_account_id));
+        }).where(eq14(accounts.id, processedTransaction.source_account_id));
         const transactionData2 = {
           ...processedTransaction,
           total_amount: accountPayableBalance.toFixed(2),
@@ -8191,7 +8318,7 @@ var transactionsService = {
           await db.update(transactions).set({
             payment_invoice_number: finalPaymentInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction2.id));
+          }).where(eq14(transactions.id, newTransaction2.id));
         }
         newTransaction2.payment_invoice_number = finalPaymentInvoiceNumber || void 0;
         await db.update(transactions).set({
@@ -8201,17 +8328,17 @@ var transactionsService = {
           opening_balance: sourceBalance.toString(),
           closing_balance: newSourceBalance.toString(),
           updated_at: sql14`now()`
-        }).where(eq13(transactions.id, newTransaction2.id));
+        }).where(eq14(transactions.id, newTransaction2.id));
         const [accountPayable] = await db.select({
           id: accountPayables.id,
           balance: accountPayables.balance
-        }).from(accountPayables).where(eq13(accountPayables.id, processedTransaction.account_payable_id));
+        }).from(accountPayables).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
         const currentPayableBalance = accountPayable?.balance !== null && accountPayable?.balance !== void 0 ? parseFloat(accountPayable.balance.toString()) : 0;
         const newPayableBalance = currentPayableBalance - paymentAmount;
         await db.update(accountPayables).set({
           balance: newPayableBalance.toFixed(2),
           updated_at: sql14`now()`
-        }).where(eq13(accountPayables.id, processedTransaction.account_payable_id));
+        }).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
         await allocateApPaymentToInvoices({
           accountPayableId: processedTransaction.account_payable_id,
           paymentAmount,
@@ -8223,7 +8350,7 @@ var transactionsService = {
         const paymentAmount = parseFloat(processedTransaction.paid_amount.toString());
         const accountReceivableBalance = parseFloat(processedTransaction.total_amount?.toString() || "0");
         const remainingAfterPayment = parseFloat(processedTransaction.remaining_payment?.toString() || "0");
-        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.source_account_id));
+        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
         }
@@ -8237,7 +8364,7 @@ var transactionsService = {
         await db.update(accounts).set({
           balance: newSourceBalance,
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, processedTransaction.source_account_id));
+        }).where(eq14(accounts.id, processedTransaction.source_account_id));
         const transactionData2 = {
           ...processedTransaction,
           total_amount: Math.abs(accountReceivableBalance).toFixed(2),
@@ -8279,7 +8406,7 @@ var transactionsService = {
           await db.update(transactions).set({
             payment_invoice_number: finalPaymentInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction2.id));
+          }).where(eq14(transactions.id, newTransaction2.id));
         }
         newTransaction2.payment_invoice_number = finalPaymentInvoiceNumber || void 0;
         await db.update(transactions).set({
@@ -8290,17 +8417,17 @@ var transactionsService = {
           opening_balance: sourceBalance.toString(),
           closing_balance: newSourceBalance.toString(),
           updated_at: sql14`now()`
-        }).where(eq13(transactions.id, newTransaction2.id));
+        }).where(eq14(transactions.id, newTransaction2.id));
         const [accountReceivable] = await db.select({
           id: accountReceivables.id,
           balance: accountReceivables.balance
-        }).from(accountReceivables).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+        }).from(accountReceivables).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
         const currentReceivableBalance = accountReceivable?.balance !== null && accountReceivable?.balance !== void 0 ? parseFloat(accountReceivable.balance.toString()) : 0;
         const newReceivableBalance = currentReceivableBalance + paymentAmount;
         await db.update(accountReceivables).set({
           balance: newReceivableBalance.toFixed(2),
           updated_at: sql14`now()`
-        }).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+        }).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
         return newTransaction2;
       }
       if (processedTransaction.type === "receive_able" && processedTransaction.destination_account_id && processedTransaction.account_receivable_id && processedTransaction.paid_amount) {
@@ -8309,12 +8436,12 @@ var transactionsService = {
         if (!receiptCompanyId) {
           throw new Error("Company is required for client receipts");
         }
-        const [receiptCompany] = await db.select({ id: companies.id }).from(companies).where(eq13(companies.id, receiptCompanyId));
+        const [receiptCompany] = await db.select({ id: companies.id }).from(companies).where(eq14(companies.id, receiptCompanyId));
         if (!receiptCompany) {
           throw new Error("Selected company was not found");
         }
         processedTransaction.company_id = receiptCompanyId;
-        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.destination_account_id));
         if (!destAccount) {
           throw new Error("Destination account not found");
         }
@@ -8323,7 +8450,7 @@ var transactionsService = {
         const [accountReceivable] = await db.select({
           id: accountReceivables.id,
           balance: accountReceivables.balance
-        }).from(accountReceivables).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+        }).from(accountReceivables).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
         const currentReceivableBalance = accountReceivable?.balance !== null && accountReceivable?.balance !== void 0 ? parseFloat(accountReceivable.balance.toString()) : 0;
         const remainingAfterReceipt = currentReceivableBalance - receiptAmount;
         processedTransaction.total_amount = currentReceivableBalance.toFixed(2);
@@ -8334,12 +8461,12 @@ var transactionsService = {
         await db.update(accounts).set({
           balance: newDestBalance,
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        }).where(eq14(accounts.id, processedTransaction.destination_account_id));
         const [newTransaction2] = await db.insert(transactions).values(processedTransaction).returning();
         const receiptInvoiceNumber = processedTransaction.receipt_invoice_number?.trim();
         let finalReceiptInvoiceNumber = receiptInvoiceNumber;
         if (!receiptInvoiceNumber || receiptInvoiceNumber === "") {
-          const [lastReceipt] = await db.select({ receipt_invoice_number: transactions.receipt_invoice_number }).from(transactions).where(eq13(transactions.type, "receive_able")).orderBy(desc13(transactions.created_at), desc13(transactions.id)).limit(1);
+          const [lastReceipt] = await db.select({ receipt_invoice_number: transactions.receipt_invoice_number }).from(transactions).where(eq14(transactions.type, "receive_able")).orderBy(desc13(transactions.created_at), desc13(transactions.id)).limit(1);
           let nextNumber = 1;
           if (lastReceipt?.receipt_invoice_number) {
             const match = lastReceipt.receipt_invoice_number.match(/^RC-(\d+)$/);
@@ -8351,7 +8478,7 @@ var transactionsService = {
           await db.update(transactions).set({
             receipt_invoice_number: finalReceiptInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction2.id));
+          }).where(eq14(transactions.id, newTransaction2.id));
         }
         newTransaction2.receipt_invoice_number = finalReceiptInvoiceNumber || void 0;
         await db.update(transactions).set({
@@ -8362,11 +8489,11 @@ var transactionsService = {
           closing_balance: newDestBalance.toString(),
           company_id: receiptCompanyId,
           updated_at: sql14`now()`
-        }).where(eq13(transactions.id, newTransaction2.id));
+        }).where(eq14(transactions.id, newTransaction2.id));
         await db.update(accountReceivables).set({
           balance: remainingAfterReceipt.toFixed(2),
           updated_at: sql14`now()`
-        }).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+        }).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
         await adjustArCompanyBalance({
           accountReceivableId: processedTransaction.account_receivable_id,
           companyId: receiptCompanyId,
@@ -8382,7 +8509,7 @@ var transactionsService = {
       }
       if (processedTransaction.type === "receive_able_vendor" && processedTransaction.destination_account_id && processedTransaction.account_payable_id && processedTransaction.paid_amount) {
         const receiptAmount = parseFloat(processedTransaction.paid_amount.toString());
-        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.destination_account_id));
         if (!destAccount) {
           throw new Error("Destination account not found");
         }
@@ -8391,7 +8518,7 @@ var transactionsService = {
         const [accountPayable] = await db.select({
           id: accountPayables.id,
           balance: accountPayables.balance
-        }).from(accountPayables).where(eq13(accountPayables.id, processedTransaction.account_payable_id));
+        }).from(accountPayables).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
         const currentPayableBalance = accountPayable?.balance !== null && accountPayable?.balance !== void 0 ? parseFloat(accountPayable.balance.toString()) : 0;
         const remainingAfterReceipt = currentPayableBalance + receiptAmount;
         processedTransaction.total_amount = Math.abs(currentPayableBalance).toFixed(2);
@@ -8402,7 +8529,7 @@ var transactionsService = {
         await db.update(accounts).set({
           balance: newDestBalance,
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        }).where(eq14(accounts.id, processedTransaction.destination_account_id));
         const [newTransaction2] = await db.insert(transactions).values(processedTransaction).returning();
         const receiptInvoiceNumber = processedTransaction.receipt_invoice_number?.trim();
         let finalReceiptInvoiceNumber = receiptInvoiceNumber;
@@ -8410,8 +8537,8 @@ var transactionsService = {
           const allReceipts = await db.select({ receipt_invoice_number: transactions.receipt_invoice_number }).from(transactions).where(
             and12(
               or13(
-                eq13(transactions.type, "receive_able"),
-                eq13(transactions.type, "receive_able_vendor")
+                eq14(transactions.type, "receive_able"),
+                eq14(transactions.type, "receive_able_vendor")
               ),
               sql14`${transactions.receipt_invoice_number} IS NOT NULL`,
               sql14`${transactions.receipt_invoice_number} != ''`
@@ -8434,7 +8561,7 @@ var transactionsService = {
           await db.update(transactions).set({
             receipt_invoice_number: finalReceiptInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction2.id));
+          }).where(eq14(transactions.id, newTransaction2.id));
         }
         newTransaction2.receipt_invoice_number = finalReceiptInvoiceNumber || void 0;
         await db.update(transactions).set({
@@ -8445,11 +8572,11 @@ var transactionsService = {
           opening_balance: destBalance.toString(),
           closing_balance: newDestBalance.toString(),
           updated_at: sql14`now()`
-        }).where(eq13(transactions.id, newTransaction2.id));
+        }).where(eq14(transactions.id, newTransaction2.id));
         await db.update(accountPayables).set({
           balance: remainingAfterReceipt.toFixed(2),
           updated_at: sql14`now()`
-        }).where(eq13(accountPayables.id, processedTransaction.account_payable_id));
+        }).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
         return newTransaction2;
       }
       if (processedTransaction.type === "advance_purchase_payment" && processedTransaction.source_account_id && processedTransaction.account_payable_id && processedTransaction.paid_amount) {
@@ -8457,11 +8584,11 @@ var transactionsService = {
           throw new Error("Account receivable is required for advance purchase payment");
         }
         const paymentAmount = parseFloat(processedTransaction.paid_amount.toString());
-        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.source_account_id));
+        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
         }
-        const [taggedReceivable] = await db.select({ id: accountReceivables.id }).from(accountReceivables).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+        const [taggedReceivable] = await db.select({ id: accountReceivables.id }).from(accountReceivables).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
         if (!taggedReceivable) {
           throw new Error("Account receivable not found");
         }
@@ -8478,7 +8605,7 @@ var transactionsService = {
         await db.update(accounts).set({
           balance: newSourceBalance,
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, processedTransaction.source_account_id));
+        }).where(eq14(accounts.id, processedTransaction.source_account_id));
         const [newTransaction2] = await db.insert(transactions).values(processedTransaction).returning();
         const paymentInvoiceNumber = processedTransaction.payment_invoice_number?.trim();
         let finalPaymentInvoiceNumber = paymentInvoiceNumber;
@@ -8508,19 +8635,19 @@ var transactionsService = {
           await db.update(transactions).set({
             payment_invoice_number: finalPaymentInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction2.id));
+          }).where(eq14(transactions.id, newTransaction2.id));
         }
         newTransaction2.payment_invoice_number = finalPaymentInvoiceNumber || void 0;
         const [accountPayable] = await db.select({
           id: accountPayables.id,
           balance: accountPayables.balance
-        }).from(accountPayables).where(eq13(accountPayables.id, processedTransaction.account_payable_id));
+        }).from(accountPayables).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
         const currentPayableBalance = accountPayable?.balance !== null && accountPayable?.balance !== void 0 ? parseFloat(accountPayable.balance.toString()) : 0;
         const newPayableBalance = currentPayableBalance - paymentAmount;
         await db.update(accountPayables).set({
           balance: newPayableBalance.toFixed(2),
           updated_at: sql14`now()`
-        }).where(eq13(accountPayables.id, processedTransaction.account_payable_id));
+        }).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
         return newTransaction2;
       }
       if (processedTransaction.type === "advance_sale_payment" && processedTransaction.destination_account_id && processedTransaction.account_receivable_id && processedTransaction.paid_amount) {
@@ -8529,12 +8656,12 @@ var transactionsService = {
         if (!advanceCompanyId) {
           throw new Error("Company is required for advance payment from client");
         }
-        const [advanceCompany] = await db.select({ id: companies.id }).from(companies).where(eq13(companies.id, advanceCompanyId));
+        const [advanceCompany] = await db.select({ id: companies.id }).from(companies).where(eq14(companies.id, advanceCompanyId));
         if (!advanceCompany) {
           throw new Error("Selected company was not found");
         }
         processedTransaction.company_id = advanceCompanyId;
-        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.destination_account_id));
         if (!destAccount) {
           throw new Error("Destination account not found");
         }
@@ -8543,7 +8670,7 @@ var transactionsService = {
         const [accountReceivable] = await db.select({
           id: accountReceivables.id,
           balance: accountReceivables.balance
-        }).from(accountReceivables).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+        }).from(accountReceivables).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
         const currentReceivableBalance = accountReceivable?.balance !== null && accountReceivable?.balance !== void 0 ? parseFloat(accountReceivable.balance.toString()) : 0;
         const remainingAfterReceipt = currentReceivableBalance - receiptAmount;
         processedTransaction.total_amount = receiptAmount.toFixed(2);
@@ -8554,14 +8681,14 @@ var transactionsService = {
         await db.update(accounts).set({
           balance: newDestBalance,
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        }).where(eq14(accounts.id, processedTransaction.destination_account_id));
         const [newTransaction2] = await db.insert(transactions).values(processedTransaction).returning();
         const receiptInvoiceNumber = processedTransaction.receipt_invoice_number?.trim();
         let finalReceiptInvoiceNumber = receiptInvoiceNumber;
         if (!receiptInvoiceNumber || receiptInvoiceNumber === "") {
           const allReceipts = await db.select({ receipt_invoice_number: transactions.receipt_invoice_number }).from(transactions).where(
             and12(
-              eq13(transactions.type, "advance_sale_payment"),
+              eq14(transactions.type, "advance_sale_payment"),
               sql14`${transactions.receipt_invoice_number} IS NOT NULL`
             )
           );
@@ -8582,13 +8709,13 @@ var transactionsService = {
           await db.update(transactions).set({
             receipt_invoice_number: finalReceiptInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction2.id));
+          }).where(eq14(transactions.id, newTransaction2.id));
           newTransaction2.receipt_invoice_number = finalReceiptInvoiceNumber;
         }
         await db.update(accountReceivables).set({
           balance: remainingAfterReceipt.toFixed(2),
           updated_at: sql14`now()`
-        }).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+        }).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
         await adjustArCompanyBalance({
           accountReceivableId: processedTransaction.account_receivable_id,
           companyId: advanceCompanyId,
@@ -8599,7 +8726,7 @@ var transactionsService = {
       const expenseTypes = ["payroll", "fixed_utility", "fixed_expense", "miscellaneous"];
       if (expenseTypes.includes(processedTransaction.type) && processedTransaction.source_account_id && processedTransaction.paid_amount) {
         const expenseAmount = parseFloat(processedTransaction.paid_amount.toString());
-        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.source_account_id));
+        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
         }
@@ -8614,13 +8741,13 @@ var transactionsService = {
         await db.update(accounts).set({
           balance: newSourceBalance,
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, processedTransaction.source_account_id));
+        }).where(eq14(accounts.id, processedTransaction.source_account_id));
         const [newTransaction2] = await db.insert(transactions).values(processedTransaction).returning();
         return newTransaction2;
       }
       if (processedTransaction.type === "deposit" && processedTransaction.destination_account_id && processedTransaction.paid_amount) {
         const depositAmount = parseFloat(processedTransaction.paid_amount.toString());
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, processedTransaction.destination_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const newBalance = currentBalance + depositAmount;
@@ -8630,7 +8757,7 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, processedTransaction.destination_account_id));
+          }).where(eq14(accounts.id, processedTransaction.destination_account_id));
         }
       }
       const [newTransaction] = await db.insert(transactions).values(processedTransaction).returning();
@@ -8643,7 +8770,7 @@ var transactionsService = {
   // Update transaction
   async updateTransaction(id, transactionData) {
     try {
-      const [existingTransaction] = await db.select().from(transactions).where(eq13(transactions.id, id));
+      const [existingTransaction] = await db.select().from(transactions).where(eq14(transactions.id, id));
       if (!existingTransaction) {
         return null;
       }
@@ -8671,7 +8798,7 @@ var transactionsService = {
         processedTransaction.remaining_payment = remaining.toFixed(2);
       }
       if (processedTransaction.type === "deposit" && processedTransaction.destination_account_id && processedTransaction.paid_amount) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, processedTransaction.destination_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const depositAmount = parseFloat(processedTransaction.paid_amount.toString());
@@ -8682,13 +8809,13 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, processedTransaction.destination_account_id));
+          }).where(eq14(accounts.id, processedTransaction.destination_account_id));
         }
       }
       const expenseTypes = ["payroll", "fixed_utility", "fixed_expense", "miscellaneous"];
       if (expenseTypes.includes(processedTransaction.type) && processedTransaction.source_account_id && processedTransaction.paid_amount) {
         const expenseAmount = parseFloat(processedTransaction.paid_amount.toString());
-        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq13(accounts.id, processedTransaction.source_account_id));
+        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
         }
@@ -8703,12 +8830,12 @@ var transactionsService = {
         await db.update(accounts).set({
           balance: newSourceBalance,
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, processedTransaction.source_account_id));
+        }).where(eq14(accounts.id, processedTransaction.source_account_id));
       }
       if (processedTransaction.type === "transfer" && processedTransaction.source_account_id && processedTransaction.destination_account_id && processedTransaction.paid_amount) {
         const transferAmount = parseFloat(processedTransaction.paid_amount.toString());
-        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, processedTransaction.source_account_id));
-        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, processedTransaction.destination_account_id));
+        const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
+        const [destAccount] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, processedTransaction.destination_account_id));
         if (sourceAccount && destAccount) {
           const sourceBalance = parseFloat(sourceAccount.balance.toString());
           const destBalance = parseFloat(destAccount.balance.toString());
@@ -8719,17 +8846,17 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newSourceBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, processedTransaction.source_account_id));
+          }).where(eq14(accounts.id, processedTransaction.source_account_id));
           await db.update(accounts).set({
             balance: newDestBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, processedTransaction.destination_account_id));
+          }).where(eq14(accounts.id, processedTransaction.destination_account_id));
         }
       }
       const [updatedTransaction] = await db.update(transactions).set({
         ...processedTransaction,
         updated_at: sql14`now()`
-      }).where(eq13(transactions.id, id)).returning();
+      }).where(eq14(transactions.id, id)).returning();
       return updatedTransaction || null;
     } catch (error) {
       console.error("Error in updateTransaction service:", error);
@@ -8739,7 +8866,7 @@ var transactionsService = {
   // Delete transaction
   async deleteTransaction(id) {
     try {
-      const [existingTransaction] = await db.select().from(transactions).where(eq13(transactions.id, id));
+      const [existingTransaction] = await db.select().from(transactions).where(eq14(transactions.id, id));
       if (!existingTransaction) {
         return {
           success: false,
@@ -8748,26 +8875,26 @@ var transactionsService = {
       }
       if (existingTransaction.type === "transfer_out" || existingTransaction.type === "transfer_in") {
         const relatedTransactionType = existingTransaction.type === "transfer_out" ? "transfer_in" : "transfer_out";
-        const whereConditions = [eq13(transactions.type, relatedTransactionType)];
+        const whereConditions = [eq14(transactions.type, relatedTransactionType)];
         if (existingTransaction.total_amount) {
-          whereConditions.push(eq13(transactions.total_amount, existingTransaction.total_amount));
+          whereConditions.push(eq14(transactions.total_amount, existingTransaction.total_amount));
         }
         if (existingTransaction.date) {
-          whereConditions.push(eq13(transactions.date, existingTransaction.date));
+          whereConditions.push(eq14(transactions.date, existingTransaction.date));
         }
         const [relatedTransaction] = whereConditions.length > 1 ? await db.select().from(transactions).where(and12(...whereConditions)) : await db.select().from(transactions).where(whereConditions[0]);
         if (relatedTransaction) {
           await this.reverseTransactionBalance(existingTransaction);
           await this.reverseTransactionBalance(relatedTransaction);
-          await db.delete(transactions).where(eq13(transactions.id, id));
-          await db.delete(transactions).where(eq13(transactions.id, relatedTransaction.id));
+          await db.delete(transactions).where(eq14(transactions.id, id));
+          await db.delete(transactions).where(eq14(transactions.id, relatedTransaction.id));
           return {
             success: true,
             message: "Transfer transaction deleted successfully (both transfer out and transfer in)"
           };
         } else {
           await this.reverseTransactionBalance(existingTransaction);
-          const result2 = await db.delete(transactions).where(eq13(transactions.id, id));
+          const result2 = await db.delete(transactions).where(eq14(transactions.id, id));
           const deleted2 = (result2.rowCount ?? 0) > 0;
           return {
             success: deleted2,
@@ -8776,7 +8903,7 @@ var transactionsService = {
         }
       }
       await this.reverseTransactionBalance(existingTransaction);
-      const result = await db.delete(transactions).where(eq13(transactions.id, id));
+      const result = await db.delete(transactions).where(eq14(transactions.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -8791,7 +8918,7 @@ var transactionsService = {
   async reverseTransactionBalance(transaction) {
     try {
       if (transaction.type === "deposit" && transaction.destination_account_id && transaction.paid_amount) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, transaction.destination_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, transaction.destination_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const depositAmount = parseFloat(transaction.paid_amount.toString());
@@ -8799,11 +8926,11 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, transaction.destination_account_id));
+          }).where(eq14(accounts.id, transaction.destination_account_id));
         }
       }
       if (transaction.type === "deposit" && transaction.source_account_id && transaction.paid_amount && !transaction.destination_account_id) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, transaction.source_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, transaction.source_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const depositAmount = parseFloat(transaction.paid_amount.toString());
@@ -8811,11 +8938,11 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, transaction.source_account_id));
+          }).where(eq14(accounts.id, transaction.source_account_id));
         }
       }
       if (transaction.type === "deposit" && transaction.destination_account_id && transaction.total_amount && !transaction.paid_amount) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, transaction.destination_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, transaction.destination_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const depositAmount = parseFloat(transaction.total_amount.toString());
@@ -8823,11 +8950,11 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, transaction.destination_account_id));
+          }).where(eq14(accounts.id, transaction.destination_account_id));
         }
       }
       if (transaction.type === "transfer_out" && transaction.source_account_id && transaction.paid_amount) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, transaction.source_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, transaction.source_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const transferAmount = parseFloat(transaction.paid_amount.toString());
@@ -8835,11 +8962,11 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, transaction.source_account_id));
+          }).where(eq14(accounts.id, transaction.source_account_id));
         }
       }
       if (transaction.type === "transfer_in" && transaction.destination_account_id && transaction.paid_amount) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, transaction.destination_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, transaction.destination_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const transferAmount = parseFloat(transaction.paid_amount.toString());
@@ -8847,11 +8974,11 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, transaction.destination_account_id));
+          }).where(eq14(accounts.id, transaction.destination_account_id));
         }
       }
       if (transaction.type === "advance_purchase_payment" && transaction.source_account_id && transaction.paid_amount) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, transaction.source_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, transaction.source_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const paymentAmount = parseFloat(transaction.paid_amount.toString());
@@ -8859,10 +8986,10 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, transaction.source_account_id));
+          }).where(eq14(accounts.id, transaction.source_account_id));
         }
         if (transaction.account_payable_id) {
-          const [accountPayable] = await db.select({ id: accountPayables.id, balance: accountPayables.balance }).from(accountPayables).where(eq13(accountPayables.id, transaction.account_payable_id));
+          const [accountPayable] = await db.select({ id: accountPayables.id, balance: accountPayables.balance }).from(accountPayables).where(eq14(accountPayables.id, transaction.account_payable_id));
           if (accountPayable) {
             const currentPayableBalance = parseFloat(accountPayable.balance.toString());
             const paymentAmount = parseFloat(transaction.paid_amount.toString());
@@ -8870,12 +8997,12 @@ var transactionsService = {
             await db.update(accountPayables).set({
               balance: newPayableBalance.toFixed(2),
               updated_at: sql14`now()`
-            }).where(eq13(accountPayables.id, transaction.account_payable_id));
+            }).where(eq14(accountPayables.id, transaction.account_payable_id));
           }
         }
       }
       if (transaction.type === "advance_sale_payment" && transaction.destination_account_id && transaction.paid_amount) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, transaction.destination_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, transaction.destination_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const receiptAmount = parseFloat(transaction.paid_amount.toString());
@@ -8883,10 +9010,10 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, transaction.destination_account_id));
+          }).where(eq14(accounts.id, transaction.destination_account_id));
         }
         if (transaction.account_receivable_id) {
-          const [accountReceivable] = await db.select({ id: accountReceivables.id, balance: accountReceivables.balance }).from(accountReceivables).where(eq13(accountReceivables.id, transaction.account_receivable_id));
+          const [accountReceivable] = await db.select({ id: accountReceivables.id, balance: accountReceivables.balance }).from(accountReceivables).where(eq14(accountReceivables.id, transaction.account_receivable_id));
           if (accountReceivable) {
             const currentReceivableBalance = parseFloat(accountReceivable.balance.toString());
             const receiptAmount = parseFloat(transaction.paid_amount.toString());
@@ -8894,13 +9021,13 @@ var transactionsService = {
             await db.update(accountReceivables).set({
               balance: newReceivableBalance.toFixed(2),
               updated_at: sql14`now()`
-            }).where(eq13(accountReceivables.id, transaction.account_receivable_id));
+            }).where(eq14(accountReceivables.id, transaction.account_receivable_id));
           }
         }
       }
       const expenseTypes = ["payroll", "fixed_utility", "fixed_expense", "miscellaneous"];
       if (expenseTypes.includes(transaction.type) && transaction.source_account_id && transaction.paid_amount) {
-        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, transaction.source_account_id));
+        const [account] = await db.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, transaction.source_account_id));
         if (account) {
           const currentBalance = parseFloat(account.balance.toString());
           const expenseAmount = parseFloat(transaction.paid_amount.toString());
@@ -8908,7 +9035,7 @@ var transactionsService = {
           await db.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, transaction.source_account_id));
+          }).where(eq14(accounts.id, transaction.source_account_id));
         }
       }
     } catch (error) {
@@ -8919,7 +9046,7 @@ var transactionsService = {
   // Get transactions by type
   async getTransactionsByType(type) {
     try {
-      const transactionsList = await db.select().from(transactions).where(eq13(transactions.type, type)).orderBy(desc13(transactions.created_at));
+      const transactionsList = await db.select().from(transactions).where(eq14(transactions.type, type)).orderBy(desc13(transactions.created_at));
       return transactionsList;
     } catch (error) {
       console.error("Error in getTransactionsByType service:", error);
@@ -8931,8 +9058,8 @@ var transactionsService = {
     try {
       const transactionsList = await db.select().from(transactions).where(
         or13(
-          eq13(transactions.source_account_id, accountId),
-          eq13(transactions.destination_account_id, accountId)
+          eq14(transactions.source_account_id, accountId),
+          eq14(transactions.destination_account_id, accountId)
         )
       ).orderBy(desc13(transactions.created_at));
       return transactionsList;
@@ -8960,9 +9087,9 @@ var transactionsService = {
   // Get all payment transactions (pay_able) with vendor info and filtering
   async getPaymentTransactions(filters) {
     try {
-      const conditions = [eq13(transactions.type, "pay_able")];
+      const conditions = [eq14(transactions.type, "pay_able")];
       if (filters?.account_payable_id) {
-        conditions.push(eq13(transactions.account_payable_id, filters.account_payable_id));
+        conditions.push(eq14(transactions.account_payable_id, filters.account_payable_id));
       }
       if (filters?.date_from) {
         conditions.push(gte2(transactions.date, new Date(filters.date_from)));
@@ -8996,7 +9123,7 @@ var transactionsService = {
           address: accountPayables.address
         }
         // payables table removed - use transactions.remaining instead
-      }).from(transactions).leftJoin(accountPayables, eq13(transactions.account_payable_id, accountPayables.id)).where(and12(...conditions)).orderBy(desc13(transactions.date), desc13(transactions.created_at));
+      }).from(transactions).leftJoin(accountPayables, eq14(transactions.account_payable_id, accountPayables.id)).where(and12(...conditions)).orderBy(desc13(transactions.date), desc13(transactions.created_at));
       let transactionsList;
       if (filters?.page && filters?.limit) {
         const offset = (filters.page - 1) * filters.limit;
@@ -9013,7 +9140,7 @@ var transactionsService = {
   // Get transactions by account receivable
   async getTransactionsByAccountReceivable(accountReceivableId) {
     try {
-      const transactionsList = await db.select().from(transactions).where(eq13(transactions.account_receivable_id, accountReceivableId)).orderBy(desc13(transactions.created_at));
+      const transactionsList = await db.select().from(transactions).where(eq14(transactions.account_receivable_id, accountReceivableId)).orderBy(desc13(transactions.created_at));
       return transactionsList;
     } catch (error) {
       console.error("Error in getTransactionsByAccountReceivable service:", error);
@@ -9023,7 +9150,7 @@ var transactionsService = {
   // Get transactions by purchaser
   async getTransactionsByPurchaser(purchaserId) {
     try {
-      const transactionsList = await db.select().from(transactions).where(eq13(transactions.purchaser_id, purchaserId)).orderBy(desc13(transactions.created_at));
+      const transactionsList = await db.select().from(transactions).where(eq14(transactions.purchaser_id, purchaserId)).orderBy(desc13(transactions.created_at));
       return transactionsList;
     } catch (error) {
       console.error("Error in getTransactionsByPurchaser service:", error);
@@ -9085,7 +9212,7 @@ var transactionsService = {
         if (!saleCompanyId) {
           throw new Error("Company is required for sale transactions");
         }
-        const [saleCompanyRow] = await tx.select({ id: companies.id }).from(companies).where(eq13(companies.id, saleCompanyId));
+        const [saleCompanyRow] = await tx.select({ id: companies.id }).from(companies).where(eq14(companies.id, saleCompanyId));
         if (!saleCompanyRow) {
           throw new Error("Company not found");
         }
@@ -9117,7 +9244,7 @@ var transactionsService = {
         let freightAccountOpening = 0;
         let freightAccountClosing = 0;
         if (advancePayment > 0 && destinationAccountId) {
-          const [account] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, destinationAccountId));
+          const [account] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, destinationAccountId));
           if (!account) {
             throw new Error("Destination account not found");
           }
@@ -9129,7 +9256,7 @@ var transactionsService = {
           }
         }
         if (freightPaid && freightAmount > 0 && freightSourceAccountId) {
-          const [freightAccount] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, freightSourceAccountId));
+          const [freightAccount] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, freightSourceAccountId));
           if (!freightAccount) {
             throw new Error("Freight source account not found");
           }
@@ -9162,9 +9289,9 @@ var transactionsService = {
           const allSales = await tx.select({ sale_invoice_number: transactions.sale_invoice_number }).from(transactions).where(
             and12(
               or13(
-                eq13(transactions.type, "sale"),
-                eq13(transactions.type, "advance_sale_inventory"),
-                eq13(transactions.type, "dispatch_sale")
+                eq14(transactions.type, "sale"),
+                eq14(transactions.type, "advance_sale_inventory"),
+                eq14(transactions.type, "dispatch_sale")
               ),
               sql14`${transactions.sale_invoice_number} IS NOT NULL`
             )
@@ -9186,7 +9313,7 @@ var transactionsService = {
           await tx.update(transactions).set({
             sale_invoice_number: finalSaleInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction.id));
+          }).where(eq14(transactions.id, newTransaction.id));
         }
         newTransaction.sale_invoice_number = finalSaleInvoiceNumber || void 0;
         const productJunctions = [];
@@ -9202,7 +9329,7 @@ var transactionsService = {
           if (Math.abs(sumOfBatchQuantities - totalQuantity) > 0.01) {
             throw new Error(`Total quantity (${totalQuantity}) does not match sum of batch quantities (${sumOfBatchQuantities}) for product ${product.product_id}`);
           }
-          const [currentProduct] = await tx.select().from(productsInventory).where(eq13(productsInventory.id, product.product_id));
+          const [currentProduct] = await tx.select().from(productsInventory).where(eq14(productsInventory.id, product.product_id));
           if (!currentProduct) {
             throw new Error(`Product with ID ${product.product_id} not found`);
           }
@@ -9218,7 +9345,7 @@ var transactionsService = {
           const discountedUnitPrice = salePricePerUnit - discountPerUnit;
           let warehouseQtySold = 0;
           for (const allocation of product.batchAllocations) {
-            const [batch] = await tx.select().from(batchInventory).where(eq13(batchInventory.id, allocation.batch_id));
+            const [batch] = await tx.select().from(batchInventory).where(eq14(batchInventory.id, allocation.batch_id));
             if (!batch) {
               throw new Error(`Batch with ID ${allocation.batch_id} not found`);
             }
@@ -9275,7 +9402,7 @@ var transactionsService = {
           productJunctions.push(productJunction);
           let productProfitLoss = 0;
           for (const allocation of product.batchAllocations) {
-            const [batch] = await tx.select().from(batchInventory).where(eq13(batchInventory.id, allocation.batch_id));
+            const [batch] = await tx.select().from(batchInventory).where(eq14(batchInventory.id, allocation.batch_id));
             if (!batch) {
               throw new Error(`Batch with ID ${allocation.batch_id} not found`);
             }
@@ -9313,7 +9440,7 @@ var transactionsService = {
           await tx.update(transactions).set({
             profit_loss: totalProfitLoss.toFixed(2),
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction.id));
+          }).where(eq14(transactions.id, newTransaction.id));
           newTransaction.profit_loss = totalProfitLoss.toFixed(2);
         }
         if (advancePayment > 0 && destinationAccountId) {
@@ -9321,13 +9448,13 @@ var transactionsService = {
             balance: newBalance,
             // balance is a number/real type, not string
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, destinationAccountId));
+          }).where(eq14(accounts.id, destinationAccountId));
         }
         if (freightPaid && freightAmount > 0 && freightSourceAccountId && !(freightSourceAccountId === destinationAccountId && advancePayment > 0)) {
           await tx.update(accounts).set({
             balance: freightAccountClosing,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, freightSourceAccountId));
+          }).where(eq14(accounts.id, freightSourceAccountId));
         }
         if (!processedTransaction.account_receivable_id) {
           throw new Error("Account Receivable ID is required for sale transactions");
@@ -9337,13 +9464,13 @@ var transactionsService = {
           const [accountReceivable] = await tx.select({
             id: accountReceivables.id,
             balance: accountReceivables.balance
-          }).from(accountReceivables).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+          }).from(accountReceivables).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
           const currentReceivableBalance = accountReceivable?.balance !== null && accountReceivable?.balance !== void 0 ? parseFloat(accountReceivable.balance.toString()) : 0;
           const newReceivableBalance = currentReceivableBalance + remainingAmount;
           await tx.update(accountReceivables).set({
             balance: newReceivableBalance.toFixed(2),
             updated_at: sql14`now()`
-          }).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+          }).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
           await adjustArCompanyBalance({
             accountReceivableId: processedTransaction.account_receivable_id,
             companyId: saleCompanyId,
@@ -9416,7 +9543,7 @@ var transactionsService = {
         const [companyRow] = await tx.select({
           id: companies.id,
           purchaser_id: companies.purchaser_id
-        }).from(companies).where(eq13(companies.id, companyId));
+        }).from(companies).where(eq14(companies.id, companyId));
         if (!companyRow) {
           throw new Error("Company not found");
         }
@@ -9459,7 +9586,7 @@ var transactionsService = {
         let currentBalance = 0;
         let newBalance = 0;
         if (advancePayment > 0 && processedTransaction.source_account_id) {
-          const [account] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, processedTransaction.source_account_id));
+          const [account] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
           if (!account) {
             throw new Error("Source account not found");
           }
@@ -9473,7 +9600,7 @@ var transactionsService = {
         let freightAccountOpening = 0;
         let freightAccountClosing = 0;
         if (freightPaid && freightAmount > 0 && freightSourceAccountId) {
-          const [freightAccount] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, freightSourceAccountId));
+          const [freightAccount] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, freightSourceAccountId));
           if (!freightAccount) {
             throw new Error("Freight source account not found");
           }
@@ -9509,20 +9636,20 @@ var transactionsService = {
           await tx.update(transactions).set({
             purchase_invoice_number: finalPurchaseInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction.id));
+          }).where(eq14(transactions.id, newTransaction.id));
         }
         newTransaction.purchase_invoice_number = finalPurchaseInvoiceNumber || void 0;
         if (advancePayment > 0 && processedTransaction.source_account_id) {
           await tx.update(accounts).set({
             balance: newBalance,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, processedTransaction.source_account_id));
+          }).where(eq14(accounts.id, processedTransaction.source_account_id));
         }
         if (freightPaid && freightAmount > 0 && freightSourceAccountId && !(freightSourceAccountId === processedTransaction.source_account_id && advancePayment > 0)) {
           await tx.update(accounts).set({
             balance: freightAccountClosing,
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, freightSourceAccountId));
+          }).where(eq14(accounts.id, freightSourceAccountId));
         }
         const productJunctions = [];
         const createdBatches = [];
@@ -9532,7 +9659,7 @@ var transactionsService = {
         );
         const freightPerUnitAll = freightAmount > 0 && purchaseTotalQty > 0 ? freightAmount / purchaseTotalQty : 0;
         for (const productCalc of productDiscountCalculations) {
-          const [currentProduct] = await tx.select().from(productsInventory).where(eq13(productsInventory.id, productCalc.product_id));
+          const [currentProduct] = await tx.select().from(productsInventory).where(eq14(productsInventory.id, productCalc.product_id));
           if (!currentProduct) {
             throw new Error(`Product with ID ${productCalc.product_id} not found`);
           }
@@ -9604,13 +9731,13 @@ var transactionsService = {
           const [accountPayable] = await tx.select({
             id: accountPayables.id,
             balance: accountPayables.balance
-          }).from(accountPayables).where(eq13(accountPayables.id, processedTransaction.account_payable_id));
+          }).from(accountPayables).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
           const currentBalance2 = accountPayable?.balance !== null && accountPayable?.balance !== void 0 ? parseFloat(accountPayable.balance.toString()) : 0;
           const newBalance2 = currentBalance2 + remainingAmount;
           await tx.update(accountPayables).set({
             balance: newBalance2.toFixed(2),
             updated_at: sql14`now()`
-          }).where(eq13(accountPayables.id, processedTransaction.account_payable_id));
+          }).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
         }
         return {
           transaction: newTransaction,
@@ -9736,7 +9863,14 @@ var transactionsService = {
           freightBilledIncome: 0
         };
       }
-      const companyScope = filters?.company_ids && filters.company_ids.length > 0 ? inArray8(transactions.company_id, filters.company_ids) : void 0;
+      const scopeParts = [];
+      if (filters?.company_ids && filters.company_ids.length > 0) {
+        scopeParts.push(inArray8(transactions.company_id, filters.company_ids));
+      }
+      if (filters?.purchaser_id) {
+        scopeParts.push(eq14(transactions.purchaser_id, filters.purchaser_id));
+      }
+      const companyScope = scopeParts.length === 0 ? void 0 : scopeParts.length === 1 ? scopeParts[0] : and12(...scopeParts);
       const [totalCountResult] = await db.select({ count: count12() }).from(transactions).where(companyScope);
       const [totalAmountResult] = await db.select({
         totalAmount: sql14`COALESCE(SUM(${transactions.total_amount}), 0)`,
@@ -9857,15 +9991,15 @@ var transactionsService = {
           const [batchRow] = await tx.select({
             product_id: batchInventory.product_id,
             purchase_transaction_id: batchInventory.transaction_id
-          }).from(batchInventory).where(eq13(batchInventory.id, returns[0].batch_id)).limit(1);
+          }).from(batchInventory).where(eq14(batchInventory.id, returns[0].batch_id)).limit(1);
           if (batchRow?.purchase_transaction_id) {
-            const [origPurchase] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq13(transactions.id, batchRow.purchase_transaction_id)).limit(1);
+            const [origPurchase] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq14(transactions.id, batchRow.purchase_transaction_id)).limit(1);
             if (origPurchase?.company_id) {
               returnCompanyId = String(origPurchase.company_id).trim();
             }
           }
           if (!returnCompanyId && batchRow?.product_id) {
-            const [prod] = await tx.select({ company_id: productsInventory.company_id }).from(productsInventory).where(eq13(productsInventory.id, batchRow.product_id)).limit(1);
+            const [prod] = await tx.select({ company_id: productsInventory.company_id }).from(productsInventory).where(eq14(productsInventory.id, batchRow.product_id)).limit(1);
             if (prod?.company_id) {
               returnCompanyId = String(prod.company_id).trim();
             }
@@ -9876,7 +10010,7 @@ var transactionsService = {
             "Company is required for purchase returns (set on original purchase or return payload)"
           );
         }
-        const [destinationAccount] = await tx.select().from(accounts).where(eq13(accounts.id, transactionData.destination_account_id));
+        const [destinationAccount] = await tx.select().from(accounts).where(eq14(accounts.id, transactionData.destination_account_id));
         if (!destinationAccount) {
           throw new Error("Destination account not found");
         }
@@ -9918,7 +10052,7 @@ var transactionsService = {
             freightAccountOpening = currentDestBalance;
             freightAccountClosing = newDestBalance;
           } else {
-            const [freightAccount] = await tx.select({ id: accounts.id, name: accounts.name, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, freightSourceAccountId));
+            const [freightAccount] = await tx.select({ id: accounts.id, name: accounts.name, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, freightSourceAccountId));
             if (!freightAccount) {
               throw new Error("Freight source account not found");
             }
@@ -9948,8 +10082,8 @@ var transactionsService = {
           const allPurchaseReturns = await tx.select({ purchase_invoice_number: transactions.purchase_invoice_number }).from(transactions).where(
             and12(
               or13(
-                eq13(transactions.type, "purchase_return"),
-                eq13(transactions.type, "dispatch_purchase_return")
+                eq14(transactions.type, "purchase_return"),
+                eq14(transactions.type, "dispatch_purchase_return")
               ),
               sql14`${transactions.purchase_invoice_number} IS NOT NULL`,
               sql14`${transactions.purchase_invoice_number} != ''`
@@ -9969,7 +10103,7 @@ var transactionsService = {
           await tx.update(transactions).set({
             purchase_invoice_number: finalPurchaseReturnInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction.id));
+          }).where(eq14(transactions.id, newTransaction.id));
           newTransaction.purchase_invoice_number = finalPurchaseReturnInvoiceNumber;
         }
         let accountPayableId = null;
@@ -9978,7 +10112,7 @@ var transactionsService = {
         let totalProfitLoss = 0;
         let inboundFreightLoss = 0;
         for (const returnItem of returns) {
-          const [batch] = await tx.select().from(batchInventory).where(eq13(batchInventory.id, returnItem.batch_id));
+          const [batch] = await tx.select().from(batchInventory).where(eq14(batchInventory.id, returnItem.batch_id));
           if (!batch) {
             throw new Error(`Batch with ID ${returnItem.batch_id} not found`);
           }
@@ -9995,7 +10129,7 @@ var transactionsService = {
             account_payable_id: transactions.account_payable_id,
             freight_amount: transactions.freight_amount,
             freight_paid: transactions.freight_paid
-          }).from(transactions).where(eq13(transactions.id, batch.transaction_id));
+          }).from(transactions).where(eq14(transactions.id, batch.transaction_id));
           if (!purchaseTransaction) {
             throw new Error(`Original purchase transaction not found for batch ${batch.batch_number}`);
           }
@@ -10010,20 +10144,20 @@ var transactionsService = {
             if (purchaseFreightUnpaid) {
               const [qtyRow] = await tx.select({
                 total_qty: sql14`COALESCE(SUM(${batchInventory.original_quantity}::numeric), 0)`
-              }).from(batchInventory).where(eq13(batchInventory.transaction_id, batch.transaction_id));
+              }).from(batchInventory).where(eq14(batchInventory.transaction_id, batch.transaction_id));
               const purchaseQty = Number(qtyRow?.total_qty) || 0;
               if (purchaseQty > 0) {
                 inboundFreightLoss += purchaseFreightAmt * (returnQty / purchaseQty);
               }
             }
           }
-          const [product] = await tx.select().from(productsInventory).where(eq13(productsInventory.id, batch.product_id));
+          const [product] = await tx.select().from(productsInventory).where(eq14(productsInventory.id, batch.product_id));
           if (!product) {
             throw new Error(`Product with ID ${batch.product_id} not found`);
           }
           const currentProductQty = parseFloat(product.quantity.toString());
           await batchInventoryService2.reduceBatchQuantity(returnItem.batch_id, returnQty, tx);
-          const [productAfter] = await tx.select({ quantity: productsInventory.quantity }).from(productsInventory).where(eq13(productsInventory.id, batch.product_id));
+          const [productAfter] = await tx.select({ quantity: productsInventory.quantity }).from(productsInventory).where(eq14(productsInventory.id, batch.product_id));
           const newProductQty = parseFloat(productAfter?.quantity?.toString() || "0");
           const junctionData = {
             transaction_id: newTransaction.id,
@@ -10058,9 +10192,9 @@ ${transactionData.description}`;
           account_payable_id: accountPayableId,
           description: finalNote,
           updated_at: sql14`now()`
-        }).where(eq13(transactions.id, newTransaction.id));
+        }).where(eq14(transactions.id, newTransaction.id));
         if (accountPayableId) {
-          const [accountPayable] = await tx.select().from(accountPayables).where(eq13(accountPayables.id, accountPayableId));
+          const [accountPayable] = await tx.select().from(accountPayables).where(eq14(accountPayables.id, accountPayableId));
           if (accountPayable) {
             const currentBalance = parseFloat(accountPayable.balance.toString());
             const returnAmount = parseFloat(processedTransaction.remaining_payment?.toString() || "0");
@@ -10068,18 +10202,18 @@ ${transactionData.description}`;
             await tx.update(accountPayables).set({
               balance: newBalance.toFixed(2),
               updated_at: sql14`now()`
-            }).where(eq13(accountPayables.id, accountPayableId));
+            }).where(eq14(accountPayables.id, accountPayableId));
           }
         }
         await tx.update(accounts).set({
           balance: newDestBalance.toFixed(2),
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, transactionData.destination_account_id));
+        }).where(eq14(accounts.id, transactionData.destination_account_id));
         if (freightCashMoved && freightSourceAccountId && freightSourceAccountId !== transactionData.destination_account_id) {
           await tx.update(accounts).set({
             balance: freightAccountClosing.toFixed(2),
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, freightSourceAccountId));
+          }).where(eq14(accounts.id, freightSourceAccountId));
         }
         const returnFreightLoss = allowTxnReturnFreight && freightCashMoved ? freightCashDebit : 0;
         const combinedProfitLoss = totalProfitLoss - returnFreightLoss - inboundFreightLoss;
@@ -10104,9 +10238,9 @@ ${lossNotes.join("\n")}`;
             profit_loss: combinedProfitLoss.toFixed(2),
             description: finalNote,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction.id));
+          }).where(eq14(transactions.id, newTransaction.id));
         }
-        const [updatedTransaction] = await tx.select().from(transactions).where(eq13(transactions.id, newTransaction.id));
+        const [updatedTransaction] = await tx.select().from(transactions).where(eq14(transactions.id, newTransaction.id));
         return {
           ...updatedTransaction,
           productJunctions
@@ -10141,15 +10275,15 @@ ${lossNotes.join("\n")}`;
         }
         let returnCompanyId = typeof transactionData.company_id === "string" ? transactionData.company_id.trim() : "";
         if (!returnCompanyId && returns[0]?.transaction_id) {
-          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq13(transactions.id, returns[0].transaction_id)).limit(1);
+          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq14(transactions.id, returns[0].transaction_id)).limit(1);
           if (origSale?.company_id) {
             returnCompanyId = String(origSale.company_id).trim();
           }
         }
         if (!returnCompanyId && returns[0]?.batch_id) {
-          const [batchRow] = await tx.select({ product_id: batchInventory.product_id }).from(batchInventory).where(eq13(batchInventory.id, returns[0].batch_id)).limit(1);
+          const [batchRow] = await tx.select({ product_id: batchInventory.product_id }).from(batchInventory).where(eq14(batchInventory.id, returns[0].batch_id)).limit(1);
           if (batchRow?.product_id) {
-            const [prod] = await tx.select({ company_id: productsInventory.company_id }).from(productsInventory).where(eq13(productsInventory.id, batchRow.product_id)).limit(1);
+            const [prod] = await tx.select({ company_id: productsInventory.company_id }).from(productsInventory).where(eq14(productsInventory.id, batchRow.product_id)).limit(1);
             if (prod?.company_id) {
               returnCompanyId = String(prod.company_id).trim();
             }
@@ -10160,7 +10294,7 @@ ${lossNotes.join("\n")}`;
             "Company is required for sale returns (set on original sale or return payload)"
           );
         }
-        const [sourceAccount] = await tx.select().from(accounts).where(eq13(accounts.id, transactionData.source_account_id));
+        const [sourceAccount] = await tx.select().from(accounts).where(eq14(accounts.id, transactionData.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
         }
@@ -10202,7 +10336,7 @@ ${lossNotes.join("\n")}`;
             freightAccountOpening = currentSourceBalance;
             freightAccountClosing = newSourceBalance;
           } else {
-            const [freightAccount] = await tx.select({ id: accounts.id, name: accounts.name, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, freightSourceAccountId));
+            const [freightAccount] = await tx.select({ id: accounts.id, name: accounts.name, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, freightSourceAccountId));
             if (!freightAccount) {
               throw new Error("Freight source account not found");
             }
@@ -10236,8 +10370,8 @@ ${lossNotes.join("\n")}`;
           const allSaleReturns = await tx.select({ sale_invoice_number: transactions.sale_invoice_number }).from(transactions).where(
             and12(
               or13(
-                eq13(transactions.type, "sale_return"),
-                eq13(transactions.type, "dispatch_sale_return")
+                eq14(transactions.type, "sale_return"),
+                eq14(transactions.type, "dispatch_sale_return")
               ),
               sql14`${transactions.sale_invoice_number} IS NOT NULL`
             )
@@ -10259,22 +10393,22 @@ ${lossNotes.join("\n")}`;
           await tx.update(transactions).set({
             sale_invoice_number: finalSaleReturnInvoiceNumber,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction.id));
+          }).where(eq14(transactions.id, newTransaction.id));
           newTransaction.sale_invoice_number = finalSaleReturnInvoiceNumber;
         }
         const productJunctions = [];
         const notesParts = [];
         let totalProfitLoss = 0;
         for (const returnItem of returns) {
-          const [batch] = await tx.select().from(batchInventory).where(eq13(batchInventory.id, returnItem.batch_id));
+          const [batch] = await tx.select().from(batchInventory).where(eq14(batchInventory.id, returnItem.batch_id));
           if (!batch) {
             throw new Error(`Batch with ID ${returnItem.batch_id} not found`);
           }
           const returnQty = parseFloat(returnItem.quantity);
           const [saleJunction] = await tx.select().from(transactionProductSaleJunction).where(
             and12(
-              eq13(transactionProductSaleJunction.batch_id, returnItem.batch_id),
-              eq13(transactionProductSaleJunction.transaction_id, returnItem.transaction_id)
+              eq14(transactionProductSaleJunction.batch_id, returnItem.batch_id),
+              eq14(transactionProductSaleJunction.transaction_id, returnItem.transaction_id)
             )
           );
           if (!saleJunction) {
@@ -10290,7 +10424,7 @@ ${lossNotes.join("\n")}`;
           const costBasis = isDispatchSaleReturnLeg ? goodsCost : goodsCost + freightPerUnit;
           const itemProfitLoss = (costBasis - returnPricePerUnit) * returnQty;
           totalProfitLoss += itemProfitLoss;
-          const [product] = await tx.select().from(productsInventory).where(eq13(productsInventory.id, batch.product_id));
+          const [product] = await tx.select().from(productsInventory).where(eq14(productsInventory.id, batch.product_id));
           if (!product) {
             throw new Error(`Product with ID ${batch.product_id} not found`);
           }
@@ -10306,7 +10440,7 @@ ${lossNotes.join("\n")}`;
               tx
             );
           }
-          const [productAfterReturn] = await tx.select({ quantity: productsInventory.quantity }).from(productsInventory).where(eq13(productsInventory.id, batch.product_id));
+          const [productAfterReturn] = await tx.select({ quantity: productsInventory.quantity }).from(productsInventory).where(eq14(productsInventory.id, batch.product_id));
           const newProductQty = parseFloat(
             productAfterReturn?.quantity?.toString() || String(currentProductQty + returnQty)
           );
@@ -10357,9 +10491,9 @@ ${transactionData.description}` : baseNote;
         await tx.update(transactions).set({
           description: finalNote,
           updated_at: sql14`now()`
-        }).where(eq13(transactions.id, newTransaction.id));
+        }).where(eq14(transactions.id, newTransaction.id));
         if (processedTransaction.account_receivable_id) {
-          const [accountReceivable] = await tx.select().from(accountReceivables).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+          const [accountReceivable] = await tx.select().from(accountReceivables).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
           if (accountReceivable) {
             const currentBalance = parseFloat(accountReceivable.balance.toString());
             const returnAmount = parseFloat(processedTransaction.remaining_payment?.toString() || "0");
@@ -10367,7 +10501,7 @@ ${transactionData.description}` : baseNote;
             await tx.update(accountReceivables).set({
               balance: newBalance.toFixed(2),
               updated_at: sql14`now()`
-            }).where(eq13(accountReceivables.id, processedTransaction.account_receivable_id));
+            }).where(eq14(accountReceivables.id, processedTransaction.account_receivable_id));
             if (returnAmount !== 0) {
               await adjustArCompanyBalance({
                 accountReceivableId: processedTransaction.account_receivable_id,
@@ -10381,12 +10515,12 @@ ${transactionData.description}` : baseNote;
         await tx.update(accounts).set({
           balance: newSourceBalance.toFixed(2),
           updated_at: sql14`now()`
-        }).where(eq13(accounts.id, transactionData.source_account_id));
+        }).where(eq14(accounts.id, transactionData.source_account_id));
         if (freightCashMoved && freightSourceAccountId && freightSourceAccountId !== transactionData.source_account_id) {
           await tx.update(accounts).set({
             balance: freightAccountClosing.toFixed(2),
             updated_at: sql14`now()`
-          }).where(eq13(accounts.id, freightSourceAccountId));
+          }).where(eq14(accounts.id, freightSourceAccountId));
         }
         const returnFreightLoss = allowTxnReturnFreight && freightCashMoved ? freightCashDebit : 0;
         const combinedProfitLoss = totalProfitLoss - returnFreightLoss;
@@ -10400,9 +10534,9 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
             profit_loss: combinedProfitLoss.toFixed(2),
             description: finalNote,
             updated_at: sql14`now()`
-          }).where(eq13(transactions.id, newTransaction.id));
+          }).where(eq14(transactions.id, newTransaction.id));
         }
-        const [updatedTransaction] = await tx.select().from(transactions).where(eq13(transactions.id, newTransaction.id));
+        const [updatedTransaction] = await tx.select().from(transactions).where(eq14(transactions.id, newTransaction.id));
         return {
           ...updatedTransaction,
           productJunctions
@@ -10450,7 +10584,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
       if (hasSaleReturns && payload.sale_return) {
         let dispatchReturnCompanyId = typeof payload.sale_return.company_id === "string" ? String(payload.sale_return.company_id).trim() : typeof payload.company_id === "string" ? String(payload.company_id).trim() : "";
         if (!dispatchReturnCompanyId && payload.sale_return.returns?.[0]?.transaction_id) {
-          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq13(transactions.id, payload.sale_return.returns[0].transaction_id)).limit(1);
+          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq14(transactions.id, payload.sale_return.returns[0].transaction_id)).limit(1);
           if (origSale?.company_id) {
             dispatchReturnCompanyId = String(origSale.company_id).trim();
           }
@@ -10475,7 +10609,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
         await tx.update(transactions).set({
           stock_destination: "client",
           updated_at: sql14`now()`
-        }).where(eq13(transactions.id, saleReturnResult.id));
+        }).where(eq14(transactions.id, saleReturnResult.id));
         saleReturnResult = { ...saleReturnResult, stock_destination: "client" };
       }
       const shouldMoveToWarehouse = destination === "warehouse" || destination === "vendor" || destination === "warehouse_then_vendor";
@@ -10498,7 +10632,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           }
         }
         for (const [batchId, moveQty] of moveQtyByBatch.entries()) {
-          const [batch] = await tx.select().from(batchInventory).where(eq13(batchInventory.id, batchId));
+          const [batch] = await tx.select().from(batchInventory).where(eq14(batchInventory.id, batchId));
           if (!batch) {
             throw new Error(`Batch ${batchId} not found`);
           }
@@ -10526,9 +10660,9 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           const [batchRow] = await tx.select({
             product_id: batchInventory.product_id,
             purchase_transaction_id: batchInventory.transaction_id
-          }).from(batchInventory).where(eq13(batchInventory.id, remappedPurchaseReturns[0].batch_id)).limit(1);
+          }).from(batchInventory).where(eq14(batchInventory.id, remappedPurchaseReturns[0].batch_id)).limit(1);
           if (batchRow?.purchase_transaction_id) {
-            const [origPurchase] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq13(transactions.id, batchRow.purchase_transaction_id)).limit(1);
+            const [origPurchase] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq14(transactions.id, batchRow.purchase_transaction_id)).limit(1);
             if (origPurchase?.company_id) {
               dispatchPurchaseReturnCompanyId = String(origPurchase.company_id).trim();
             }
@@ -10555,7 +10689,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           stock_destination: "client",
           account_receivable_id: payload.account_receivable_id,
           updated_at: sql14`now()`
-        }).where(eq13(transactions.id, purchaseReturnResult.id));
+        }).where(eq14(transactions.id, purchaseReturnResult.id));
         purchaseReturnResult = {
           ...purchaseReturnResult,
           stock_destination: "client",
@@ -10581,8 +10715,8 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
         const allSaleReturns = await tx.select({ sale_invoice_number: transactions.sale_invoice_number }).from(transactions).where(
           and12(
             or13(
-              eq13(transactions.type, "sale_return"),
-              eq13(transactions.type, "dispatch_sale_return")
+              eq14(transactions.type, "sale_return"),
+              eq14(transactions.type, "dispatch_sale_return")
             ),
             sql14`${transactions.sale_invoice_number} IS NOT NULL`
           )
@@ -10596,7 +10730,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           }
         }
         const srNumber = `SR_${(maxNumber + 1).toString().padStart(7, "0")}`;
-        await tx.update(transactions).set({ sale_invoice_number: srNumber, updated_at: sql14`now()` }).where(eq13(transactions.id, auditTxn.id));
+        await tx.update(transactions).set({ sale_invoice_number: srNumber, updated_at: sql14`now()` }).where(eq14(transactions.id, auditTxn.id));
         auditTxn.sale_invoice_number = srNumber;
         saleReturnResult = auditTxn;
       }
@@ -10628,14 +10762,14 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
       const resolvePurchaseTxForReturn = async () => {
         const sampleBatchId = payload.purchase_return?.returns?.[0]?.batch_id || payload.sale_return?.returns?.[0]?.batch_id || consignItems[0]?.batch_id;
         if (!sampleBatchId) return null;
-        const [batch] = await tx.select({ transaction_id: batchInventory.transaction_id }).from(batchInventory).where(eq13(batchInventory.id, sampleBatchId));
+        const [batch] = await tx.select({ transaction_id: batchInventory.transaction_id }).from(batchInventory).where(eq14(batchInventory.id, sampleBatchId));
         if (!batch?.transaction_id) return null;
         const [purchaseTxRow] = await tx.select({
           account_payable_id: transactions.account_payable_id,
           freight_amount: transactions.freight_amount,
           freight_paid: transactions.freight_paid,
           freight_source_account_id: transactions.freight_source_account_id
-        }).from(transactions).where(eq13(transactions.id, batch.transaction_id));
+        }).from(transactions).where(eq14(transactions.id, batch.transaction_id));
         return purchaseTxRow ? {
           account_payable_id: purchaseTxRow.account_payable_id || null,
           freight_amount: purchaseTxRow.freight_amount,
@@ -10708,37 +10842,37 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
         let sourceId = null;
         if (bankDelta < -1e-5 && split.source_account_id) {
           sourceId = split.source_account_id;
-          const [bankAcc] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq13(accounts.id, sourceId));
+          const [bankAcc] = await tx.select({ id: accounts.id, balance: accounts.balance }).from(accounts).where(eq14(accounts.id, sourceId));
           if (!bankAcc) throw new Error("Freight payment account not found");
           opening = parseFloat(bankAcc.balance.toString());
           closing = opening + bankDelta;
           if (closing < -1e-5) {
             throw new Error("Insufficient balance in the freight payment account");
           }
-          await tx.update(accounts).set({ balance: closing.toFixed(2), updated_at: sql14`now()` }).where(eq13(accounts.id, sourceId));
+          await tx.update(accounts).set({ balance: closing.toFixed(2), updated_at: sql14`now()` }).where(eq14(accounts.id, sourceId));
         }
         if (Math.abs(apDelta) > 1e-5 && accountPayableId) {
-          const [ap] = await tx.select({ id: accountPayables.id, balance: accountPayables.balance }).from(accountPayables).where(eq13(accountPayables.id, accountPayableId));
+          const [ap] = await tx.select({ id: accountPayables.id, balance: accountPayables.balance }).from(accountPayables).where(eq14(accountPayables.id, accountPayableId));
           if (!ap) throw new Error("Account payable not found for freight settlement");
           await tx.update(accountPayables).set({
             balance: (parseFloat(ap.balance.toString()) + apDelta).toFixed(2),
             updated_at: sql14`now()`
-          }).where(eq13(accountPayables.id, accountPayableId));
+          }).where(eq14(accountPayables.id, accountPayableId));
         }
         let settlementCompanyId = saleReturnResult?.company_id ? String(saleReturnResult.company_id).trim() : "";
         if (!settlementCompanyId && payload.sale_return?.returns?.[0]?.transaction_id) {
-          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq13(transactions.id, payload.sale_return.returns[0].transaction_id)).limit(1);
+          const [origSale] = await tx.select({ company_id: transactions.company_id }).from(transactions).where(eq14(transactions.id, payload.sale_return.returns[0].transaction_id)).limit(1);
           if (origSale?.company_id) {
             settlementCompanyId = String(origSale.company_id).trim();
           }
         }
         if (Math.abs(arDelta) > 1e-5) {
-          const [ar] = await tx.select({ id: accountReceivables.id, balance: accountReceivables.balance }).from(accountReceivables).where(eq13(accountReceivables.id, payload.account_receivable_id));
+          const [ar] = await tx.select({ id: accountReceivables.id, balance: accountReceivables.balance }).from(accountReceivables).where(eq14(accountReceivables.id, payload.account_receivable_id));
           if (!ar) throw new Error("Account receivable not found for freight settlement");
           await tx.update(accountReceivables).set({
             balance: (parseFloat(ar.balance.toString()) + arDelta).toFixed(2),
             updated_at: sql14`now()`
-          }).where(eq13(accountReceivables.id, payload.account_receivable_id));
+          }).where(eq14(accountReceivables.id, payload.account_receivable_id));
           if (settlementCompanyId) {
             await adjustArCompanyBalance({
               accountReceivableId: payload.account_receivable_id,
@@ -10851,8 +10985,8 @@ var transactionsController = {
   // Get all transactions
   async getAllTransactions(req, res) {
     try {
-      const scope = await getAccountantScope(req.user);
-      const filters = mergeCompanyScopeFilters(
+      const scope = await getRoleCompanyScope(req.user);
+      const filters = mergePurchaserScopeFilters(
         {
           search: req.query.search,
           type: req.query.type,
@@ -10892,9 +11026,12 @@ var transactionsController = {
   // Get transaction statistics
   async getTransactionStats(req, res) {
     try {
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       const stats = await transactionsService.getTransactionStats(
-        scope.scoped ? { company_ids: scope.companyIds } : void 0
+        scope.scoped ? {
+          company_ids: scope.companyIds,
+          ...scope.kind === "purchaser" && scope.purchaserId ? { purchaser_id: scope.purchaserId } : {}
+        } : void 0
       );
       res.json({
         success: true,
@@ -10920,9 +11057,22 @@ var transactionsController = {
           message: "Transaction not found"
         });
       }
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       const txCompanyId = transaction.company_id;
+      const txPurchaserId = transaction.purchaser_id;
       if (scope.scoped && txCompanyId && !scope.companyIds.includes(txCompanyId)) {
+        return res.status(404).json({
+          success: false,
+          message: "Transaction not found"
+        });
+      }
+      if (scope.kind === "purchaser" && scope.scoped && scope.purchaserId && txPurchaserId && txPurchaserId !== scope.purchaserId) {
+        return res.status(404).json({
+          success: false,
+          message: "Transaction not found"
+        });
+      }
+      if (scope.kind === "purchaser" && scope.scoped && !txCompanyId) {
         return res.status(404).json({
           success: false,
           message: "Transaction not found"
@@ -11159,7 +11309,20 @@ var transactionsController = {
   // Get transactions by purchaser
   async getTransactionsByPurchaser(req, res) {
     try {
-      const { purchaserId } = req.params;
+      let { purchaserId } = req.params;
+      const scope = await getRoleCompanyScope(req.user);
+      if (scope.kind === "purchaser" && scope.scoped) {
+        if (!scope.purchaserId) {
+          return res.json({ success: true, data: [], count: 0 });
+        }
+        if (purchaserId !== scope.purchaserId) {
+          return res.status(403).json({
+            success: false,
+            message: "Cannot access another purchaser ledger"
+          });
+        }
+        purchaserId = scope.purchaserId;
+      }
       const transactions2 = await transactionsService.getTransactionsByPurchaser(purchaserId);
       res.json({
         success: true,
@@ -11619,7 +11782,25 @@ var transactionsController = {
           message: "Transaction data and products array are required"
         });
       }
-      const validatedTransaction = insertTransactionSchema.parse(transaction);
+      const scope = await getRoleCompanyScope(req.user);
+      let purchasePayload = { ...transaction };
+      if (scope.kind === "purchaser" && scope.scoped) {
+        if (!scope.purchaserId || scope.companyIds.length === 0) {
+          return res.status(403).json({
+            success: false,
+            message: "No companies assigned to this purchaser"
+          });
+        }
+        purchasePayload.purchaser_id = scope.purchaserId;
+        const companyId = String(purchasePayload.company_id || "").trim();
+        if (!companyId || !scope.companyIds.includes(companyId)) {
+          return res.status(403).json({
+            success: false,
+            message: "Company is outside purchaser scope"
+          });
+        }
+      }
+      const validatedTransaction = insertTransactionSchema.parse(purchasePayload);
       if (sale?.transaction && sale?.products) {
         const validatedSaleTransaction = insertTransactionSchema.parse({
           ...sale.transaction,
@@ -11665,7 +11846,7 @@ var transactionsController = {
 
 // src/routes/transactions.ts
 var router12 = Router12();
-router12.use(optionalAuth);
+router12.use(authenticateToken);
 router12.get("/", transactionsController.getAllTransactions);
 router12.get("/stats", transactionsController.getTransactionStats);
 router12.get("/recent", transactionsController.getRecentTransactions);
@@ -11698,14 +11879,14 @@ import { Router as Router13 } from "express";
 // src/services/authService.ts
 init_db();
 init_schema();
-import { eq as eq14, and as and13, gte as gte3 } from "drizzle-orm";
+import { eq as eq15, and as and13, gte as gte3 } from "drizzle-orm";
 var authService = {
   // Login with email or phone
   async login(identifier, password) {
     try {
-      let [user] = await db.select().from(users).where(eq14(users.email, identifier)).limit(1);
+      let [user] = await db.select().from(users).where(eq15(users.email, identifier)).limit(1);
       if (!user) {
-        [user] = await db.select().from(users).where(eq14(users.phone, identifier)).limit(1);
+        [user] = await db.select().from(users).where(eq15(users.phone, identifier)).limit(1);
       }
       if (!user) {
         return null;
@@ -11750,17 +11931,17 @@ var authService = {
       }
       const [tokenRecord] = await db.select().from(refreshTokens).where(
         and13(
-          eq14(refreshTokens.token, refreshToken),
-          eq14(refreshTokens.user_id, payload.userId),
+          eq15(refreshTokens.token, refreshToken),
+          eq15(refreshTokens.user_id, payload.userId),
           gte3(refreshTokens.expires_at, /* @__PURE__ */ new Date())
         )
       ).limit(1);
       if (!tokenRecord) {
         return null;
       }
-      const [user] = await db.select().from(users).where(eq14(users.id, payload.userId)).limit(1);
+      const [user] = await db.select().from(users).where(eq15(users.id, payload.userId)).limit(1);
       if (!user || user.status !== "active") {
-        await db.delete(refreshTokens).where(eq14(refreshTokens.token, refreshToken));
+        await db.delete(refreshTokens).where(eq15(refreshTokens.token, refreshToken));
         return null;
       }
       const tokenPayload = {
@@ -11769,7 +11950,7 @@ var authService = {
         role: user.role
       };
       const newTokenPair = generateTokenPair(tokenPayload);
-      await db.delete(refreshTokens).where(eq14(refreshTokens.token, refreshToken));
+      await db.delete(refreshTokens).where(eq15(refreshTokens.token, refreshToken));
       const expiresAt = /* @__PURE__ */ new Date();
       expiresAt.setDate(expiresAt.getDate() + 7);
       await db.insert(refreshTokens).values({
@@ -11786,7 +11967,7 @@ var authService = {
   // Logout (invalidate refresh token)
   async logout(refreshToken) {
     try {
-      await db.delete(refreshTokens).where(eq14(refreshTokens.token, refreshToken));
+      await db.delete(refreshTokens).where(eq15(refreshTokens.token, refreshToken));
       return true;
     } catch (error) {
       console.error("Error in logout service:", error);
@@ -11796,7 +11977,7 @@ var authService = {
   // Get current user
   async getCurrentUser(userId) {
     try {
-      const [user] = await db.select().from(users).where(eq14(users.id, userId)).limit(1);
+      const [user] = await db.select().from(users).where(eq15(users.id, userId)).limit(1);
       if (!user) {
         return null;
       }
@@ -11970,7 +12151,7 @@ import { Router as Router14 } from "express";
 // src/services/usersService.ts
 init_schema();
 init_db();
-import { eq as eq15, desc as desc14, sql as sql15, count as count13, or as or15, like as like8 } from "drizzle-orm";
+import { eq as eq16, desc as desc14, sql as sql15, count as count13, or as or15, like as like8 } from "drizzle-orm";
 var usersService = {
   // Get all users with optional filtering
   async getAllUsers(filters) {
@@ -11986,10 +12167,10 @@ var usersService = {
         );
       }
       if (filters?.status) {
-        query = query.where(eq15(users.status, filters.status));
+        query = query.where(eq16(users.status, filters.status));
       }
       if (filters?.role) {
-        query = query.where(eq15(users.role, filters.role));
+        query = query.where(eq16(users.role, filters.role));
       }
       if (filters?.page && filters?.limit) {
         const offset = (filters.page - 1) * filters.limit;
@@ -12006,7 +12187,7 @@ var usersService = {
   async getUserStats() {
     try {
       const [totalResult] = await db.select({ count: count13() }).from(users);
-      const [activeResult] = await db.select({ count: count13() }).from(users).where(eq15(users.status, "active"));
+      const [activeResult] = await db.select({ count: count13() }).from(users).where(eq16(users.status, "active"));
       const roleBreakdown = await db.select({
         role: users.role,
         count: count13()
@@ -12030,7 +12211,7 @@ var usersService = {
   // Get user by ID
   async getUserById(id) {
     try {
-      const [user] = await db.select().from(users).where(eq15(users.id, id));
+      const [user] = await db.select().from(users).where(eq16(users.id, id));
       if (!user) {
         return null;
       }
@@ -12074,7 +12255,7 @@ var usersService = {
       if (password && password.trim() !== "") {
         updateData.password = await hashPassword(password);
       }
-      const [updatedUser] = await db.update(users).set(updateData).where(eq15(users.id, id)).returning();
+      const [updatedUser] = await db.update(users).set(updateData).where(eq16(users.id, id)).returning();
       if (!updatedUser) {
         return null;
       }
@@ -12095,7 +12276,7 @@ var usersService = {
           message: "User not found"
         };
       }
-      await db.delete(users).where(eq15(users.id, id));
+      await db.delete(users).where(eq16(users.id, id));
       return {
         success: true,
         message: "User deleted successfully"
@@ -12341,8 +12522,8 @@ import { z as z16 } from "zod";
 var companiesController = {
   async getAllCompanies(req, res) {
     try {
-      const scope = await getAccountantScope(req.user);
-      const filters = mergeCompanyScopeFilters({ ...req.query }, scope);
+      const scope = await getRoleCompanyScope(req.user);
+      const filters = mergePurchaserScopeFilters({ ...req.query }, scope);
       if (scope.scoped) {
         filters.company_ids = scope.companyIds;
         delete filters.company_id;
@@ -12372,7 +12553,7 @@ var companiesController = {
           message: "Company not found"
         });
       }
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       if (scope.scoped && !scope.companyIds.includes(company.id)) {
         return res.status(404).json({
           success: false,
@@ -12500,13 +12681,13 @@ var companiesController = {
 // src/routes/companies.ts
 init_schema();
 var router15 = Router15();
-router15.use(optionalAuth);
+router15.use(authenticateToken);
 router15.get("/", companiesController.getAllCompanies);
 router15.get("/stats", companiesController.getCompanyStats);
 router15.get("/:id", companiesController.getCompanyById);
-router15.post("/", authenticateToken, requireResource("masters"), createValidationMiddleware(insertCompanySchema), companiesController.createCompany);
-router15.put("/:id", authenticateToken, requireResource("masters"), createValidationMiddleware(insertCompanySchema.partial()), companiesController.updateCompany);
-router15.delete("/:id", authenticateToken, requireResource("masters"), companiesController.deleteCompany);
+router15.post("/", requireResource("masters"), createValidationMiddleware(insertCompanySchema), companiesController.createCompany);
+router15.put("/:id", requireResource("masters"), createValidationMiddleware(insertCompanySchema.partial()), companiesController.updateCompany);
+router15.delete("/:id", requireResource("masters"), companiesController.deleteCompany);
 var companies_default = router15;
 
 // src/routes/agencies.ts
@@ -12515,7 +12696,7 @@ import { Router as Router16 } from "express";
 // src/services/agenciesService.ts
 init_schema();
 init_db();
-import { eq as eq16, or as or16, like as like9, desc as desc15, count as count14, sql as sql16, isNotNull as isNotNull3 } from "drizzle-orm";
+import { eq as eq17, or as or16, like as like9, desc as desc15, count as count14, sql as sql16, isNotNull as isNotNull3 } from "drizzle-orm";
 function normalizeAgencyPayload(data) {
   const normalized = { ...data };
   for (const key of ["address", "city", "phone"]) {
@@ -12539,10 +12720,10 @@ var agenciesService = {
         );
       }
       if (filters?.status) {
-        query = query.where(eq16(agencies.status, filters.status));
+        query = query.where(eq17(agencies.status, filters.status));
       }
       if (filters?.city) {
-        query = query.where(eq16(agencies.city, filters.city));
+        query = query.where(eq17(agencies.city, filters.city));
       }
       if (filters?.page && filters?.limit) {
         const offset = (filters.page - 1) * filters.limit;
@@ -12567,7 +12748,7 @@ var agenciesService = {
   },
   async getAgencyById(id) {
     try {
-      const [agency] = await db.select().from(agencies).where(eq16(agencies.id, id));
+      const [agency] = await db.select().from(agencies).where(eq17(agencies.id, id));
       return agency || null;
     } catch (error) {
       console.error("Error in getAgencyById service:", error);
@@ -12593,7 +12774,7 @@ var agenciesService = {
         construction_category: accountReceivables.construction_category,
         created_at: accountReceivables.created_at,
         updated_at: accountReceivables.updated_at
-      }).from(accountReceivables).where(eq16(accountReceivables.agency_id, id)).orderBy(accountReceivables.name);
+      }).from(accountReceivables).where(eq17(accountReceivables.agency_id, id)).orderBy(accountReceivables.name);
       let totalPendingAr = 0;
       let totalBalance = 0;
       let activeSitesCount = 0;
@@ -12625,7 +12806,7 @@ var agenciesService = {
   async getAgencyStats() {
     try {
       const [totalAgencies] = await db.select({ count: count14() }).from(agencies);
-      const [activeAgencies] = await db.select({ count: count14() }).from(agencies).where(eq16(agencies.status, "active"));
+      const [activeAgencies] = await db.select({ count: count14() }).from(agencies).where(eq17(agencies.status, "active"));
       const [linkedSites] = await db.select({ count: count14() }).from(accountReceivables).where(isNotNull3(accountReceivables.agency_id));
       const cityBreakdown = await db.select({
         city: agencies.city,
@@ -12655,7 +12836,7 @@ var agenciesService = {
   async updateAgency(id, agencyData) {
     try {
       const processed = normalizeAgencyPayload(agencyData);
-      const [updatedAgency] = await db.update(agencies).set({ ...processed, updated_at: /* @__PURE__ */ new Date() }).where(eq16(agencies.id, id)).returning();
+      const [updatedAgency] = await db.update(agencies).set({ ...processed, updated_at: /* @__PURE__ */ new Date() }).where(eq17(agencies.id, id)).returning();
       return updatedAgency || null;
     } catch (error) {
       console.error("Error in updateAgency service:", error);
@@ -12664,14 +12845,14 @@ var agenciesService = {
   },
   async deleteAgency(id) {
     try {
-      const [linkedAr] = await db.select({ id: accountReceivables.id }).from(accountReceivables).where(eq16(accountReceivables.agency_id, id)).limit(1);
+      const [linkedAr] = await db.select({ id: accountReceivables.id }).from(accountReceivables).where(eq17(accountReceivables.agency_id, id)).limit(1);
       if (linkedAr) {
         return {
           success: false,
           message: "Cannot delete agency while account receivable sites are linked. Unlink or reassign those sites first."
         };
       }
-      const result = await db.delete(agencies).where(eq16(agencies.id, id));
+      const result = await db.delete(agencies).where(eq17(agencies.id, id));
       const deleted = (result.rowCount ?? 0) > 0;
       return {
         success: deleted,
@@ -12852,13 +13033,14 @@ var agenciesController = {
 // src/routes/agencies.ts
 init_schema();
 var router16 = Router16();
+router16.use(authenticateToken);
 router16.get("/", agenciesController.getAllAgencies);
 router16.get("/stats", agenciesController.getAgencyStats);
 router16.get("/:id/detail", agenciesController.getAgencyDetail);
 router16.get("/:id", agenciesController.getAgencyById);
-router16.post("/", authenticateToken, requireResource("masters"), createValidationMiddleware(insertAgencySchema), agenciesController.createAgency);
-router16.put("/:id", authenticateToken, requireResource("masters"), createValidationMiddleware(insertAgencySchema.partial()), agenciesController.updateAgency);
-router16.delete("/:id", authenticateToken, requireResource("masters"), agenciesController.deleteAgency);
+router16.post("/", requireResource("masters"), createValidationMiddleware(insertAgencySchema), agenciesController.createAgency);
+router16.put("/:id", requireResource("masters"), createValidationMiddleware(insertAgencySchema.partial()), agenciesController.updateAgency);
+router16.delete("/:id", requireResource("masters"), agenciesController.deleteAgency);
 var agencies_default = router16;
 
 // src/routes/dashboard.ts

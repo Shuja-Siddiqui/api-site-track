@@ -2,14 +2,14 @@ import { Request, Response } from 'express';
 import { companiesService } from '../services/companiesService';
 import { insertCompanySchema } from '../shared/schema';
 import { z } from 'zod';
-import { getAccountantScope, mergeCompanyScopeFilters } from '../utils/accountantScope';
+import { getRoleCompanyScope, mergePurchaserScopeFilters } from '../utils/purchaserScope';
 
 export const companiesController = {
   async getAllCompanies(req: Request, res: Response) {
     try {
-      const scope = await getAccountantScope(req.user);
-      const filters = mergeCompanyScopeFilters({ ...(req.query as any) }, scope);
-      // When scoped, restrict to assigned company rows (ids), not accountant_id query alone
+      const scope = await getRoleCompanyScope(req.user);
+      const filters = mergePurchaserScopeFilters({ ...(req.query as any) }, scope);
+      // When scoped, restrict to assigned company rows (ids)
       if (scope.scoped) {
         filters.company_ids = scope.companyIds;
         delete filters.company_id;
@@ -42,7 +42,7 @@ export const companiesController = {
         });
       }
 
-      const scope = await getAccountantScope(req.user);
+      const scope = await getRoleCompanyScope(req.user);
       if (scope.scoped && !scope.companyIds.includes(company.id)) {
         return res.status(404).json({
           success: false,
