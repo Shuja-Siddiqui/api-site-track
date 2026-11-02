@@ -8,6 +8,7 @@
  *
  * Wipes: sale/purchase junctions, batches, transactions, invoices
  * Resets: product quantities, AR/AP balances → initial_balance (or 0),
+ *         AR company balances → initial_balance,
  *         cash/bank account balances → 0
  * Keeps: refresh_tokens (so an open browser session is not force-logged-out)
  *
@@ -86,6 +87,16 @@ async function flushOnce(client) {
      WHERE balance IS DISTINCT FROM COALESCE(initial_balance, 0)`
   );
   console.log(`  RESET account_receivables.balance → initial: ${ar.rowCount} row(s)`);
+
+  // Accountant dashboard sums these rows — must match AR master reset.
+  const arCo = await client.query(
+    `UPDATE account_receivable_company_balances
+     SET balance = COALESCE(initial_balance, 0), updated_at = NOW()
+     WHERE balance IS DISTINCT FROM COALESCE(initial_balance, 0)`
+  );
+  console.log(
+    `  RESET account_receivable_company_balances.balance → initial: ${arCo.rowCount} row(s)`
+  );
 
   const ap = await client.query(
     `UPDATE account_payables
