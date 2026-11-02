@@ -9,6 +9,7 @@
  * Wipes: sale/purchase junctions, batches, transactions, invoices
  * Resets: product quantities, AR/AP balances → initial_balance (or 0),
  *         AR company balances → initial_balance,
+ *         AP destination balances cleared (rebuilt on next purchases),
  *         cash/bank account balances → 0
  * Keeps: refresh_tokens (so an open browser session is not force-logged-out)
  *
@@ -104,6 +105,14 @@ async function flushOnce(client) {
      WHERE balance IS DISTINCT FROM COALESCE(initial_balance, 0)`
   );
   console.log(`  RESET account_payables.balance → initial: ${ap.rowCount} row(s)`);
+
+  // Vendor payment buckets are derived from open bills — clear after txn wipe
+  const apDest = await client.query(
+    `DELETE FROM account_payable_destination_balances`
+  );
+  console.log(
+    `  DELETE account_payable_destination_balances: ${apDest.rowCount} row(s)`
+  );
 
   // accounts has no initial_balance column — clear to zero for clean cash books
   const accts = await client.query(

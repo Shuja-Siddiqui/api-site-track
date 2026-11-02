@@ -14,6 +14,7 @@ router.get('/', accountPayablesController.getAllAccountPayables);
 router.get('/stats', accountPayablesController.getAccountPayableStats);
 router.get('/:id/products', accountPayablesController.getProductsForAccountPayable);
 router.get('/:id/purchasers', accountPayablesController.getPurchasersForAccountPayable);
+router.get('/:id/payment-buckets', accountPayablesController.getPaymentBuckets);
 router.get('/:id', accountPayablesController.getAccountPayableById);
 router.post('/', createValidationMiddleware(insertAccountPayableSchema), accountPayablesController.createAccountPayable);
 router.put('/:id', createValidationMiddleware(insertAccountPayableSchema.partial()), accountPayablesController.updateAccountPayable);

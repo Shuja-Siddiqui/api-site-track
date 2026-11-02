@@ -73,6 +73,26 @@ export const accountPayablesController = {
     }
   },
 
+  /** Warehouse + AR site payable buckets for Create Payment */
+  async getPaymentBuckets(req: Request, res: Response) {
+    try {
+      const { id } = req.params;
+      const scope = await getAccountantScope(req.user);
+      const companyIds = scope.scoped ? scope.companyIds : null;
+      const data = await accountPayablesService.getPaymentBuckets(id, companyIds);
+      res.json({ success: true, data });
+    } catch (error) {
+      console.error('Error fetching AP payment buckets:', error);
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      const status = message === 'Account Payable not found' ? 404 : 500;
+      res.status(status).json({
+        success: false,
+        message: status === 404 ? message : 'Failed to fetch payment buckets',
+        error: message,
+      });
+    }
+  },
+
   // Create new accountPayable
   async createAccountPayable(req: Request, res: Response) {
     try {

@@ -11,6 +11,8 @@ var __export = (target, all) => {
 // src/shared/schema.ts
 var schema_exports = {};
 __export(schema_exports, {
+  accountPayableDestinationBalances: () => accountPayableDestinationBalances,
+  accountPayableDestinationBalancesRelations: () => accountPayableDestinationBalancesRelations,
   accountPayableProductionJunction: () => accountPayableProductionJunction,
   accountPayableProductionJunctionRelations: () => accountPayableProductionJunctionRelations,
   accountPayableStatusEnum: () => accountPayableStatusEnum,
@@ -90,7 +92,7 @@ import { pgTable, text, varchar, decimal, timestamp, pgEnum, integer, real, bool
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 import { relations } from "drizzle-orm";
-var accountStatusEnum, accountTypeEnum, accountPayableStatusEnum, accountReceivableStatusEnum, purchaserStatusEnum, agencyStatusEnum, invoiceStatusEnum, constructionCategoryEnum, transactionTypeEnum, modeOfPaymentEnum, payableStatusEnum, receivableStatusEnum, userRoleEnum, userStatusEnum, stockDestinationEnum, batchLocationEnum, accounts, insertAccountSchema, users, refreshTokens, companies, insertUserSchema, insertCompanySchema, agencies, insertAgencySchema, productsInventory, insertProductSchema, accountPayables, accountPayableProductionJunction, insertAccountPayableSchema, insertAccountPayableProductionJunctionSchema, accountPayablesRelations, accountPayableProductionJunctionRelations, accountReceivables, accountReceivableCompanyBalances, purchasers, purchasersProductJunction, invoices, invoiceProductJunction, purchaserAccountPayableJunction, transactions, batchStatusEnum, batchInventory, batchSaleJunction, transactionProductJunction, transactionProductSaleJunction, arCompanyBalanceEntrySchema, insertAccountReceivableSchema, insertPurchaserSchema, createPurchaserWithUserSchema, insertPurchasersProductJunctionSchema, insertInvoiceSchema, insertInvoiceProductJunctionSchema, insertPurchaserAccountPayableJunctionSchema, insertTransactionSchemaBase, insertTransactionSchema, insertTransactionSchemaPartial, insertBatchInventorySchema, insertBatchSaleJunctionSchema, insertTransactionProductJunctionSchema, insertTransactionProductSaleJunctionSchema, agenciesRelations, accountReceivablesRelations, accountReceivableCompanyBalancesRelations, purchasersRelations, purchasersProductJunctionRelations, invoicesRelations, invoiceProductJunctionRelations, purchaserAccountPayableJunctionRelations, transactionsRelations, accountsRelations, productsInventoryRelationsExtended, batchInventoryRelations, batchSaleJunctionRelations, transactionProductJunctionRelations;
+var accountStatusEnum, accountTypeEnum, accountPayableStatusEnum, accountReceivableStatusEnum, purchaserStatusEnum, agencyStatusEnum, invoiceStatusEnum, constructionCategoryEnum, transactionTypeEnum, modeOfPaymentEnum, payableStatusEnum, receivableStatusEnum, userRoleEnum, userStatusEnum, stockDestinationEnum, batchLocationEnum, accounts, insertAccountSchema, users, refreshTokens, companies, insertUserSchema, insertCompanySchema, agencies, insertAgencySchema, productsInventory, insertProductSchema, accountPayables, accountPayableProductionJunction, insertAccountPayableSchema, insertAccountPayableProductionJunctionSchema, accountPayablesRelations, accountPayableProductionJunctionRelations, accountReceivables, accountReceivableCompanyBalances, accountPayableDestinationBalances, purchasers, purchasersProductJunction, invoices, invoiceProductJunction, purchaserAccountPayableJunction, transactions, batchStatusEnum, batchInventory, batchSaleJunction, transactionProductJunction, transactionProductSaleJunction, arCompanyBalanceEntrySchema, insertAccountReceivableSchema, insertPurchaserSchema, createPurchaserWithUserSchema, insertPurchasersProductJunctionSchema, insertInvoiceSchema, insertInvoiceProductJunctionSchema, insertPurchaserAccountPayableJunctionSchema, insertTransactionSchemaBase, insertTransactionSchema, insertTransactionSchemaPartial, insertBatchInventorySchema, insertBatchSaleJunctionSchema, insertTransactionProductJunctionSchema, insertTransactionProductSaleJunctionSchema, agenciesRelations, accountReceivablesRelations, accountReceivableCompanyBalancesRelations, accountPayableDestinationBalancesRelations, purchasersRelations, purchasersProductJunctionRelations, invoicesRelations, invoiceProductJunctionRelations, purchaserAccountPayableJunctionRelations, transactionsRelations, accountsRelations, productsInventoryRelationsExtended, batchInventoryRelations, batchSaleJunctionRelations, transactionProductJunctionRelations;
 var init_schema = __esm({
   "src/shared/schema.ts"() {
     "use strict";
@@ -334,6 +336,7 @@ var init_schema = __esm({
       purchaserAccountPayableJunction: many(purchaserAccountPayableJunction),
       transactions: many(transactions)
       // payables table removed - use transactions table instead
+      // destinationBalances linked in accountPayableDestinationBalancesRelations below
     }));
     accountPayableProductionJunctionRelations = relations(accountPayableProductionJunction, ({ one }) => ({
       accountPayable: one(accountPayables, {
@@ -379,6 +382,25 @@ var init_schema = __esm({
         ),
         arIdIdx: index("ar_company_balances_ar_id_idx").on(table.account_receivable_id),
         companyIdIdx: index("ar_company_balances_company_id_idx").on(table.company_id)
+      })
+    );
+    accountPayableDestinationBalances = pgTable(
+      "account_payable_destination_balances",
+      {
+        id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+        account_payable_id: varchar("account_payable_id").notNull().references(() => accountPayables.id, { onDelete: "cascade" }),
+        destination: varchar("destination", { length: 20 }).notNull(),
+        account_receivable_id: varchar("account_receivable_id").references(
+          () => accountReceivables.id,
+          { onDelete: "cascade" }
+        ),
+        balance: decimal("balance", { precision: 15, scale: 2 }).default("0.00").notNull(),
+        created_at: timestamp("created_at").defaultNow().notNull(),
+        updated_at: timestamp("updated_at").defaultNow().notNull()
+      },
+      (table) => ({
+        apIdIdx: index("ap_dest_balances_ap_id_idx").on(table.account_payable_id),
+        arIdIdx: index("ap_dest_balances_ar_id_idx").on(table.account_receivable_id)
       })
     );
     purchasers = pgTable("purchasers", {
@@ -831,6 +853,19 @@ var init_schema = __esm({
         company: one(companies, {
           fields: [accountReceivableCompanyBalances.company_id],
           references: [companies.id]
+        })
+      })
+    );
+    accountPayableDestinationBalancesRelations = relations(
+      accountPayableDestinationBalances,
+      ({ one }) => ({
+        accountPayable: one(accountPayables, {
+          fields: [accountPayableDestinationBalances.account_payable_id],
+          references: [accountPayables.id]
+        }),
+        accountReceivable: one(accountReceivables, {
+          fields: [accountPayableDestinationBalances.account_receivable_id],
+          references: [accountReceivables.id]
         })
       })
     );
@@ -4125,7 +4160,59 @@ import { Router as Router3 } from "express";
 // src/services/accountPayablesService.ts
 init_schema();
 init_db();
-import { eq as eq6, desc as desc5, sql as sql6, count as count4, and as and5, or as or5, like as like3, inArray as inArray5 } from "drizzle-orm";
+import { eq as eq6, desc as desc5, sql as sql6, count as count4, and as and5, or as or5, like as like3, inArray as inArray5, isNull } from "drizzle-orm";
+function parseMoney(value) {
+  if (value === null || value === void 0 || value === "") return 0;
+  const n = parseFloat(String(value));
+  return Number.isFinite(n) ? n : 0;
+}
+async function adjustApDestinationBalance(params) {
+  const dbCtx = params.tx || db;
+  const delta = Math.round(params.delta * 100) / 100;
+  const arId = params.destination === "site" ? String(params.accountReceivableId || "").trim() || null : null;
+  if (params.destination === "site" && !arId) {
+    throw new Error("accountReceivableId is required for site destination balance");
+  }
+  const where = params.destination === "warehouse" ? and5(
+    eq6(accountPayableDestinationBalances.account_payable_id, params.accountPayableId),
+    eq6(accountPayableDestinationBalances.destination, "warehouse"),
+    isNull(accountPayableDestinationBalances.account_receivable_id)
+  ) : and5(
+    eq6(accountPayableDestinationBalances.account_payable_id, params.accountPayableId),
+    eq6(accountPayableDestinationBalances.destination, "site"),
+    eq6(accountPayableDestinationBalances.account_receivable_id, arId)
+  );
+  const [existing] = await dbCtx.select().from(accountPayableDestinationBalances).where(where).limit(1);
+  if (existing) {
+    const next = Math.round((parseMoney(existing.balance) + delta) * 100) / 100;
+    const [updated] = await dbCtx.update(accountPayableDestinationBalances).set({
+      balance: next.toFixed(2),
+      updated_at: sql6`now()`
+    }).where(eq6(accountPayableDestinationBalances.id, existing.id)).returning();
+    return updated;
+  }
+  const [created] = await dbCtx.insert(accountPayableDestinationBalances).values({
+    account_payable_id: params.accountPayableId,
+    destination: params.destination,
+    account_receivable_id: arId,
+    balance: delta.toFixed(2)
+  }).returning();
+  return created;
+}
+async function getApDestinationBalance(params) {
+  const arId = params.destination === "site" ? String(params.accountReceivableId || "").trim() || null : null;
+  const where = params.destination === "warehouse" ? and5(
+    eq6(accountPayableDestinationBalances.account_payable_id, params.accountPayableId),
+    eq6(accountPayableDestinationBalances.destination, "warehouse"),
+    isNull(accountPayableDestinationBalances.account_receivable_id)
+  ) : and5(
+    eq6(accountPayableDestinationBalances.account_payable_id, params.accountPayableId),
+    eq6(accountPayableDestinationBalances.destination, "site"),
+    eq6(accountPayableDestinationBalances.account_receivable_id, arId)
+  );
+  const [row] = await db.select().from(accountPayableDestinationBalances).where(where).limit(1);
+  return row || null;
+}
 var accountPayablesService = {
   // Get all account payables with optional filtering and pagination
   async getAllAccountPayables(filters) {
@@ -4332,6 +4419,78 @@ var accountPayablesService = {
       console.error("Error in searchAccountPayables service:", error);
       throw error;
     }
+  },
+  /**
+   * Payment destination buckets for a vendor (stored balances).
+   * Optional companyIds scopes site/warehouse visibility via open purchase txs.
+   */
+  async getPaymentBuckets(accountPayableId, companyIds) {
+    const ap = await this.getAccountPayableById(accountPayableId);
+    if (!ap) {
+      throw new Error("Account Payable not found");
+    }
+    const rows = await db.select({
+      destination: accountPayableDestinationBalances.destination,
+      account_receivable_id: accountPayableDestinationBalances.account_receivable_id,
+      balance: accountPayableDestinationBalances.balance,
+      ar_name: accountReceivables.name
+    }).from(accountPayableDestinationBalances).leftJoin(
+      accountReceivables,
+      eq6(accountPayableDestinationBalances.account_receivable_id, accountReceivables.id)
+    ).where(eq6(accountPayableDestinationBalances.account_payable_id, accountPayableId));
+    let allowedArIds = null;
+    let allowWarehouse = true;
+    if (companyIds && companyIds.length === 0) {
+      return {
+        total: 0,
+        warehouse: { balance: 0 },
+        sites: []
+      };
+    }
+    if (companyIds && companyIds.length > 0) {
+      const scoped = await db.select({
+        account_receivable_id: transactions.account_receivable_id,
+        stock_destination: transactions.stock_destination
+      }).from(transactions).where(
+        and5(
+          eq6(transactions.account_payable_id, accountPayableId),
+          inArray5(transactions.company_id, companyIds),
+          inArray5(transactions.type, [
+            "purchase",
+            "advance_purchase_inventory",
+            "dispatch_purchase"
+          ])
+        )
+      );
+      allowedArIds = new Set(
+        scoped.map((r) => r.account_receivable_id).filter((id) => !!id)
+      );
+      allowWarehouse = scoped.some(
+        (r) => !r.stock_destination || r.stock_destination === "warehouse"
+      );
+    }
+    let warehouseBalance = 0;
+    const sites = [];
+    for (const row of rows) {
+      const bal = parseMoney(row.balance);
+      if (row.destination === "warehouse") {
+        if (allowWarehouse) warehouseBalance = bal;
+        continue;
+      }
+      if (!row.account_receivable_id) continue;
+      if (allowedArIds && !allowedArIds.has(row.account_receivable_id)) continue;
+      sites.push({
+        account_receivable_id: row.account_receivable_id,
+        name: row.ar_name || "Unknown site",
+        balance: bal
+      });
+    }
+    sites.sort((a, b) => a.name.localeCompare(b.name));
+    return {
+      total: parseMoney(ap.balance),
+      warehouse: { balance: warehouseBalance },
+      sites
+    };
   }
 };
 
@@ -4771,6 +4930,25 @@ var accountPayablesController = {
       });
     }
   },
+  /** Warehouse + AR site payable buckets for Create Payment */
+  async getPaymentBuckets(req, res) {
+    try {
+      const { id } = req.params;
+      const scope = await getAccountantScope(req.user);
+      const companyIds = scope.scoped ? scope.companyIds : null;
+      const data = await accountPayablesService.getPaymentBuckets(id, companyIds);
+      res.json({ success: true, data });
+    } catch (error) {
+      console.error("Error fetching AP payment buckets:", error);
+      const message = error instanceof Error ? error.message : "Unknown error";
+      const status = message === "Account Payable not found" ? 404 : 500;
+      res.status(status).json({
+        success: false,
+        message: status === 404 ? message : "Failed to fetch payment buckets",
+        error: message
+      });
+    }
+  },
   // Create new accountPayable
   async createAccountPayable(req, res) {
     try {
@@ -4906,6 +5084,7 @@ router3.get("/", accountPayablesController.getAllAccountPayables);
 router3.get("/stats", accountPayablesController.getAccountPayableStats);
 router3.get("/:id/products", accountPayablesController.getProductsForAccountPayable);
 router3.get("/:id/purchasers", accountPayablesController.getPurchasersForAccountPayable);
+router3.get("/:id/payment-buckets", accountPayablesController.getPaymentBuckets);
 router3.get("/:id", accountPayablesController.getAccountPayableById);
 router3.post("/", createValidationMiddleware(insertAccountPayableSchema), accountPayablesController.createAccountPayable);
 router3.put("/:id", createValidationMiddleware(insertAccountPayableSchema.partial()), accountPayablesController.updateAccountPayable);
@@ -5294,7 +5473,7 @@ function normalizeAgencyId(data) {
   }
   return data;
 }
-function parseMoney(value) {
+function parseMoney2(value) {
   if (value === null || value === void 0 || value === "") return 0;
   const n = parseFloat(String(value));
   return Number.isFinite(n) ? n : 0;
@@ -5309,7 +5488,7 @@ async function adjustArCompanyBalance(params) {
     )
   ).limit(1);
   if (existing) {
-    const next = Math.round((parseMoney(existing.balance) + delta) * 100) / 100;
+    const next = Math.round((parseMoney2(existing.balance) + delta) * 100) / 100;
     const [updated] = await dbCtx.update(accountReceivableCompanyBalances).set({
       balance: next.toFixed(2),
       updated_at: sql9`now()`
@@ -5493,7 +5672,7 @@ var accountReceivablesService = {
         throw new Error("One or more companies were not found");
       }
       const sumInitial = companyBalancesInput.reduce(
-        (acc, row) => acc + parseMoney(row.initial_balance),
+        (acc, row) => acc + parseMoney2(row.initial_balance),
         0
       );
       const balanceValue = (Math.round(sumInitial * 100) / 100).toFixed(2);
@@ -5526,7 +5705,7 @@ var accountReceivablesService = {
         }).returning();
         await tx.insert(accountReceivableCompanyBalances).values(
           companyBalancesInput.map((row) => {
-            const amount = parseMoney(row.initial_balance).toFixed(2);
+            const amount = parseMoney2(row.initial_balance).toFixed(2);
             return {
               account_receivable_id: created.id,
               company_id: String(row.company_id).trim(),
@@ -7598,7 +7777,7 @@ init_schema();
 init_batchInventoryService();
 init_db();
 import { alias as alias3 } from "drizzle-orm/pg-core";
-import { eq as eq14, desc as desc13, asc as asc3, sql as sql14, count as count12, and as and12, or as or13, like as like7, gte as gte2, lte, inArray as inArray8, isNotNull as isNotNull2 } from "drizzle-orm";
+import { eq as eq14, desc as desc13, asc as asc3, sql as sql14, count as count12, and as and12, or as or13, like as like7, gte as gte2, lte, inArray as inArray8, isNotNull as isNotNull2, isNull as isNull2 } from "drizzle-orm";
 var sourceAccounts2 = alias3(accounts, "sourceAccounts");
 var destAccounts2 = alias3(accounts, "destAccounts");
 var freightSourceAccounts2 = alias3(accounts, "freightSourceAccounts");
@@ -7607,6 +7786,55 @@ var toNumber = (value) => {
   const parsed = parseFloat(value.toString());
   return Number.isFinite(parsed) ? parsed : 0;
 };
+var PAYMENT_TYPES_FOR_SCOPE = [
+  "pay_able",
+  "pay_able_client",
+  "advance_purchase_payment"
+];
+function companyIdsScopeCondition(companyIds) {
+  return or13(
+    inArray8(transactions.company_id, companyIds),
+    and12(
+      isNull2(transactions.company_id),
+      inArray8(transactions.type, [...PAYMENT_TYPES_FOR_SCOPE]),
+      or13(
+        sql14`${transactions.account_payable_id} IN (
+          SELECT DISTINCT t2.account_payable_id FROM transactions t2
+          WHERE t2.company_id IN (${sql14.join(
+          companyIds.map((id) => sql14`${id}`),
+          sql14`, `
+        )})
+            AND t2.account_payable_id IS NOT NULL
+        )`,
+        sql14`${transactions.account_payable_id} IN (
+          SELECT DISTINCT app.account_payable_id
+          FROM account_payable_production_junction app
+          INNER JOIN products_inventory p ON p.id = app.product_id
+          WHERE p.company_id IN (${sql14.join(
+          companyIds.map((id) => sql14`${id}`),
+          sql14`, `
+        )})
+        )`,
+        sql14`${transactions.account_receivable_id} IN (
+          SELECT DISTINCT t2.account_receivable_id FROM transactions t2
+          WHERE t2.company_id IN (${sql14.join(
+          companyIds.map((id) => sql14`${id}`),
+          sql14`, `
+        )})
+            AND t2.account_receivable_id IS NOT NULL
+        )`,
+        sql14`${transactions.account_receivable_id} IN (
+          SELECT DISTINCT arc.account_receivable_id
+          FROM account_receivable_company_balances arc
+          WHERE arc.company_id IN (${sql14.join(
+          companyIds.map((id) => sql14`${id}`),
+          sql14`, `
+        )})
+        )`
+      )
+    )
+  );
+}
 var AP_BILL_TYPES = [
   "purchase",
   "advance_purchase_inventory",
@@ -7616,6 +7844,16 @@ async function allocateApPaymentToInvoices(params) {
   const dbCtx = params.tx || db;
   let pool2 = Math.round(params.paymentAmount * 100) / 100;
   if (pool2 <= 0) return;
+  const filters = [
+    eq14(transactions.account_payable_id, params.accountPayableId),
+    inArray8(transactions.type, [...AP_BILL_TYPES]),
+    sql14`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
+  ];
+  if (params.stockDestination === "warehouse") {
+    filters.push(eq14(transactions.stock_destination, "warehouse"));
+  } else if (params.accountReceivableId) {
+    filters.push(eq14(transactions.account_receivable_id, params.accountReceivableId));
+  }
   const bills = await dbCtx.select({
     id: transactions.id,
     total_amount: transactions.total_amount,
@@ -7625,13 +7863,7 @@ async function allocateApPaymentToInvoices(params) {
     freight_paid: transactions.freight_paid,
     freight_remaining: transactions.freight_remaining,
     created_at: transactions.created_at
-  }).from(transactions).where(
-    and12(
-      eq14(transactions.account_payable_id, params.accountPayableId),
-      inArray8(transactions.type, [...AP_BILL_TYPES]),
-      sql14`CAST(${transactions.remaining_payment} AS NUMERIC) > 0`
-    )
-  ).orderBy(asc3(transactions.created_at), asc3(transactions.id));
+  }).from(transactions).where(and12(...filters)).orderBy(asc3(transactions.created_at), asc3(transactions.id));
   const freightOpenOnBill = (bill) => {
     if (bill.freight_paid === true) return 0;
     const frRem = toNumber(bill.freight_remaining);
@@ -7818,7 +8050,7 @@ var transactionsService = {
         if (filters.company_ids.length === 0) {
           return [];
         }
-        conditions.push(inArray8(transactions.company_id, filters.company_ids));
+        conditions.push(companyIdsScopeCondition(filters.company_ids));
       }
       if (filters?.agency_id) {
         conditions.push(
@@ -8263,6 +8495,56 @@ var transactionsService = {
         const paymentAmount = parseFloat(processedTransaction.paid_amount.toString());
         const accountPayableBalance = parseFloat(processedTransaction.total_amount?.toString() || "0");
         const remainingAfterPayment = parseFloat(processedTransaction.remaining_payment?.toString() || "0");
+        const payStockDest = processedTransaction.stock_destination;
+        const payArId = processedTransaction.account_receivable_id ? String(processedTransaction.account_receivable_id).trim() : "";
+        const payWarehouse = payStockDest === "warehouse" && !payArId;
+        const paySite = !!payArId;
+        if (!payWarehouse && !paySite) {
+          throw new Error(
+            "Vendor payment requires a destination: warehouse or an AR site"
+          );
+        }
+        const bucket = await getApDestinationBalance({
+          accountPayableId: processedTransaction.account_payable_id,
+          destination: payWarehouse ? "warehouse" : "site",
+          accountReceivableId: paySite ? payArId : null
+        });
+        const bucketBalance = bucket ? parseFloat(String(bucket.balance)) : 0;
+        if (paymentAmount - bucketBalance > 1e-5) {
+          throw new Error(
+            `Payment exceeds destination balance. Available: ${bucketBalance.toFixed(2)} PKR, Payment: ${paymentAmount.toFixed(2)} PKR`
+          );
+        }
+        const existingPayCompany = typeof processedTransaction.company_id === "string" ? String(processedTransaction.company_id).trim() : "";
+        if (!existingPayCompany) {
+          const billCompanyFilters = [
+            eq14(transactions.account_payable_id, processedTransaction.account_payable_id),
+            inArray8(transactions.type, [...AP_BILL_TYPES]),
+            isNotNull2(transactions.company_id)
+          ];
+          if (payWarehouse) {
+            billCompanyFilters.push(eq14(transactions.stock_destination, "warehouse"));
+          } else if (paySite) {
+            billCompanyFilters.push(eq14(transactions.account_receivable_id, payArId));
+          }
+          const [bucketBill] = await db.select({ company_id: transactions.company_id }).from(transactions).where(and12(...billCompanyFilters)).orderBy(desc13(transactions.created_at)).limit(1);
+          let resolvedCompanyId = bucketBill?.company_id ? String(bucketBill.company_id).trim() : "";
+          if (!resolvedCompanyId) {
+            const [anyBill] = await db.select({ company_id: transactions.company_id }).from(transactions).where(
+              and12(
+                eq14(
+                  transactions.account_payable_id,
+                  processedTransaction.account_payable_id
+                ),
+                isNotNull2(transactions.company_id)
+              )
+            ).orderBy(desc13(transactions.created_at)).limit(1);
+            resolvedCompanyId = anyBill?.company_id ? String(anyBill.company_id).trim() : "";
+          }
+          if (resolvedCompanyId) {
+            processedTransaction.company_id = resolvedCompanyId;
+          }
+        }
         const [sourceAccount] = await db.select({ id: accounts.id, balance: accounts.balance, name: accounts.name }).from(accounts).where(eq14(accounts.id, processedTransaction.source_account_id));
         if (!sourceAccount) {
           throw new Error("Source account not found");
@@ -8339,10 +8621,18 @@ var transactionsService = {
           balance: newPayableBalance.toFixed(2),
           updated_at: sql14`now()`
         }).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
+        await adjustApDestinationBalance({
+          accountPayableId: processedTransaction.account_payable_id,
+          destination: payWarehouse ? "warehouse" : "site",
+          accountReceivableId: paySite ? payArId : null,
+          delta: -paymentAmount
+        });
         await allocateApPaymentToInvoices({
           accountPayableId: processedTransaction.account_payable_id,
           paymentAmount,
-          clearFreightFirst: options?.clearFreightFirst === true
+          clearFreightFirst: options?.clearFreightFirst === true,
+          stockDestination: payWarehouse ? "warehouse" : null,
+          accountReceivableId: paySite ? payArId : null
         });
         return newTransaction2;
       }
@@ -9738,6 +10028,24 @@ var transactionsService = {
             balance: newBalance2.toFixed(2),
             updated_at: sql14`now()`
           }).where(eq14(accountPayables.id, processedTransaction.account_payable_id));
+          if (remainingAmount !== 0) {
+            if (stockDestination === "client" && processedTransaction.account_receivable_id) {
+              await adjustApDestinationBalance({
+                accountPayableId: processedTransaction.account_payable_id,
+                destination: "site",
+                accountReceivableId: processedTransaction.account_receivable_id,
+                delta: remainingAmount,
+                tx
+              });
+            } else {
+              await adjustApDestinationBalance({
+                accountPayableId: processedTransaction.account_payable_id,
+                destination: "warehouse",
+                delta: remainingAmount,
+                tx
+              });
+            }
+          }
         }
         return {
           transaction: newTransaction,
@@ -10203,6 +10511,26 @@ ${transactionData.description}`;
               balance: newBalance.toFixed(2),
               updated_at: sql14`now()`
             }).where(eq14(accountPayables.id, accountPayableId));
+            if (returnAmount !== 0) {
+              const retDest = processedTransaction.stock_destination;
+              const retAr = processedTransaction.account_receivable_id;
+              if (retDest === "client" && retAr) {
+                await adjustApDestinationBalance({
+                  accountPayableId,
+                  destination: "site",
+                  accountReceivableId: String(retAr),
+                  delta: -returnAmount,
+                  tx
+                });
+              } else {
+                await adjustApDestinationBalance({
+                  accountPayableId,
+                  destination: "warehouse",
+                  delta: -returnAmount,
+                  tx
+                });
+              }
+            }
           }
         }
         await tx.update(accounts).set({

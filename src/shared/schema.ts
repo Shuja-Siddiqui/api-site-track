@@ -292,6 +292,7 @@ export const accountPayablesRelations = relations(accountPayables, ({ many }) =>
   purchaserAccountPayableJunction: many(purchaserAccountPayableJunction),
   transactions: many(transactions),
   // payables table removed - use transactions table instead
+  // destinationBalances linked in accountPayableDestinationBalancesRelations below
 }));
 
 export const accountPayableProductionJunctionRelations = relations(accountPayableProductionJunction, ({ one }) => ({
@@ -346,6 +347,32 @@ export const accountReceivableCompanyBalances = pgTable(
     ),
     arIdIdx: index("ar_company_balances_ar_id_idx").on(table.account_receivable_id),
     companyIdIdx: index("ar_company_balances_company_id_idx").on(table.company_id),
+  })
+);
+
+/**
+ * Per-vendor payable buckets: warehouse vs each AR site.
+ * Sum of balances should match account_payables.balance.
+ */
+export const accountPayableDestinationBalances = pgTable(
+  "account_payable_destination_balances",
+  {
+    id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
+    account_payable_id: varchar("account_payable_id")
+      .notNull()
+      .references(() => accountPayables.id, { onDelete: "cascade" }),
+    destination: varchar("destination", { length: 20 }).notNull(),
+    account_receivable_id: varchar("account_receivable_id").references(
+      () => accountReceivables.id,
+      { onDelete: "cascade" }
+    ),
+    balance: decimal("balance", { precision: 15, scale: 2 }).default("0.00").notNull(),
+    created_at: timestamp("created_at").defaultNow().notNull(),
+    updated_at: timestamp("updated_at").defaultNow().notNull(),
+  },
+  (table) => ({
+    apIdIdx: index("ap_dest_balances_ap_id_idx").on(table.account_payable_id),
+    arIdIdx: index("ap_dest_balances_ar_id_idx").on(table.account_receivable_id),
   })
 );
 
@@ -819,6 +846,7 @@ export const insertTransactionProductSaleJunctionSchema = createInsertSchema(tra
 export type InsertAccountReceivable = z.infer<typeof insertAccountReceivableSchema>;
 export type AccountReceivable = typeof accountReceivables.$inferSelect;
 export type AccountReceivableCompanyBalance = typeof accountReceivableCompanyBalances.$inferSelect;
+export type AccountPayableDestinationBalance = typeof accountPayableDestinationBalances.$inferSelect;
 export type InsertPurchaser = z.infer<typeof insertPurchaserSchema>;
 export type Purchaser = typeof purchasers.$inferSelect;
 export type InsertPurchasersProductJunction = z.infer<typeof insertPurchasersProductJunctionSchema>;
@@ -866,6 +894,20 @@ export const accountReceivableCompanyBalancesRelations = relations(
     company: one(companies, {
       fields: [accountReceivableCompanyBalances.company_id],
       references: [companies.id],
+    }),
+  })
+);
+
+export const accountPayableDestinationBalancesRelations = relations(
+  accountPayableDestinationBalances,
+  ({ one }) => ({
+    accountPayable: one(accountPayables, {
+      fields: [accountPayableDestinationBalances.account_payable_id],
+      references: [accountPayables.id],
+    }),
+    accountReceivable: one(accountReceivables, {
+      fields: [accountPayableDestinationBalances.account_receivable_id],
+      references: [accountReceivables.id],
     }),
   })
 );

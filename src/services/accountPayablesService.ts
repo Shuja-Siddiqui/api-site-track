@@ -1,13 +1,119 @@
 import {
   accountPayables,
   accountPayableProductionJunction,
+  accountPayableDestinationBalances,
+  accountReceivables,
   productsInventory,
   transactions,
   type AccountPayable,
+  type AccountPayableDestinationBalance,
   type InsertAccountPayable,
 } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, count, and, or, like, inArray } from 'drizzle-orm';
+import { eq, desc, sql, count, and, or, like, inArray, isNull } from 'drizzle-orm';
+
+function parseMoney(value: unknown): number {
+  if (value === null || value === undefined || value === '') return 0;
+  const n = parseFloat(String(value));
+  return Number.isFinite(n) ? n : 0;
+}
+
+export type ApDestination = 'warehouse' | 'site';
+
+/**
+ * Adjust (or create) a per-destination AP balance row by delta.
+ * Does not update account_payables.balance — callers update that separately.
+ */
+export async function adjustApDestinationBalance(params: {
+  accountPayableId: string;
+  destination: ApDestination;
+  accountReceivableId?: string | null;
+  delta: number;
+  tx?: any;
+}): Promise<AccountPayableDestinationBalance> {
+  const dbCtx = params.tx || db;
+  const delta = Math.round(params.delta * 100) / 100;
+  const arId =
+    params.destination === 'site'
+      ? String(params.accountReceivableId || '').trim() || null
+      : null;
+
+  if (params.destination === 'site' && !arId) {
+    throw new Error('accountReceivableId is required for site destination balance');
+  }
+
+  const where =
+    params.destination === 'warehouse'
+      ? and(
+          eq(accountPayableDestinationBalances.account_payable_id, params.accountPayableId),
+          eq(accountPayableDestinationBalances.destination, 'warehouse'),
+          isNull(accountPayableDestinationBalances.account_receivable_id)
+        )
+      : and(
+          eq(accountPayableDestinationBalances.account_payable_id, params.accountPayableId),
+          eq(accountPayableDestinationBalances.destination, 'site'),
+          eq(accountPayableDestinationBalances.account_receivable_id, arId!)
+        );
+
+  const [existing] = await dbCtx
+    .select()
+    .from(accountPayableDestinationBalances)
+    .where(where)
+    .limit(1);
+
+  if (existing) {
+    const next = Math.round((parseMoney(existing.balance) + delta) * 100) / 100;
+    const [updated] = await dbCtx
+      .update(accountPayableDestinationBalances)
+      .set({
+        balance: next.toFixed(2),
+        updated_at: sql`now()`,
+      })
+      .where(eq(accountPayableDestinationBalances.id, existing.id))
+      .returning();
+    return updated;
+  }
+
+  const [created] = await dbCtx
+    .insert(accountPayableDestinationBalances)
+    .values({
+      account_payable_id: params.accountPayableId,
+      destination: params.destination,
+      account_receivable_id: arId,
+      balance: delta.toFixed(2),
+    })
+    .returning();
+  return created;
+}
+
+export async function getApDestinationBalance(params: {
+  accountPayableId: string;
+  destination: ApDestination;
+  accountReceivableId?: string | null;
+}): Promise<AccountPayableDestinationBalance | null> {
+  const arId =
+    params.destination === 'site'
+      ? String(params.accountReceivableId || '').trim() || null
+      : null;
+  const where =
+    params.destination === 'warehouse'
+      ? and(
+          eq(accountPayableDestinationBalances.account_payable_id, params.accountPayableId),
+          eq(accountPayableDestinationBalances.destination, 'warehouse'),
+          isNull(accountPayableDestinationBalances.account_receivable_id)
+        )
+      : and(
+          eq(accountPayableDestinationBalances.account_payable_id, params.accountPayableId),
+          eq(accountPayableDestinationBalances.destination, 'site'),
+          eq(accountPayableDestinationBalances.account_receivable_id, arId!)
+        );
+  const [row] = await db
+    .select()
+    .from(accountPayableDestinationBalances)
+    .where(where)
+    .limit(1);
+  return row || null;
+}
 
 export const accountPayablesService = {
   // Get all account payables with optional filtering and pagination
@@ -305,6 +411,109 @@ export const accountPayablesService = {
       console.error('Error in searchAccountPayables service:', error);
       throw error;
     }
-  }
+  },
+
+  /**
+   * Payment destination buckets for a vendor (stored balances).
+   * Optional companyIds scopes site/warehouse visibility via open purchase txs.
+   */
+  async getPaymentBuckets(
+    accountPayableId: string,
+    companyIds?: string[] | null
+  ): Promise<{
+    total: number;
+    warehouse: { balance: number };
+    sites: Array<{
+      account_receivable_id: string;
+      name: string;
+      balance: number;
+    }>;
+  }> {
+    const ap = await this.getAccountPayableById(accountPayableId);
+    if (!ap) {
+      throw new Error('Account Payable not found');
+    }
+
+    const rows = await db
+      .select({
+        destination: accountPayableDestinationBalances.destination,
+        account_receivable_id: accountPayableDestinationBalances.account_receivable_id,
+        balance: accountPayableDestinationBalances.balance,
+        ar_name: accountReceivables.name,
+      })
+      .from(accountPayableDestinationBalances)
+      .leftJoin(
+        accountReceivables,
+        eq(accountPayableDestinationBalances.account_receivable_id, accountReceivables.id)
+      )
+      .where(eq(accountPayableDestinationBalances.account_payable_id, accountPayableId));
+
+    let allowedArIds: Set<string> | null = null;
+    let allowWarehouse = true;
+    if (companyIds && companyIds.length === 0) {
+      return {
+        total: 0,
+        warehouse: { balance: 0 },
+        sites: [],
+      };
+    }
+    if (companyIds && companyIds.length > 0) {
+      const scoped = await db
+        .select({
+          account_receivable_id: transactions.account_receivable_id,
+          stock_destination: transactions.stock_destination,
+        })
+        .from(transactions)
+        .where(
+          and(
+            eq(transactions.account_payable_id, accountPayableId),
+            inArray(transactions.company_id, companyIds),
+            inArray(transactions.type, [
+              'purchase',
+              'advance_purchase_inventory',
+              'dispatch_purchase',
+            ])
+          )
+        );
+      allowedArIds = new Set(
+        scoped
+          .map((r) => r.account_receivable_id)
+          .filter((id): id is string => !!id)
+      );
+      allowWarehouse = scoped.some(
+        (r) => !r.stock_destination || r.stock_destination === 'warehouse'
+      );
+    }
+
+    let warehouseBalance = 0;
+    const sites: Array<{
+      account_receivable_id: string;
+      name: string;
+      balance: number;
+    }> = [];
+
+    for (const row of rows) {
+      const bal = parseMoney(row.balance);
+      if (row.destination === 'warehouse') {
+        if (allowWarehouse) warehouseBalance = bal;
+        continue;
+      }
+      if (!row.account_receivable_id) continue;
+      if (allowedArIds && !allowedArIds.has(row.account_receivable_id)) continue;
+      sites.push({
+        account_receivable_id: row.account_receivable_id,
+        name: row.ar_name || 'Unknown site',
+        balance: bal,
+      });
+    }
+
+    sites.sort((a, b) => a.name.localeCompare(b.name));
+
+    return {
+      total: parseMoney(ap.balance),
+      warehouse: { balance: warehouseBalance },
+      sites,
+    };
+  },
 };
 
