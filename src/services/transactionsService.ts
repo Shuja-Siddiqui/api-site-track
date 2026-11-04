@@ -25,7 +25,10 @@ const sourceAccounts = alias(accounts, 'sourceAccounts');
 const destAccounts = alias(accounts, 'destAccounts');
 const freightSourceAccounts = alias(accounts, 'freightSourceAccounts');
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, asc, sql, count, and, or, like, gte, lte, inArray, isNotNull, isNull } from 'drizzle-orm';
+import { eq, desc, asc, sql, count, and, or, like, gte, lte, inArray, isNotNull, isNull, ne } from 'drizzle-orm';
+
+/** Stub txs for MIG-OPEN stock — not real vendor bills */
+const MIGRATION_OPENING_TYPE = 'migration_opening' as const;
 import { adjustArCompanyBalance } from './accountReceivablesService';
 import {
   adjustApDestinationBalance,
@@ -416,6 +419,13 @@ export const transactionsService = {
         } else if (types.length > 1) {
           conditions.push(inArray(transactions.type, types as any[]));
         }
+        // Only show migration stubs when explicitly requested in type=
+        if (!types.includes(MIGRATION_OPENING_TYPE)) {
+          conditions.push(ne(transactions.type, MIGRATION_OPENING_TYPE));
+        }
+      } else {
+        // Default: hide migration opening-stock stubs from all lists
+        conditions.push(ne(transactions.type, MIGRATION_OPENING_TYPE));
       }
 
       if (filters?.account_payable_id) {
@@ -3909,7 +3919,7 @@ export const transactionsService = {
         };
       }
 
-      const scopeParts = [];
+      const scopeParts = [ne(transactions.type, MIGRATION_OPENING_TYPE)];
       if (filters?.company_ids && filters.company_ids.length > 0) {
         scopeParts.push(inArray(transactions.company_id, filters.company_ids));
       }
@@ -3917,11 +3927,9 @@ export const transactionsService = {
         scopeParts.push(eq(transactions.purchaser_id, filters.purchaser_id));
       }
       const companyScope =
-        scopeParts.length === 0
-          ? undefined
-          : scopeParts.length === 1
-            ? scopeParts[0]
-            : and(...scopeParts);
+        scopeParts.length === 1
+          ? scopeParts[0]
+          : and(...scopeParts);
 
       // Get total transactions count
       const [totalCountResult] = await db

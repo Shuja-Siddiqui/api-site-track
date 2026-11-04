@@ -175,7 +175,8 @@ export const migrationCutoverService = {
         const [txn] = await tx
           .insert(transactions)
           .values({
-            type: 'purchase',
+            // Dedicated stub type — excluded from purchase / daily-book lists
+            type: 'migration_opening',
             total_amount: '0.00',
             paid_amount: '0.00',
             remaining_payment: '0.00',

@@ -138,7 +138,9 @@ var init_schema = __esm({
       "dispatch_purchase",
       "dispatch_sale",
       "dispatch_purchase_return",
-      "dispatch_sale_return"
+      "dispatch_sale_return",
+      /** Stub purchase for MIG-OPEN batches — hidden from daily books / purchase lists */
+      "migration_opening"
     ]);
     modeOfPaymentEnum = pgEnum("mode_of_payment", ["check", "cash", "bank_transfer", "pay_order"]);
     payableStatusEnum = pgEnum("payable_status", ["pending", "partial_pending", "paid"]);
@@ -685,7 +687,8 @@ var init_schema = __esm({
         "dispatch_purchase",
         "dispatch_sale",
         "dispatch_purchase_return",
-        "dispatch_sale_return"
+        "dispatch_sale_return",
+        "migration_opening"
       ], { required_error: "Transaction type is required" }),
       source_account_id: z.string().nullable().optional(),
       destination_account_id: z.string().nullable().optional(),
@@ -7788,10 +7791,11 @@ init_schema();
 init_batchInventoryService();
 init_db();
 import { alias as alias3 } from "drizzle-orm/pg-core";
-import { eq as eq14, desc as desc13, asc as asc3, sql as sql14, count as count12, and as and12, or as or13, like as like7, gte as gte2, lte, inArray as inArray8, isNotNull as isNotNull2, isNull as isNull2 } from "drizzle-orm";
+import { eq as eq14, desc as desc13, asc as asc3, sql as sql14, count as count12, and as and12, or as or13, like as like7, gte as gte2, lte, inArray as inArray8, isNotNull as isNotNull2, isNull as isNull2, ne as ne2 } from "drizzle-orm";
 var sourceAccounts2 = alias3(accounts, "sourceAccounts");
 var destAccounts2 = alias3(accounts, "destAccounts");
 var freightSourceAccounts2 = alias3(accounts, "freightSourceAccounts");
+var MIGRATION_OPENING_TYPE = "migration_opening";
 var toNumber = (value) => {
   if (value === null || value === void 0) return 0;
   const parsed = parseFloat(value.toString());
@@ -8048,6 +8052,11 @@ var transactionsService = {
         } else if (types.length > 1) {
           conditions.push(inArray8(transactions.type, types));
         }
+        if (!types.includes(MIGRATION_OPENING_TYPE)) {
+          conditions.push(ne2(transactions.type, MIGRATION_OPENING_TYPE));
+        }
+      } else {
+        conditions.push(ne2(transactions.type, MIGRATION_OPENING_TYPE));
       }
       if (filters?.account_payable_id) {
         conditions.push(eq14(transactions.account_payable_id, filters.account_payable_id));
@@ -10182,14 +10191,14 @@ var transactionsService = {
           freightBilledIncome: 0
         };
       }
-      const scopeParts = [];
+      const scopeParts = [ne2(transactions.type, MIGRATION_OPENING_TYPE)];
       if (filters?.company_ids && filters.company_ids.length > 0) {
         scopeParts.push(inArray8(transactions.company_id, filters.company_ids));
       }
       if (filters?.purchaser_id) {
         scopeParts.push(eq14(transactions.purchaser_id, filters.purchaser_id));
       }
-      const companyScope = scopeParts.length === 0 ? void 0 : scopeParts.length === 1 ? scopeParts[0] : and12(...scopeParts);
+      const companyScope = scopeParts.length === 1 ? scopeParts[0] : and12(...scopeParts);
       const [totalCountResult] = await db.select({ count: count12() }).from(transactions).where(companyScope);
       const [totalAmountResult] = await db.select({
         totalAmount: sql14`COALESCE(SUM(${transactions.total_amount}), 0)`,
@@ -13874,7 +13883,8 @@ var migrationCutoverService = {
         const createPrice = unitPrice !== null ? unitPrice : "0.00";
         const createTotal = money3(parseMoney4(createPrice) * qtyNum);
         const [txn] = await tx.insert(transactions).values({
-          type: "purchase",
+          // Dedicated stub type — excluded from purchase / daily-book lists
+          type: "migration_opening",
           total_amount: "0.00",
           paid_amount: "0.00",
           remaining_payment: "0.00",
