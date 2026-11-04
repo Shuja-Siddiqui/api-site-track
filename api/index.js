@@ -4450,26 +4450,35 @@ var accountPayablesService = {
       };
     }
     if (companyIds && companyIds.length > 0) {
-      const scoped = await db.select({
+      const purchaseTypes = [
+        "purchase",
+        "advance_purchase_inventory",
+        "dispatch_purchase"
+      ];
+      const allPurchases = await db.select({
         account_receivable_id: transactions.account_receivable_id,
-        stock_destination: transactions.stock_destination
+        stock_destination: transactions.stock_destination,
+        company_id: transactions.company_id
       }).from(transactions).where(
         and5(
           eq6(transactions.account_payable_id, accountPayableId),
-          inArray5(transactions.company_id, companyIds),
-          inArray5(transactions.type, [
-            "purchase",
-            "advance_purchase_inventory",
-            "dispatch_purchase"
-          ])
+          inArray5(transactions.type, [...purchaseTypes])
         )
       );
-      allowedArIds = new Set(
-        scoped.map((r) => r.account_receivable_id).filter((id) => !!id)
-      );
-      allowWarehouse = scoped.some(
-        (r) => !r.stock_destination || r.stock_destination === "warehouse"
-      );
+      if (allPurchases.length === 0) {
+        allowedArIds = null;
+        allowWarehouse = true;
+      } else {
+        const scoped = allPurchases.filter(
+          (r) => !r.company_id || companyIds.includes(String(r.company_id))
+        );
+        allowedArIds = new Set(
+          scoped.map((r) => r.account_receivable_id).filter((id) => !!id)
+        );
+        allowWarehouse = scoped.some(
+          (r) => !r.stock_destination || r.stock_destination === "warehouse"
+        );
+      }
     }
     let warehouseBalance = 0;
     const sites = [];
@@ -13831,19 +13840,27 @@ var migrationCutoverService = {
         const productId = String(row.product_id || "").trim();
         if (!productId) throw new Error("product_id required");
         lastProductId = productId;
-        const qty = money3(parseMoney4(row.available_quantity));
+        const qtyNum = parseMoney4(row.available_quantity);
+        const qty = money3(qtyNum);
+        const hasUnitPrice = row.purchase_price_per_unit !== void 0 && row.purchase_price_per_unit !== null && row.purchase_price_per_unit !== "";
+        const unitPriceNum = hasUnitPrice ? parseMoney4(row.purchase_price_per_unit) : null;
+        const unitPrice = unitPriceNum !== null ? money3(unitPriceNum) : null;
         const batchId = row.id ? String(row.id).trim() : "";
         if (batchId) {
           const [existing] = await tx.select().from(batchInventory).where(eq20(batchInventory.id, batchId)).limit(1);
           if (!existing) throw new Error(`Batch not found: ${batchId}`);
           const orig = Math.max(
             parseMoney4(existing.original_quantity),
-            parseMoney4(qty)
+            qtyNum
           );
+          const priceToUse = unitPrice !== null ? unitPrice : money3(parseMoney4(existing.purchase_price_per_unit));
+          const total = money3(parseMoney4(priceToUse) * qtyNum);
           await tx.update(batchInventory).set({
             available_quantity: qty,
             original_quantity: money3(orig),
-            status: parseMoney4(qty) > 0 ? "active" : "exhausted",
+            purchase_price_per_unit: priceToUse,
+            purchase_total_price: total,
+            status: qtyNum > 0 ? "active" : "exhausted",
             updated_at: sql19`now()`
           }).where(eq20(batchInventory.id, batchId));
           continue;
@@ -13854,6 +13871,8 @@ var migrationCutoverService = {
           unit: productsInventory.unit
         }).from(productsInventory).where(eq20(productsInventory.id, productId)).limit(1);
         if (!product) throw new Error(`Product not found: ${productId}`);
+        const createPrice = unitPrice !== null ? unitPrice : "0.00";
+        const createTotal = money3(parseMoney4(createPrice) * qtyNum);
         const [txn] = await tx.insert(transactions).values({
           type: "purchase",
           total_amount: "0.00",
@@ -13872,14 +13891,14 @@ var migrationCutoverService = {
           batch_number: `MIG-OPEN-${Date.now()}`,
           original_quantity: qty,
           available_quantity: qty,
-          purchase_price_per_unit: "0.00",
-          purchase_total_price: "0.00",
+          purchase_price_per_unit: createPrice,
+          purchase_total_price: createTotal,
           discount_per_unit: "0.00",
           freight_per_unit: "0.00",
           freight_amount: "0.00",
           transaction_id: txn.id,
           purchase_date: /* @__PURE__ */ new Date(),
-          status: parseMoney4(qty) > 0 ? "active" : "exhausted",
+          status: qtyNum > 0 ? "active" : "exhausted",
           location: "warehouse",
           unit: product.unit || null
         });

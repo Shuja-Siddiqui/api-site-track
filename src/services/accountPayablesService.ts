@@ -459,31 +459,47 @@ export const accountPayablesService = {
       };
     }
     if (companyIds && companyIds.length > 0) {
-      const scoped = await db
+      const purchaseTypes = [
+        'purchase',
+        'advance_purchase_inventory',
+        'dispatch_purchase',
+      ] as const;
+
+      // All purchase txs for this vendor (used to detect pure opening balances)
+      const allPurchases = await db
         .select({
           account_receivable_id: transactions.account_receivable_id,
           stock_destination: transactions.stock_destination,
+          company_id: transactions.company_id,
         })
         .from(transactions)
         .where(
           and(
             eq(transactions.account_payable_id, accountPayableId),
-            inArray(transactions.company_id, companyIds),
-            inArray(transactions.type, [
-              'purchase',
-              'advance_purchase_inventory',
-              'dispatch_purchase',
-            ])
+            inArray(transactions.type, [...purchaseTypes])
           )
         );
-      allowedArIds = new Set(
-        scoped
-          .map((r) => r.account_receivable_id)
-          .filter((id): id is string => !!id)
-      );
-      allowWarehouse = scoped.some(
-        (r) => !r.stock_destination || r.stock_destination === 'warehouse'
-      );
+
+      if (allPurchases.length === 0) {
+        // Opening destination balances with no purchase history — show stored buckets
+        allowedArIds = null;
+        allowWarehouse = true;
+      } else {
+        // Include company-scoped purchases + legacy rows with null company_id
+        // (null company would otherwise hide Pay-for destinations for accountants)
+        const scoped = allPurchases.filter(
+          (r) =>
+            !r.company_id || companyIds.includes(String(r.company_id))
+        );
+        allowedArIds = new Set(
+          scoped
+            .map((r) => r.account_receivable_id)
+            .filter((id): id is string => !!id)
+        );
+        allowWarehouse = scoped.some(
+          (r) => !r.stock_destination || r.stock_destination === 'warehouse'
+        );
+      }
     }
 
     let warehouseBalance = 0;
