@@ -80,6 +80,7 @@ export async function adjustApDestinationBalance(params: {
       account_payable_id: params.accountPayableId,
       destination: params.destination,
       account_receivable_id: arId,
+      initial_balance: '0.00',
       balance: delta.toFixed(2),
     })
     .returning();
