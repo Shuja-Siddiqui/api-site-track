@@ -17,11 +17,13 @@ import usersRoutes from "./routes/users";
 import companiesRoutes from "./routes/companies";
 import agenciesRoutes from "./routes/agencies";
 import dashboardRoutes from "./routes/dashboard";
+import adminMigrationRoutes from "./routes/admin-migration";
 
 /** Registers all API routes on the Express app. Used for both local server and Vercel serverless. */
 export function registerRoutes(app: Express): void {
   app.use("/api/auth", authRoutes);
   app.use("/api/users", usersRoutes);
+  app.use("/api/admin/migration", adminMigrationRoutes);
   app.use("/api/accounts", accountsRoutes);
   app.use("/api/products", productsRoutes);
   app.use("/api/account-payables", accountPayablesRoutes);

@@ -138,7 +138,9 @@ var init_schema = __esm({
       "dispatch_purchase",
       "dispatch_sale",
       "dispatch_purchase_return",
-      "dispatch_sale_return"
+      "dispatch_sale_return",
+      /** Stub purchase for MIG-OPEN batches — hidden from daily books / purchase lists */
+      "migration_opening"
     ]);
     modeOfPaymentEnum = pgEnum("mode_of_payment", ["check", "cash", "bank_transfer", "pay_order"]);
     payableStatusEnum = pgEnum("payable_status", ["pending", "partial_pending", "paid"]);
@@ -394,6 +396,7 @@ var init_schema = __esm({
           () => accountReceivables.id,
           { onDelete: "cascade" }
         ),
+        initial_balance: decimal("initial_balance", { precision: 15, scale: 2 }).default("0.00").notNull(),
         balance: decimal("balance", { precision: 15, scale: 2 }).default("0.00").notNull(),
         created_at: timestamp("created_at").defaultNow().notNull(),
         updated_at: timestamp("updated_at").defaultNow().notNull()
@@ -684,7 +687,8 @@ var init_schema = __esm({
         "dispatch_purchase",
         "dispatch_sale",
         "dispatch_purchase_return",
-        "dispatch_sale_return"
+        "dispatch_sale_return",
+        "migration_opening"
       ], { required_error: "Transaction type is required" }),
       source_account_id: z.string().nullable().optional(),
       destination_account_id: z.string().nullable().optional(),
@@ -4195,6 +4199,7 @@ async function adjustApDestinationBalance(params) {
     account_payable_id: params.accountPayableId,
     destination: params.destination,
     account_receivable_id: arId,
+    initial_balance: "0.00",
     balance: delta.toFixed(2)
   }).returning();
   return created;
@@ -4448,26 +4453,35 @@ var accountPayablesService = {
       };
     }
     if (companyIds && companyIds.length > 0) {
-      const scoped = await db.select({
+      const purchaseTypes = [
+        "purchase",
+        "advance_purchase_inventory",
+        "dispatch_purchase"
+      ];
+      const allPurchases = await db.select({
         account_receivable_id: transactions.account_receivable_id,
-        stock_destination: transactions.stock_destination
+        stock_destination: transactions.stock_destination,
+        company_id: transactions.company_id
       }).from(transactions).where(
         and5(
           eq6(transactions.account_payable_id, accountPayableId),
-          inArray5(transactions.company_id, companyIds),
-          inArray5(transactions.type, [
-            "purchase",
-            "advance_purchase_inventory",
-            "dispatch_purchase"
-          ])
+          inArray5(transactions.type, [...purchaseTypes])
         )
       );
-      allowedArIds = new Set(
-        scoped.map((r) => r.account_receivable_id).filter((id) => !!id)
-      );
-      allowWarehouse = scoped.some(
-        (r) => !r.stock_destination || r.stock_destination === "warehouse"
-      );
+      if (allPurchases.length === 0) {
+        allowedArIds = null;
+        allowWarehouse = true;
+      } else {
+        const scoped = allPurchases.filter(
+          (r) => !r.company_id || companyIds.includes(String(r.company_id))
+        );
+        allowedArIds = new Set(
+          scoped.map((r) => r.account_receivable_id).filter((id) => !!id)
+        );
+        allowWarehouse = scoped.some(
+          (r) => !r.stock_destination || r.stock_destination === "warehouse"
+        );
+      }
     }
     let warehouseBalance = 0;
     const sites = [];
@@ -7777,10 +7791,11 @@ init_schema();
 init_batchInventoryService();
 init_db();
 import { alias as alias3 } from "drizzle-orm/pg-core";
-import { eq as eq14, desc as desc13, asc as asc3, sql as sql14, count as count12, and as and12, or as or13, like as like7, gte as gte2, lte, inArray as inArray8, isNotNull as isNotNull2, isNull as isNull2 } from "drizzle-orm";
+import { eq as eq14, desc as desc13, asc as asc3, sql as sql14, count as count12, and as and12, or as or13, like as like7, gte as gte2, lte, inArray as inArray8, isNotNull as isNotNull2, isNull as isNull2, ne as ne2 } from "drizzle-orm";
 var sourceAccounts2 = alias3(accounts, "sourceAccounts");
 var destAccounts2 = alias3(accounts, "destAccounts");
 var freightSourceAccounts2 = alias3(accounts, "freightSourceAccounts");
+var MIGRATION_OPENING_TYPE = "migration_opening";
 var toNumber = (value) => {
   if (value === null || value === void 0) return 0;
   const parsed = parseFloat(value.toString());
@@ -8037,6 +8052,11 @@ var transactionsService = {
         } else if (types.length > 1) {
           conditions.push(inArray8(transactions.type, types));
         }
+        if (!types.includes(MIGRATION_OPENING_TYPE)) {
+          conditions.push(ne2(transactions.type, MIGRATION_OPENING_TYPE));
+        }
+      } else {
+        conditions.push(ne2(transactions.type, MIGRATION_OPENING_TYPE));
       }
       if (filters?.account_payable_id) {
         conditions.push(eq14(transactions.account_payable_id, filters.account_payable_id));
@@ -10171,14 +10191,14 @@ var transactionsService = {
           freightBilledIncome: 0
         };
       }
-      const scopeParts = [];
+      const scopeParts = [ne2(transactions.type, MIGRATION_OPENING_TYPE)];
       if (filters?.company_ids && filters.company_ids.length > 0) {
         scopeParts.push(inArray8(transactions.company_id, filters.company_ids));
       }
       if (filters?.purchaser_id) {
         scopeParts.push(eq14(transactions.purchaser_id, filters.purchaser_id));
       }
-      const companyScope = scopeParts.length === 0 ? void 0 : scopeParts.length === 1 ? scopeParts[0] : and12(...scopeParts);
+      const companyScope = scopeParts.length === 1 ? scopeParts[0] : and12(...scopeParts);
       const [totalCountResult] = await db.select({ count: count12() }).from(transactions).where(companyScope);
       const [totalAmountResult] = await db.select({
         totalAmount: sql14`COALESCE(SUM(${transactions.total_amount}), 0)`,
@@ -11229,7 +11249,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
             outboundNote = `cleared ${split.amount.toFixed(2)} (Case 1: remittance to vendor = company+client; vendor share absorbed)`;
           }
         }
-        const desc16 = [
+        const desc17 = [
           title,
           outboundNote,
           `total ${split.amount.toFixed(2)}`,
@@ -11264,7 +11284,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           opening_balance: sourceId ? opening.toFixed(2) : void 0,
           closing_balance: sourceId ? closing.toFixed(2) : void 0,
           mode_of_payment: payload.mode_of_payment || "cash",
-          description: desc16,
+          description: desc17,
           stock_destination: "client",
           profit_loss: companyLoss !== 0 ? companyLoss.toFixed(2) : void 0,
           user_id: payload.user_id || void 0
@@ -13508,10 +13528,660 @@ router17.use(authenticateToken);
 router17.get("/company-party-balances", dashboardController.getCompanyPartyBalances);
 var dashboard_default = router17;
 
+// src/routes/admin-migration.ts
+import { Router as Router18 } from "express";
+
+// src/services/migrationBalancesService.ts
+init_schema();
+init_db();
+import { eq as eq19, and as and16, isNull as isNull3, sql as sql18 } from "drizzle-orm";
+function parseMoney3(value) {
+  if (value === null || value === void 0 || value === "") return 0;
+  const n = parseFloat(String(value));
+  return Number.isFinite(n) ? n : 0;
+}
+function money2(n) {
+  return (Math.round(n * 100) / 100).toFixed(2);
+}
+var migrationBalancesService = {
+  async listApDestinations(accountPayableId) {
+    const ap = await db.select({
+      id: accountPayables.id,
+      name: accountPayables.name,
+      balance: accountPayables.balance,
+      initial_balance: accountPayables.initial_balance
+    }).from(accountPayables).where(eq19(accountPayables.id, accountPayableId)).limit(1);
+    if (!ap[0]) throw new Error("Account Payable not found");
+    const rows = await db.select({
+      id: accountPayableDestinationBalances.id,
+      destination: accountPayableDestinationBalances.destination,
+      account_receivable_id: accountPayableDestinationBalances.account_receivable_id,
+      ar_name: accountReceivables.name,
+      initial_balance: accountPayableDestinationBalances.initial_balance,
+      balance: accountPayableDestinationBalances.balance
+    }).from(accountPayableDestinationBalances).leftJoin(
+      accountReceivables,
+      eq19(accountPayableDestinationBalances.account_receivable_id, accountReceivables.id)
+    ).where(eq19(accountPayableDestinationBalances.account_payable_id, accountPayableId));
+    const warehouse = rows.find((r) => r.destination === "warehouse") || null;
+    const sites = rows.filter((r) => r.destination === "site").sort((a, b) => String(a.ar_name || "").localeCompare(String(b.ar_name || "")));
+    return {
+      account_payable: ap[0],
+      warehouse: warehouse ? {
+        id: warehouse.id,
+        destination: "warehouse",
+        account_receivable_id: null,
+        name: "Warehouse",
+        initial_balance: warehouse.initial_balance,
+        balance: warehouse.balance
+      } : {
+        id: null,
+        destination: "warehouse",
+        account_receivable_id: null,
+        name: "Warehouse",
+        initial_balance: "0.00",
+        balance: "0.00"
+      },
+      sites: sites.map((s) => ({
+        id: s.id,
+        destination: "site",
+        account_receivable_id: s.account_receivable_id,
+        name: s.ar_name || "Unknown site",
+        initial_balance: s.initial_balance,
+        balance: s.balance
+      }))
+    };
+  },
+  async putApDestinations(accountPayableId, destinations) {
+    const ap = await db.select({ id: accountPayables.id }).from(accountPayables).where(eq19(accountPayables.id, accountPayableId)).limit(1);
+    if (!ap[0]) throw new Error("Account Payable not found");
+    const normalized = [];
+    let hasWarehouse = false;
+    for (const d of destinations) {
+      if (d.destination === "warehouse") {
+        hasWarehouse = true;
+        normalized.push({
+          destination: "warehouse",
+          account_receivable_id: null,
+          initial_balance: d.initial_balance,
+          balance: d.balance
+        });
+      } else {
+        const arId = String(d.account_receivable_id || "").trim();
+        if (!arId) throw new Error("account_receivable_id required for site destination");
+        normalized.push({
+          destination: "site",
+          account_receivable_id: arId,
+          initial_balance: d.initial_balance,
+          balance: d.balance
+        });
+      }
+    }
+    if (!hasWarehouse) {
+      normalized.unshift({
+        destination: "warehouse",
+        account_receivable_id: null,
+        initial_balance: 0,
+        balance: 0
+      });
+    }
+    await db.transaction(async (tx) => {
+      const keepSiteIds = new Set(
+        normalized.filter((d) => d.destination === "site").map((d) => String(d.account_receivable_id))
+      );
+      const existing = await tx.select().from(accountPayableDestinationBalances).where(eq19(accountPayableDestinationBalances.account_payable_id, accountPayableId));
+      for (const row of existing) {
+        if (row.destination === "site" && row.account_receivable_id) {
+          if (!keepSiteIds.has(row.account_receivable_id)) {
+            await tx.delete(accountPayableDestinationBalances).where(eq19(accountPayableDestinationBalances.id, row.id));
+          }
+        }
+      }
+      for (const d of normalized) {
+        const ib = money2(parseMoney3(d.initial_balance));
+        const bal = money2(parseMoney3(d.balance));
+        if (d.destination === "warehouse") {
+          const [wh] = await tx.select().from(accountPayableDestinationBalances).where(
+            and16(
+              eq19(accountPayableDestinationBalances.account_payable_id, accountPayableId),
+              eq19(accountPayableDestinationBalances.destination, "warehouse"),
+              isNull3(accountPayableDestinationBalances.account_receivable_id)
+            )
+          ).limit(1);
+          if (wh) {
+            await tx.update(accountPayableDestinationBalances).set({
+              initial_balance: ib,
+              balance: bal,
+              updated_at: sql18`now()`
+            }).where(eq19(accountPayableDestinationBalances.id, wh.id));
+          } else {
+            await tx.insert(accountPayableDestinationBalances).values({
+              account_payable_id: accountPayableId,
+              destination: "warehouse",
+              account_receivable_id: null,
+              initial_balance: ib,
+              balance: bal
+            });
+          }
+        } else {
+          const arId = String(d.account_receivable_id);
+          const [site] = await tx.select().from(accountPayableDestinationBalances).where(
+            and16(
+              eq19(accountPayableDestinationBalances.account_payable_id, accountPayableId),
+              eq19(accountPayableDestinationBalances.destination, "site"),
+              eq19(accountPayableDestinationBalances.account_receivable_id, arId)
+            )
+          ).limit(1);
+          if (site) {
+            await tx.update(accountPayableDestinationBalances).set({
+              initial_balance: ib,
+              balance: bal,
+              updated_at: sql18`now()`
+            }).where(eq19(accountPayableDestinationBalances.id, site.id));
+          } else {
+            await tx.insert(accountPayableDestinationBalances).values({
+              account_payable_id: accountPayableId,
+              destination: "site",
+              account_receivable_id: arId,
+              initial_balance: ib,
+              balance: bal
+            });
+          }
+        }
+      }
+      const sumRows = await tx.select({
+        bal: sql18`COALESCE(SUM(${accountPayableDestinationBalances.balance}), 0)`,
+        ib: sql18`COALESCE(SUM(${accountPayableDestinationBalances.initial_balance}), 0)`
+      }).from(accountPayableDestinationBalances).where(eq19(accountPayableDestinationBalances.account_payable_id, accountPayableId));
+      await tx.update(accountPayables).set({
+        balance: money2(parseMoney3(sumRows[0]?.bal)),
+        initial_balance: money2(parseMoney3(sumRows[0]?.ib)),
+        updated_at: sql18`now()`
+      }).where(eq19(accountPayables.id, accountPayableId));
+    });
+    return this.listApDestinations(accountPayableId);
+  },
+  async listArCompanyBalancesForMigration(accountReceivableId) {
+    const ar = await db.select({
+      id: accountReceivables.id,
+      name: accountReceivables.name,
+      balance: accountReceivables.balance,
+      initial_balance: accountReceivables.initial_balance
+    }).from(accountReceivables).where(eq19(accountReceivables.id, accountReceivableId)).limit(1);
+    if (!ar[0]) throw new Error("Account Receivable not found");
+    const rows = await listArCompanyBalances(accountReceivableId);
+    return {
+      account_receivable: ar[0],
+      companies: rows
+    };
+  },
+  async putArCompanyBalances(accountReceivableId, companyBalances) {
+    const ar = await db.select({ id: accountReceivables.id }).from(accountReceivables).where(eq19(accountReceivables.id, accountReceivableId)).limit(1);
+    if (!ar[0]) throw new Error("Account Receivable not found");
+    const keep = new Set(
+      companyBalances.map((c) => String(c.company_id).trim()).filter(Boolean)
+    );
+    if (keep.size !== companyBalances.length) {
+      throw new Error("Each row needs a company_id");
+    }
+    await db.transaction(async (tx) => {
+      const existing = await tx.select().from(accountReceivableCompanyBalances).where(
+        eq19(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId)
+      );
+      for (const row of existing) {
+        if (!keep.has(row.company_id)) {
+          await tx.delete(accountReceivableCompanyBalances).where(eq19(accountReceivableCompanyBalances.id, row.id));
+        }
+      }
+      for (const c of companyBalances) {
+        const companyId = String(c.company_id).trim();
+        const ib = money2(parseMoney3(c.initial_balance));
+        const bal = money2(parseMoney3(c.balance));
+        const [found] = await tx.select().from(accountReceivableCompanyBalances).where(
+          and16(
+            eq19(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId),
+            eq19(accountReceivableCompanyBalances.company_id, companyId)
+          )
+        ).limit(1);
+        if (found) {
+          await tx.update(accountReceivableCompanyBalances).set({
+            initial_balance: ib,
+            balance: bal,
+            updated_at: sql18`now()`
+          }).where(eq19(accountReceivableCompanyBalances.id, found.id));
+        } else {
+          await tx.insert(accountReceivableCompanyBalances).values({
+            account_receivable_id: accountReceivableId,
+            company_id: companyId,
+            initial_balance: ib,
+            balance: bal
+          });
+        }
+      }
+      const sumRows = await tx.select({
+        bal: sql18`COALESCE(SUM(${accountReceivableCompanyBalances.balance}), 0)`,
+        ib: sql18`COALESCE(SUM(${accountReceivableCompanyBalances.initial_balance}), 0)`
+      }).from(accountReceivableCompanyBalances).where(
+        eq19(accountReceivableCompanyBalances.account_receivable_id, accountReceivableId)
+      );
+      await tx.update(accountReceivables).set({
+        balance: money2(parseMoney3(sumRows[0]?.bal)),
+        initial_balance: money2(parseMoney3(sumRows[0]?.ib)),
+        updated_at: sql18`now()`
+      }).where(eq19(accountReceivables.id, accountReceivableId));
+    });
+    return this.listArCompanyBalancesForMigration(accountReceivableId);
+  }
+};
+
+// src/services/migrationCutoverService.ts
+init_schema();
+init_db();
+import { eq as eq20, desc as desc16, sql as sql19, asc as asc4 } from "drizzle-orm";
+init_batchInventoryService();
+function parseMoney4(value) {
+  if (value === null || value === void 0 || value === "") return 0;
+  const n = parseFloat(String(value));
+  return Number.isFinite(n) ? n : 0;
+}
+function money3(n) {
+  return (Math.round(n * 100) / 100).toFixed(2);
+}
+var migrationCutoverService = {
+  // —— Cash / bank ——
+  async listAccounts() {
+    return db.select({
+      id: accounts.id,
+      name: accounts.name,
+      account_number: accounts.account_number,
+      account_type: accounts.account_type,
+      balance: accounts.balance,
+      status: accounts.status
+    }).from(accounts).orderBy(asc4(accounts.name));
+  },
+  async putAccounts(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new Error("accounts array required");
+    }
+    await db.transaction(async (tx) => {
+      for (const row of rows) {
+        const id = String(row.id || "").trim();
+        if (!id) throw new Error("Each account needs id");
+        const bal = parseMoney4(row.balance);
+        const [updated] = await tx.update(accounts).set({
+          balance: bal,
+          updated_at: sql19`now()`
+        }).where(eq20(accounts.id, id)).returning({ id: accounts.id });
+        if (!updated) throw new Error(`Account not found: ${id}`);
+      }
+    });
+    return this.listAccounts();
+  },
+  // —— Stock batches ——
+  async listProductBatches(productId) {
+    const [product] = await db.select({
+      id: productsInventory.id,
+      name: productsInventory.name,
+      company_id: productsInventory.company_id,
+      company_name: companies.company_name,
+      unit: productsInventory.unit
+    }).from(productsInventory).leftJoin(companies, eq20(productsInventory.company_id, companies.id)).where(eq20(productsInventory.id, productId)).limit(1);
+    if (!product) throw new Error("Product not found");
+    const batches = await db.select({
+      id: batchInventory.id,
+      batch_number: batchInventory.batch_number,
+      original_quantity: batchInventory.original_quantity,
+      available_quantity: batchInventory.available_quantity,
+      purchase_price_per_unit: batchInventory.purchase_price_per_unit,
+      status: batchInventory.status,
+      location: batchInventory.location,
+      purchase_date: batchInventory.purchase_date
+    }).from(batchInventory).where(eq20(batchInventory.product_id, productId)).orderBy(desc16(batchInventory.created_at));
+    return { product, batches };
+  },
+  async putBatches(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new Error("batches array required");
+    }
+    let lastProductId = "";
+    await db.transaction(async (tx) => {
+      for (const row of rows) {
+        const productId = String(row.product_id || "").trim();
+        if (!productId) throw new Error("product_id required");
+        lastProductId = productId;
+        const qtyNum = parseMoney4(row.available_quantity);
+        const qty = money3(qtyNum);
+        const hasUnitPrice = row.purchase_price_per_unit !== void 0 && row.purchase_price_per_unit !== null && row.purchase_price_per_unit !== "";
+        const unitPriceNum = hasUnitPrice ? parseMoney4(row.purchase_price_per_unit) : null;
+        const unitPrice = unitPriceNum !== null ? money3(unitPriceNum) : null;
+        const batchId = row.id ? String(row.id).trim() : "";
+        if (batchId) {
+          const [existing] = await tx.select().from(batchInventory).where(eq20(batchInventory.id, batchId)).limit(1);
+          if (!existing) throw new Error(`Batch not found: ${batchId}`);
+          const orig = Math.max(
+            parseMoney4(existing.original_quantity),
+            qtyNum
+          );
+          const priceToUse = unitPrice !== null ? unitPrice : money3(parseMoney4(existing.purchase_price_per_unit));
+          const total = money3(parseMoney4(priceToUse) * qtyNum);
+          await tx.update(batchInventory).set({
+            available_quantity: qty,
+            original_quantity: money3(orig),
+            purchase_price_per_unit: priceToUse,
+            purchase_total_price: total,
+            status: qtyNum > 0 ? "active" : "exhausted",
+            updated_at: sql19`now()`
+          }).where(eq20(batchInventory.id, batchId));
+          continue;
+        }
+        const [product] = await tx.select({
+          id: productsInventory.id,
+          company_id: productsInventory.company_id,
+          unit: productsInventory.unit
+        }).from(productsInventory).where(eq20(productsInventory.id, productId)).limit(1);
+        if (!product) throw new Error(`Product not found: ${productId}`);
+        const createPrice = unitPrice !== null ? unitPrice : "0.00";
+        const createTotal = money3(parseMoney4(createPrice) * qtyNum);
+        const [txn] = await tx.insert(transactions).values({
+          // Dedicated stub type — excluded from purchase / daily-book lists
+          type: "migration_opening",
+          total_amount: "0.00",
+          paid_amount: "0.00",
+          remaining_payment: "0.00",
+          description: "Migration opening stock",
+          date: /* @__PURE__ */ new Date(),
+          freight_amount: "0.00",
+          freight_paid: true,
+          freight_remaining: "0.00",
+          stock_destination: "warehouse",
+          company_id: product.company_id || null
+        }).returning();
+        await tx.insert(batchInventory).values({
+          product_id: productId,
+          batch_number: `MIG-OPEN-${Date.now()}`,
+          original_quantity: qty,
+          available_quantity: qty,
+          purchase_price_per_unit: createPrice,
+          purchase_total_price: createTotal,
+          discount_per_unit: "0.00",
+          freight_per_unit: "0.00",
+          freight_amount: "0.00",
+          transaction_id: txn.id,
+          purchase_date: /* @__PURE__ */ new Date(),
+          status: qtyNum > 0 ? "active" : "exhausted",
+          location: "warehouse",
+          unit: product.unit || null
+        });
+      }
+      const productIds = [...new Set(rows.map((r) => String(r.product_id || "").trim()).filter(Boolean))];
+      for (const pid of productIds) {
+        await batchInventoryService.updateProductQuantityFromBatches(pid, tx);
+      }
+    });
+    if (!lastProductId) return { product: null, batches: [] };
+    return this.listProductBatches(lastProductId);
+  },
+  // —— Companies assign ——
+  async listCompaniesForAssign() {
+    const accountantUsers = await db.select({ id: users.id, name: users.name, email: users.email }).from(users).where(eq20(users.role, "accountant")).orderBy(asc4(users.name));
+    const purchaserRows = await db.select({ id: purchasers.id, name: purchasers.name }).from(purchasers).orderBy(asc4(purchasers.name));
+    const companyRows = await db.select({
+      id: companies.id,
+      company_name: companies.company_name,
+      accountant_id: companies.accountant_id,
+      purchaser_id: companies.purchaser_id
+    }).from(companies).orderBy(asc4(companies.company_name));
+    const acctMap = new Map(accountantUsers.map((u) => [u.id, u]));
+    const purchMap = new Map(purchaserRows.map((p) => [p.id, p]));
+    return {
+      companies: companyRows.map((c) => ({
+        ...c,
+        accountant_name: c.accountant_id ? acctMap.get(c.accountant_id)?.name || null : null,
+        accountant_email: c.accountant_id ? acctMap.get(c.accountant_id)?.email || null : null,
+        purchaser_name: c.purchaser_id ? purchMap.get(c.purchaser_id)?.name || null : null
+      })),
+      accountants: accountantUsers,
+      purchasers: purchaserRows
+    };
+  },
+  async putCompanyAssign(companyId, payload) {
+    const data = {};
+    if ("accountant_id" in payload) {
+      data.accountant_id = payload.accountant_id ? String(payload.accountant_id).trim() || null : null;
+    }
+    if ("purchaser_id" in payload) {
+      data.purchaser_id = payload.purchaser_id ? String(payload.purchaser_id).trim() || null : null;
+    }
+    const result = await companiesService.updateCompany(companyId, data);
+    if (!result) throw new Error("Company not found");
+    return this.listCompaniesForAssign();
+  },
+  // —— Product company ——
+  async listProductsForCompany() {
+    return db.select({
+      id: productsInventory.id,
+      name: productsInventory.name,
+      brand: productsInventory.brand,
+      unit: productsInventory.unit,
+      company_id: productsInventory.company_id,
+      company_name: companies.company_name
+    }).from(productsInventory).leftJoin(companies, eq20(productsInventory.company_id, companies.id)).orderBy(asc4(productsInventory.name));
+  },
+  async putProductCompanies(rows) {
+    if (!Array.isArray(rows) || rows.length === 0) {
+      throw new Error("products array required");
+    }
+    await db.transaction(async (tx) => {
+      for (const row of rows) {
+        const id = String(row.id || "").trim();
+        if (!id) throw new Error("Each product needs id");
+        const companyId = row.company_id ? String(row.company_id).trim() || null : null;
+        let companyName = null;
+        if (companyId) {
+          const [co] = await tx.select({ company_name: companies.company_name }).from(companies).where(eq20(companies.id, companyId)).limit(1);
+          if (!co) throw new Error(`Company not found: ${companyId}`);
+          companyName = co.company_name;
+        }
+        const [updated] = await tx.update(productsInventory).set({
+          company_id: companyId,
+          company_name: companyName,
+          updated_at: sql19`now()`
+        }).where(eq20(productsInventory.id, id)).returning({ id: productsInventory.id });
+        if (!updated) throw new Error(`Product not found: ${id}`);
+      }
+    });
+    return this.listProductsForCompany();
+  }
+};
+
+// src/controllers/migrationBalancesController.ts
+function errStatus(msg, fallback = 500) {
+  if (msg.includes("not found") || msg.includes("Not found")) return 404;
+  if (msg.includes("required") || msg.includes("Each") || msg.includes("array") || msg.includes("Invalid")) {
+    return 400;
+  }
+  return fallback;
+}
+var migrationBalancesController = {
+  async getApDestinations(req, res) {
+    try {
+      const { id } = req.params;
+      const data = await migrationBalancesService.listApDestinations(id);
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg)).json({ success: false, message: msg });
+    }
+  },
+  async putApDestinations(req, res) {
+    try {
+      const { id } = req.params;
+      const destinations = req.body?.destinations;
+      if (!Array.isArray(destinations)) {
+        return res.status(400).json({
+          success: false,
+          message: "Body must include destinations: []"
+        });
+      }
+      const data = await migrationBalancesService.putApDestinations(id, destinations);
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg, 400)).json({ success: false, message: msg });
+    }
+  },
+  async getArCompanyBalances(req, res) {
+    try {
+      const { id } = req.params;
+      const data = await migrationBalancesService.listArCompanyBalancesForMigration(id);
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg)).json({ success: false, message: msg });
+    }
+  },
+  async putArCompanyBalances(req, res) {
+    try {
+      const { id } = req.params;
+      const company_balances = req.body?.company_balances;
+      if (!Array.isArray(company_balances)) {
+        return res.status(400).json({
+          success: false,
+          message: "Body must include company_balances: []"
+        });
+      }
+      const data = await migrationBalancesService.putArCompanyBalances(
+        id,
+        company_balances
+      );
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg, 400)).json({ success: false, message: msg });
+    }
+  },
+  // —— phase 1b ——
+  async getAccounts(_req, res) {
+    try {
+      const data = await migrationCutoverService.listAccounts();
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(500).json({ success: false, message: msg });
+    }
+  },
+  async putAccounts(req, res) {
+    try {
+      const accounts2 = req.body?.accounts;
+      if (!Array.isArray(accounts2)) {
+        return res.status(400).json({
+          success: false,
+          message: "Body must include accounts: []"
+        });
+      }
+      const data = await migrationCutoverService.putAccounts(accounts2);
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg, 400)).json({ success: false, message: msg });
+    }
+  },
+  async getProductBatches(req, res) {
+    try {
+      const data = await migrationCutoverService.listProductBatches(req.params.id);
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg)).json({ success: false, message: msg });
+    }
+  },
+  async putBatches(req, res) {
+    try {
+      const batches = req.body?.batches;
+      if (!Array.isArray(batches)) {
+        return res.status(400).json({
+          success: false,
+          message: "Body must include batches: []"
+        });
+      }
+      const data = await migrationCutoverService.putBatches(batches);
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg, 400)).json({ success: false, message: msg });
+    }
+  },
+  async getCompaniesAssign(_req, res) {
+    try {
+      const data = await migrationCutoverService.listCompaniesForAssign();
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(500).json({ success: false, message: msg });
+    }
+  },
+  async putCompanyAssign(req, res) {
+    try {
+      const data = await migrationCutoverService.putCompanyAssign(req.params.id, {
+        accountant_id: req.body?.accountant_id,
+        purchaser_id: req.body?.purchaser_id
+      });
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg, 400)).json({ success: false, message: msg });
+    }
+  },
+  async getProductsCompany(_req, res) {
+    try {
+      const data = await migrationCutoverService.listProductsForCompany();
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(500).json({ success: false, message: msg });
+    }
+  },
+  async putProductsCompany(req, res) {
+    try {
+      const products = req.body?.products;
+      if (!Array.isArray(products)) {
+        return res.status(400).json({
+          success: false,
+          message: "Body must include products: []"
+        });
+      }
+      const data = await migrationCutoverService.putProductCompanies(products);
+      res.json({ success: true, data });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "Unknown error";
+      res.status(errStatus(msg, 400)).json({ success: false, message: msg });
+    }
+  }
+};
+
+// src/routes/admin-migration.ts
+var router18 = Router18();
+router18.use(authenticateToken);
+router18.use(requireAdmin);
+router18.get("/ap/:id/destinations", migrationBalancesController.getApDestinations);
+router18.put("/ap/:id/destinations", migrationBalancesController.putApDestinations);
+router18.get("/ar/:id/company-balances", migrationBalancesController.getArCompanyBalances);
+router18.put("/ar/:id/company-balances", migrationBalancesController.putArCompanyBalances);
+router18.get("/accounts", migrationBalancesController.getAccounts);
+router18.put("/accounts", migrationBalancesController.putAccounts);
+router18.get("/products/:id/batches", migrationBalancesController.getProductBatches);
+router18.put("/batches", migrationBalancesController.putBatches);
+router18.get("/companies-assign", migrationBalancesController.getCompaniesAssign);
+router18.put("/companies/:id", migrationBalancesController.putCompanyAssign);
+router18.get("/products-company", migrationBalancesController.getProductsCompany);
+router18.put("/products-company", migrationBalancesController.putProductsCompany);
+var admin_migration_default = router18;
+
 // src/routes.ts
 function registerRoutes(app2) {
   app2.use("/api/auth", auth_default);
   app2.use("/api/users", users_default);
+  app2.use("/api/admin/migration", admin_migration_default);
   app2.use("/api/accounts", accounts_default);
   app2.use("/api/products", products_default);
   app2.use("/api/account-payables", account_payables_default);
