@@ -1,46 +1,35 @@
 # Deploying to Vercel
 
-The API is built as a **single serverless function** by bundling the app into `api/index.js`.
+Vercel detects Express from `src/index.ts` (`export default app`). No `api/` serverless wrapper is needed.
 
-## Before deployment (choose one)
+## Project settings
 
-### Option A – Build and commit the bundle (recommended)
-```bash
-npm run build
-git add -f api/index.js
-git commit -m "Build API bundle for Vercel"
-git push
-```
-(`-f` is needed because `api/index.js` is in `.gitignore`.) Vercel will use the committed `api/index.js`; no change in project settings is needed.
-
-### Option B – Let Vercel run the build
-1. In Vercel: **Project → Settings → General → Build & Development Settings**.
-2. Set **Build Command** to: `npm run build`.
-3. Save and redeploy.
+- Framework: **Express** (see `vercel.json`)
+- Root: this repo
+- Node: **26.x** (`package.json` → `engines.node`)
+- Build command: `npm run build` (typecheck only) or leave default
 
 ## Environment variables
 
-In **Project → Settings → Environment Variables**, add at least:
+In **Project → Settings → Environment Variables**, add:
 
-- **`DATABASE_URL`** – PostgreSQL connection string (e.g. from Neon, Supabase, or Railway).
-
-Optional:
-
-- **`FRONTEND_URL`** – Allowed CORS origin(s), comma-separated.
+- **`DATABASE_URL`** – Supabase transaction pooler (`:6543`, `pgbouncer=true`)
+- **`FRONTEND_URL`** – CORS origins, comma-separated  
   Example: `https://site-track-acc.vercel.app,http://localhost:3000`
-  Backend URL: `https://api-site-track.vercel.app`
+- **`JWT_SECRET`**, **`JWT_REFRESH_SECRET`**, **`SESSION_SECRET`**
+- **`TZ`** – e.g. `Asia/Karachi`
 
-## Local production build
+Backend URL: `https://api-site-track.vercel.app`
 
-To build and run the API locally (not the serverless bundle):
+## Local
+
+```bash
+npm run dev
+```
+
+Or production-style local bundle:
 
 ```bash
 npm run build:local
 npm run start
-```
-
-Development (no build):
-
-```bash
-npm run dev
 ```
