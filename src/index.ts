@@ -17,7 +17,7 @@ import { convertTimestampsToPKT } from "./utils/timezone";
 const app = express();
 
 // CORS — set FRONTEND_URL to comma-separated origins (no trailing slash).
-// Example: https://procure-accounting.vercel.app,https://site-track-acc.vercel.app,http://localhost:3000
+// FE: https://site-track-acc.vercel.app  |  BE: https://api-site-track.vercel.app
 const normalizeOrigin = (value: string) => value.trim().replace(/\/+$/, "");
 const defaultDevOrigins = ["http://localhost:3000", "http://localhost:5173"];
 const corsOrigins = process.env.FRONTEND_URL
@@ -26,7 +26,6 @@ const corsOrigins = process.env.FRONTEND_URL
       .filter(Boolean)
   : defaultDevOrigins;
 const isAllowedVercelPreview = (origin: string) =>
-  /^https:\/\/procure-accounting[a-z0-9-]*\.vercel\.app$/i.test(origin) ||
   /^https:\/\/site-track-acc[a-z0-9-]*\.vercel\.app$/i.test(origin);
 const corsOptions = {
   origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
