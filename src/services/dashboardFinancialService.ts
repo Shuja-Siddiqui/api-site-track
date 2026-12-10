@@ -93,7 +93,7 @@ export async function getCompanyPartyBalances(companyIds?: string[] | null): Pro
     .where(
       and(
         inArray(transactions.company_id, ids),
-        inArray(transactions.type, AP_OPEN_TYPES as unknown as string[]),
+        inArray(transactions.type, [...AP_OPEN_TYPES]),
         sql`${transactions.account_payable_id} IS NOT NULL`,
         gt(sql`CAST(${transactions.remaining_payment} AS NUMERIC)`, 0)
       )
@@ -136,7 +136,7 @@ export async function getCompanyPartyBalances(companyIds?: string[] | null): Pro
     .where(
       and(
         inArray(transactions.company_id, ids),
-        inArray(transactions.type, AP_OPEN_TYPES as unknown as string[]),
+        inArray(transactions.type, [...AP_OPEN_TYPES]),
         sql`${transactions.account_payable_id} IS NOT NULL`,
         gt(sql`CAST(${transactions.remaining_payment} AS NUMERIC)`, 0)
       )

@@ -506,14 +506,14 @@ export const stageService = {
         });
       }
       const stageId = Number(req.params?.id);
-      const productIds = Array.isArray(req.body?.productIds)
+      const productIds: string[] = Array.isArray(req.body?.productIds)
         ? req.body.productIds
             .map((id: unknown) => coerceInventoryProductId(id))
             .filter((id: string | null): id is string => Boolean(id))
         : [];
-      const quantities =
+      const quantities: Record<string, unknown> =
         req.body?.quantities && typeof req.body.quantities === "object"
-          ? req.body.quantities
+          ? (req.body.quantities as Record<string, unknown>)
           : {};
       if (!stageId || productIds.length === 0) {
         return sendSiteOpsResponse(req, res, {
@@ -535,7 +535,9 @@ export const stageService = {
         .from(productsInventory)
         .where(inArray(productsInventory.id, uniqueProductIds));
       const existingProductIds = new Set(existingProducts.map((p) => p.id));
-      const validProductIds = uniqueProductIds.filter((id) => existingProductIds.has(id));
+      const validProductIds = uniqueProductIds.filter((id) =>
+        existingProductIds.has(id),
+      );
       if (!validProductIds.length) {
         return sendSiteOpsResponse(req, res, {
           status: 400,

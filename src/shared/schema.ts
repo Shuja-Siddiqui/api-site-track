@@ -523,7 +523,7 @@ export const purchaserAccountPayableJunction = pgTable("purchaser_account_payabl
 export const transactions = pgTable("transactions", {
   id: varchar("id").primaryKey().default(sql`gen_random_uuid()`),
   /** Human-readable UID: txn-26oct2026-000000 (date rolls daily; seq per day). Filled by DB trigger. */
-  txn_uid: varchar("txn_uid", { length: 32 }).notNull(),
+  txn_uid: varchar("txn_uid", { length: 32 }).notNull().default(""),
   type: transactionTypeEnum("type").notNull(),
   source_account_id: varchar("source_account_id").references(() => accounts.id),
   destination_account_id: varchar("destination_account_id").references(() => accounts.id),

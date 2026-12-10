@@ -325,7 +325,7 @@ export const sitesService = {
             role: mappedRole,
             productIds: scope.productIds,
             productNames: scope.productIds
-              .map((id) => productNameById.get(id))
+              .map((id: string) => productNameById.get(id))
               .filter(Boolean),
             assignedSiteCount,
             alreadyAssigned: assignedSiteCount > 0,

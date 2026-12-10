@@ -1367,7 +1367,9 @@ export const requestsService = {
           status: 200,
           data: rows.map((request) => {
             const raw = String(request?.status || "IN_PROGRESS").toLowerCase();
-            const product = productMap.get(request.productId) || null;
+            const product = request.productId
+              ? productMap.get(request.productId) || null
+              : null;
             return {
               id: request.id,
               siteRequestId: request.siteRequestId,

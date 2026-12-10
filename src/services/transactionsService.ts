@@ -5687,7 +5687,7 @@ export const transactionsService = {
           }
           await tx
             .update(accounts)
-            .set({ balance: closing.toFixed(2), updated_at: sql`now()` })
+            .set({ balance: Number(closing.toFixed(2)), updated_at: sql`now()` })
             .where(eq(accounts.id, sourceId));
         }
 
