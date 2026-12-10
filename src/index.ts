@@ -16,24 +16,36 @@ import { convertTimestampsToPKT } from "./utils/timezone";
 
 const app = express();
 
-// CORS configuration - allow frontend to communicate
-// In production: set FRONTEND_URL to your frontend origin (e.g. https://your-app.vercel.app)
-// Multiple origins: use comma-separated list (e.g. https://app.vercel.app,https://staging.vercel.app)
+// CORS — set FRONTEND_URL to comma-separated origins (no trailing slash).
+// Example: https://procure-accounting.vercel.app,https://site-track-acc.vercel.app,http://localhost:3000
+const normalizeOrigin = (value: string) => value.trim().replace(/\/+$/, "");
+const defaultDevOrigins = ["http://localhost:3000", "http://localhost:5173"];
 const corsOrigins = process.env.FRONTEND_URL
-  ? process.env.FRONTEND_URL.split(',').map((o) => o.trim()).filter(Boolean)
-  : ['http://localhost:3000', 'http://localhost:5173'];
+  ? process.env.FRONTEND_URL.split(",")
+      .map(normalizeOrigin)
+      .filter(Boolean)
+  : defaultDevOrigins;
+const isAllowedVercelPreview = (origin: string) =>
+  /^https:\/\/procure-accounting[a-z0-9-]*\.vercel\.app$/i.test(origin) ||
+  /^https:\/\/site-track-acc[a-z0-9-]*\.vercel\.app$/i.test(origin);
 const corsOptions = {
   origin: (origin: string | undefined, cb: (err: Error | null, allow?: boolean) => void) => {
-    // Allow requests with no origin (e.g. Postman, server-to-server)
+    // Allow requests with no origin (Postman, server-to-server, same-origin)
     if (!origin) return cb(null, true);
-    if (corsOrigins.includes(origin)) return cb(null, true);
-    // In production, reject unknown origins; in dev allow same-origin
-    const allowAny = !process.env.FRONTEND_URL && process.env.NODE_ENV !== 'production';
+    const normalized = normalizeOrigin(origin);
+    if (corsOrigins.includes(normalized)) return cb(null, true);
+    // Vercel preview / project deployments for known FE apps
+    if (isAllowedVercelPreview(normalized)) {
+      return cb(null, true);
+    }
+    // Without FRONTEND_URL, allow any origin only outside production
+    const allowAny =
+      !process.env.FRONTEND_URL && process.env.NODE_ENV !== "production";
     cb(null, allowAny);
   },
   credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
   optionsSuccessStatus: 200,
 };
 app.use(cors(corsOptions));

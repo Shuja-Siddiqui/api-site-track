@@ -1,3 +1,4 @@
+/** Procure finance roles only — construction ST roles do not get finance ACL. */
 export type UserRole = 'admin' | 'accountant' | 'purchaser' | 'seller';
 
 export type ApiResource =

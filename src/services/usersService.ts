@@ -1,4 +1,4 @@
-import { users, type User, type InsertUser } from '../shared/schema';
+import { users, type User, type InsertUser, type UserRoleValue } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
 import { eq, desc, sql, count, and, or, like } from 'drizzle-orm';
 import { hashPassword } from '../utils/password';
@@ -31,7 +31,7 @@ export const usersService = {
       }
 
       if (filters?.role) {
-        query = query.where(eq(users.role, filters.role as 'admin' | 'seller' | 'purchaser' | 'accountant'));
+        query = query.where(eq(users.role, filters.role as UserRoleValue));
       }
 
       // Apply pagination
@@ -111,14 +111,21 @@ export const usersService = {
         userData.purchaser_id && String(userData.purchaser_id).trim() !== ''
           ? String(userData.purchaser_id)
           : null;
+      const role = (userData.role || 'accountant') as UserRoleValue;
       const userToInsert = {
         name: userData.name,
         email: userData.email,
         phone: userData.phone || null,
         password: hashedPassword,
-        role: userData.role || 'accountant',
+        role,
         status: userData.status || 'active',
         purchaser_id: purchaserId,
+        cnic: userData.cnic != null ? String(userData.cnic) : '',
+        gender: userData.gender != null ? String(userData.gender) : '',
+        purchaser_all_products:
+          role === 'purchaser' ? Boolean(userData.purchaser_all_products) : false,
+        already_assigned: Boolean(userData.already_assigned),
+        is_edit: Boolean(userData.is_edit),
       };
 
       const [newUser] = await db
@@ -143,6 +150,33 @@ export const usersService = {
         ...dataWithoutPassword,
         updated_at: sql`now()`,
       };
+
+      if ('purchaser_id' in updateData) {
+        updateData.purchaser_id =
+          updateData.purchaser_id && String(updateData.purchaser_id).trim() !== ''
+            ? String(updateData.purchaser_id)
+            : null;
+      }
+      if ('cnic' in updateData && updateData.cnic != null) {
+        updateData.cnic = String(updateData.cnic);
+      }
+      if ('gender' in updateData && updateData.gender != null) {
+        updateData.gender = String(updateData.gender);
+      }
+      if ('role' in updateData || 'purchaser_all_products' in updateData) {
+        const nextRole = (updateData.role as string | undefined) || undefined;
+        if (nextRole && nextRole !== 'purchaser') {
+          updateData.purchaser_all_products = false;
+        } else if ('purchaser_all_products' in updateData) {
+          updateData.purchaser_all_products = Boolean(updateData.purchaser_all_products);
+        }
+      }
+      if ('already_assigned' in updateData) {
+        updateData.already_assigned = Boolean(updateData.already_assigned);
+      }
+      if ('is_edit' in updateData) {
+        updateData.is_edit = Boolean(updateData.is_edit);
+      }
 
       // If password is being updated, hash it
       if (password && password.trim() !== '') {

@@ -3,6 +3,22 @@ import { usersService } from '../services/usersService';
 import { insertUserSchema, type InsertUser } from '../shared/schema';
 import { z } from 'zod';
 
+/** Accept Site Tracking camelCase aliases on create/update payloads. */
+function normalizeUserPayload(body: Record<string, unknown>) {
+  const next = { ...body };
+  if (next.phone == null && next.number != null) next.phone = next.number;
+  if (next.purchaser_all_products == null && next.purchaserAllProducts != null) {
+    next.purchaser_all_products = next.purchaserAllProducts;
+  }
+  if (next.already_assigned == null && next.alreadyAssigned != null) {
+    next.already_assigned = next.alreadyAssigned;
+  }
+  if (next.is_edit == null && next.isEdit != null) {
+    next.is_edit = next.isEdit;
+  }
+  return next;
+}
+
 export const usersController = {
   // Get all users
   async getAllUsers(req: Request, res: Response) {
@@ -98,7 +114,9 @@ export const usersController = {
   async createUser(req: Request, res: Response) {
     console.log('Creating user:', req.body);
     try {
-      const validatedData = insertUserSchema.parse(req.body);
+      const validatedData = insertUserSchema.parse(
+        normalizeUserPayload((req.body || {}) as Record<string, unknown>)
+      );
       const user = await usersService.createUser(validatedData);
       
       res.status(201).json({
@@ -140,7 +158,9 @@ export const usersController = {
       const updateSchema = insertUserSchema.partial().extend({
         password: insertUserSchema.shape.password.optional().or(z.literal("")),
       });
-      const validatedData = updateSchema.parse(req.body);
+      const validatedData = updateSchema.parse(
+        normalizeUserPayload((req.body || {}) as Record<string, unknown>)
+      );
       
       // Remove password from data if it's empty string
       const updateData: Partial<InsertUser> = { ...validatedData };

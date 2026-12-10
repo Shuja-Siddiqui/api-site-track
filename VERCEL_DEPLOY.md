@@ -26,7 +26,9 @@ In **Project → Settings → Environment Variables**, add at least:
 
 Optional:
 
-- **`FRONTEND_URL`** – Allowed CORS origin (e.g. `https://your-app.vercel.app`).
+- **`FRONTEND_URL`** – Allowed CORS origin(s), comma-separated.
+  Example: `https://procure-accounting.vercel.app,https://site-track-acc.vercel.app,http://localhost:3000`
+  Backend URL: `https://api-procure-accounting.vercel.app`
 
 ## Local production build
 

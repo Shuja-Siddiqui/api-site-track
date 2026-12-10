@@ -1,4 +1,4 @@
-import { productsInventory, type Product, type InsertProduct } from '../shared/schema';
+import { productNominals, productsInventory, type Product, type InsertProduct } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
 import { eq, desc, sql, count, and, or, like, ilike, gt, inArray } from 'drizzle-orm';
 import { batchInventoryService } from './batchInventoryService';
@@ -54,8 +54,28 @@ export const productsService = {
       
       // Build base query (use $dynamic() for optional where/limit/offset)
       let query = db
-        .select()
+        .select({
+          id: productsInventory.id,
+          name: productsInventory.name,
+          brand: productsInventory.brand,
+          unit: productsInventory.unit,
+          quantity: productsInventory.quantity,
+          current_price: productsInventory.current_price,
+          product_category: productsInventory.product_category,
+          construction_category: productsInventory.construction_category,
+          company_id: productsInventory.company_id,
+          company_name: productsInventory.company_name,
+          nominal_id: productsInventory.nominal_id,
+          created_at: productsInventory.created_at,
+          updated_at: productsInventory.updated_at,
+          nominal_name: productNominals.name,
+          nominal_unit: productNominals.unit,
+        })
         .from(productsInventory)
+        .leftJoin(
+          productNominals,
+          eq(productsInventory.nominal_id, productNominals.id),
+        )
         .$dynamic();
       
       // Apply WHERE clause if there are conditions
@@ -142,17 +162,37 @@ export const productsService = {
   },
 
   // Get product by ID
-  async getProductById(id: string): Promise<Product | null> {
+  async getProductById(id: string): Promise<(Product & { nominal_name?: string | null; nominal_unit?: string | null }) | null> {
     try {
       const [product] = await db.select().from(productsInventory).where(eq(productsInventory.id, id));
       
       if (product) {
         // Ensure quantity is synced with batches
         await batchInventoryService.updateProductQuantityFromBatches(id);
-        // Re-fetch to get updated quantity
+        // Re-fetch with generic parent name
         const [updatedProduct] = await db
-          .select()
+          .select({
+            id: productsInventory.id,
+            name: productsInventory.name,
+            brand: productsInventory.brand,
+            unit: productsInventory.unit,
+            quantity: productsInventory.quantity,
+            current_price: productsInventory.current_price,
+            product_category: productsInventory.product_category,
+            construction_category: productsInventory.construction_category,
+            company_id: productsInventory.company_id,
+            company_name: productsInventory.company_name,
+            nominal_id: productsInventory.nominal_id,
+            created_at: productsInventory.created_at,
+            updated_at: productsInventory.updated_at,
+            nominal_name: productNominals.name,
+            nominal_unit: productNominals.unit,
+          })
           .from(productsInventory)
+          .leftJoin(
+            productNominals,
+            eq(productsInventory.nominal_id, productNominals.id),
+          )
           .where(eq(productsInventory.id, id));
         return updatedProduct || null;
       }
@@ -167,7 +207,15 @@ export const productsService = {
   // Create new product
   async createProduct(productData: InsertProduct): Promise<Product> {
     try {
-      const processedProduct = await insertWithDefaults('products_inventory', productData);
+      const nominalId = Number(productData.nominal_id);
+      if (!Number.isFinite(nominalId) || nominalId <= 0) {
+        throw new Error("Generic material (parent) is required");
+      }
+      const payload = {
+        ...productData,
+        nominal_id: nominalId,
+      };
+      const processedProduct = await insertWithDefaults('products_inventory', payload);
       const [newProduct] = await db
         .insert(productsInventory)
         .values(processedProduct)
@@ -182,12 +230,20 @@ export const productsService = {
   // Update product
   async updateProduct(id: string, productData: Partial<InsertProduct>): Promise<Product | null> {
     try {
+      const patch: Record<string, unknown> = {
+        ...productData,
+        updated_at: sql`now()`,
+      };
+      if ("nominal_id" in productData) {
+        const nominalId = Number(productData.nominal_id);
+        if (!Number.isFinite(nominalId) || nominalId <= 0) {
+          throw new Error("Generic material (parent) is required");
+        }
+        patch.nominal_id = nominalId;
+      }
       const [updatedProduct] = await db
         .update(productsInventory)
-        .set({
-          ...productData,
-          updated_at: sql`now()`,
-        })
+        .set(patch as any)
         .where(eq(productsInventory.id, id))
         .returning();
       return updatedProduct || null;

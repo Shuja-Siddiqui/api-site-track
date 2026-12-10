@@ -96,18 +96,35 @@ export const validateTransaction = (req: Request, res: Response, next: NextFunct
 };
 
 // User validation middleware
+function normalizeUserPayload(body: Record<string, unknown>) {
+  const next = { ...body };
+  if (next.phone == null && next.number != null) next.phone = next.number;
+  if (next.purchaser_all_products == null && next.purchaserAllProducts != null) {
+    next.purchaser_all_products = next.purchaserAllProducts;
+  }
+  if (next.already_assigned == null && next.alreadyAssigned != null) {
+    next.already_assigned = next.alreadyAssigned;
+  }
+  if (next.is_edit == null && next.isEdit != null) {
+    next.is_edit = next.isEdit;
+  }
+  return next;
+}
+
 export const validateUser = (req: Request, res: Response, next: NextFunction) => {
   try {
+    const body = normalizeUserPayload((req.body || {}) as Record<string, unknown>);
+    req.body = body;
     // For POST requests, validate all required fields
     if (req.method === 'POST') {
-      insertUserSchema.parse(req.body);
+      insertUserSchema.parse(body);
     }
     // For PUT requests, validate partial data with password as optional
     else if (req.method === 'PUT') {
       const updateSchema = insertUserSchema.partial().extend({
         password: z.string().min(8, "Password must be at least 8 characters").optional().or(z.literal("")),
       });
-      updateSchema.parse(req.body);
+      updateSchema.parse(body);
     }
     
     next();
