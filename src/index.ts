@@ -163,9 +163,10 @@ app.use("/api", async (req, res, next) => {
 
 async function bootApi() {
   try {
+    // Use .js extensions so Node ESM resolves after Vercel compiles TS → JS.
     const [{ registerRoutes }, { convertTimestampsToPKT }] = await Promise.all([
-      import("./registerRoutes"),
-      import("./utils/timezone"),
+      import("./registerRoutes.js"),
+      import("./utils/timezone.js"),
     ]);
 
     app.use((req, res, next) => {
