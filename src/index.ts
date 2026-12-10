@@ -2,22 +2,27 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-// Load .env from project root (only when file exists; Vercel uses env vars from dashboard)
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const envPath = path.join(__dirname, '..', '.env');
-dotenv.config({ path: envPath });
+// Local .env only — Vercel injects env vars from the dashboard
+if (process.env.VERCEL !== '1') {
+  try {
+    const __filename = fileURLToPath(import.meta.url);
+    const __dirname = path.dirname(__filename);
+    dotenv.config({ path: path.join(__dirname, '..', '.env') });
+  } catch {
+    dotenv.config();
+  }
+}
 
 import express, { type Request, Response, NextFunction } from "express";
 import cors from "cors";
 import { createServer } from "http";
-import { registerRoutes } from "./routes";
+import { registerRoutes } from "./registerRoutes";
 import { convertTimestampsToPKT } from "./utils/timezone";
 
 const app = express();
 
 // CORS — set FRONTEND_URL to comma-separated origins (no trailing slash).
-// FE: https://site-track-acc.vercel.app  |  BE: https://api-site-track.vercel.app
+// FE: https://site-track-acc*.vercel.app  |  BE: https://api-site-track*.vercel.app
 const normalizeOrigin = (value: string) => value.trim().replace(/\/+$/, "");
 const defaultDevOrigins = ["http://localhost:3000", "http://localhost:5173"];
 const corsOrigins = process.env.FRONTEND_URL

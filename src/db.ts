@@ -1,14 +1,16 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import fs from 'fs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
-// Load .env from project root
-const envPath = path.join(__dirname, '..', '.env');
-dotenv.config({ path: envPath });
+if (process.env.VERCEL !== '1') {
+  try {
+    const __filename = fileURLToPath(import.meta.url);
+    const __dirname = path.dirname(__filename);
+    dotenv.config({ path: path.join(__dirname, '..', '.env') });
+  } catch {
+    dotenv.config();
+  }
+}
 import { Pool } from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import * as schema from "./shared/schema";
@@ -30,19 +32,19 @@ const getDatabaseUrl = (): string => {
 };
 
 const DATABASE_URL = getDatabaseUrl();
+const isVercel = process.env.VERCEL === '1';
 
 // Configure pool with SSL options to handle certificate issues.
-// Longer idle timeout + TCP keepAlive avoids multi-second cold reconnects to Supabase
-// (first query after idle was ~3–4s; warm queries ~200ms).
+// On Vercel use a tiny pool (serverless); locally keep a warmer pool.
 export const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: {
     rejectUnauthorized: false, // This allows self-signed or expired certificates
   },
-  max: 10,
-  idleTimeoutMillis: 300_000,
+  max: isVercel ? 1 : 10,
+  idleTimeoutMillis: isVercel ? 5_000 : 300_000,
   connectionTimeoutMillis: 10_000,
-  keepAlive: true,
+  keepAlive: !isVercel,
   keepAliveInitialDelayMillis: 10_000,
 });
 // Idle clients dropped by Supabase/network must not kill the process.
