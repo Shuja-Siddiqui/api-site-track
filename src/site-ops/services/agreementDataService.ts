@@ -2,21 +2,24 @@ import fs from "fs";
 import path from "path";
 import { and, desc, eq } from "drizzle-orm";
 import type { Request, Response } from "express";
-import { fileURLToPath } from "url";
 import { db } from "../../db";
 import { agreementData } from "../../shared/site-ops-schema";
 import { hasAnySiteOpsRole, isSiteOpsAdmin } from "../middleware";
 import { sendSiteOpsResponse } from "../response";
 import { siteExists } from "../utils";
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const API_ROOT = path.resolve(__dirname, "../../..");
 const UPLOADS_DIR = "uploads";
-const UPLOADS_ROOT = path.join(API_ROOT, UPLOADS_DIR, "agreements");
 const MAX_AGREEMENT_FILE_BYTES = 20 * 1024 * 1024;
 
-fs.mkdirSync(UPLOADS_ROOT, { recursive: true });
+/** Local disk under project; on Vercel use /tmp (only writable path). */
+const UPLOADS_ROOT =
+  process.env.VERCEL === "1"
+    ? path.join("/tmp", UPLOADS_DIR, "agreements")
+    : path.join(process.cwd(), UPLOADS_DIR, "agreements");
+
+const ensureUploadsRoot = () => {
+  fs.mkdirSync(UPLOADS_ROOT, { recursive: true });
+};
 
 const sanitizeFileName = (name: string) =>
   String(name || "file")

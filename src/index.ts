@@ -1,19 +1,14 @@
 import dotenv from "dotenv";
 import path from "path";
-import { fileURLToPath } from "url";
 import express, { type Request, Response, NextFunction } from "express";
 import cors from "cors";
 import { createServer } from "http";
+import { registerRoutes } from "./registerRoutes";
+import { convertTimestampsToPKT } from "./utils/timezone";
 
 // Local .env only — Vercel injects env vars from the dashboard
 if (process.env.VERCEL !== "1") {
-  try {
-    const __filename = fileURLToPath(import.meta.url);
-    const __dirname = path.dirname(__filename);
-    dotenv.config({ path: path.join(__dirname, "..", ".env") });
-  } catch {
-    dotenv.config();
-  }
+  dotenv.config({ path: path.join(process.cwd(), ".env") });
 }
 
 const app = express();
@@ -27,7 +22,6 @@ type BootState = {
 
 const bootState: BootState = { ready: false, error: null };
 
-// CORS — set FRONTEND_URL to comma-separated origins (no trailing slash).
 const normalizeOrigin = (value: string) => value.trim().replace(/\/+$/, "");
 const defaultDevOrigins = ["http://localhost:3000", "http://localhost:5173"];
 const corsOrigins = process.env.FRONTEND_URL
@@ -129,7 +123,6 @@ function healthHtml() {
 </html>`;
 }
 
-// Always-available health surfaces (do not depend on DB/routes boot)
 app.get("/health", (_req, res) => {
   const payload = healthPayload();
   res.status(payload.ok ? 200 : bootState.error ? 503 : 200).json(payload);
@@ -143,106 +136,71 @@ app.get("/", (req, res) => {
   return res.status(payload.ok ? 200 : bootState.error ? 503 : 200).json(payload);
 });
 
-// Hold /api until routes finish booting (or fail with a clear JSON error)
-app.use("/api", async (req, res, next) => {
-  try {
-    await bootPromise;
-  } catch {
-    /* bootState.error set below */
-  }
-  if (bootState.error) {
-    return res.status(503).json({
-      success: false,
-      message: "API failed to start",
-      error: bootState.error,
-      hint: "Check Vercel runtime logs and env vars (DATABASE_URL, JWT_SECRET, FRONTEND_URL).",
-    });
-  }
-  return next();
-});
+try {
+  app.use((req, res, next) => {
+    const start = Date.now();
+    const reqPath = req.path;
+    let capturedJsonResponse: Record<string, any> | undefined;
 
-async function bootApi() {
-  try {
-    // Use .js extensions so Node ESM resolves after Vercel compiles TS → JS.
-    const [{ registerRoutes }, { convertTimestampsToPKT }] = await Promise.all([
-      import("./registerRoutes.js"),
-      import("./utils/timezone.js"),
-    ]);
-
-    app.use((req, res, next) => {
-      const start = Date.now();
-      const reqPath = req.path;
-      let capturedJsonResponse: Record<string, any> | undefined;
-
-      const originalResJson = res.json;
-      res.json = function (bodyJson, ...args) {
-        capturedJsonResponse = bodyJson;
-        if (req.method === "GET" && bodyJson && typeof bodyJson === "object") {
-          try {
-            if (bodyJson.data) {
-              bodyJson = {
-                ...bodyJson,
-                data: convertTimestampsToPKT(bodyJson.data),
-              };
-            } else if (Array.isArray(bodyJson)) {
-              bodyJson = convertTimestampsToPKT(bodyJson);
-            } else {
-              bodyJson = convertTimestampsToPKT(bodyJson);
-            }
-          } catch (error) {
-            console.error("Error converting timestamps to PKT:", error);
+    const originalResJson = res.json;
+    res.json = function (bodyJson, ...args) {
+      capturedJsonResponse = bodyJson;
+      if (req.method === "GET" && bodyJson && typeof bodyJson === "object") {
+        try {
+          if (bodyJson.data) {
+            bodyJson = {
+              ...bodyJson,
+              data: convertTimestampsToPKT(bodyJson.data),
+            };
+          } else if (Array.isArray(bodyJson)) {
+            bodyJson = convertTimestampsToPKT(bodyJson);
+          } else {
+            bodyJson = convertTimestampsToPKT(bodyJson);
           }
+        } catch (error) {
+          console.error("Error converting timestamps to PKT:", error);
         }
-        return originalResJson.apply(res, [bodyJson, ...args]);
-      };
+      }
+      return originalResJson.apply(res, [bodyJson, ...args]);
+    };
 
-      res.on("finish", () => {
-        const duration = Date.now() - start;
-        if (reqPath.startsWith("/api")) {
-          let logLine = `${req.method} ${reqPath} ${res.statusCode} in ${duration}ms`;
-          if (capturedJsonResponse) {
-            logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-          }
-          if (logLine.length > 80) logLine = logLine.slice(0, 79) + "…";
-          console.log(logLine);
+    res.on("finish", () => {
+      const duration = Date.now() - start;
+      if (reqPath.startsWith("/api")) {
+        let logLine = `${req.method} ${reqPath} ${res.statusCode} in ${duration}ms`;
+        if (capturedJsonResponse) {
+          logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
         }
-      });
-
-      next();
+        if (logLine.length > 80) logLine = logLine.slice(0, 79) + "…";
+        console.log(logLine);
+      }
     });
 
-    registerRoutes(app);
+    next();
+  });
 
-    app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-      const status = err.status || err.statusCode || 500;
-      const message = err.message || "Internal Server Error";
-      res.status(status).json({ message });
-    });
+  registerRoutes(app);
 
-    bootState.ready = true;
-    bootState.error = null;
-    console.log("[boot] API routes registered");
-  } catch (error) {
-    bootState.ready = false;
-    bootState.error =
-      error instanceof Error ? error.message : String(error || "unknown boot error");
-    console.error("[boot] API failed to start:", bootState.error);
-    throw error;
-  }
+  app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+    const status = err.status || err.statusCode || 500;
+    const message = err.message || "Internal Server Error";
+    res.status(status).json({ message });
+  });
+
+  bootState.ready = true;
+  bootState.error = null;
+} catch (error) {
+  bootState.ready = false;
+  bootState.error =
+    error instanceof Error ? error.message : String(error || "unknown boot error");
+  console.error("[boot] API failed to start:", bootState.error);
 }
 
-const bootPromise = bootApi().catch((error) => {
-  // Keep process alive on Vercel so / and /health still respond
-  console.error("[boot] swallowed boot failure:", error);
-});
-
 if (!isVercel) {
-  void bootPromise.then(() => {
-    const server = createServer(app);
-    const port = parseInt(process.env.PORT || "5000", 10);
-    server.listen(port, "0.0.0.0", () => {
-      console.log(`Backend API serving on port ${port}`);
-    });
+  const server = createServer(app);
+  const port = parseInt(process.env.PORT || "5000", 10);
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`Backend API serving on port ${port}`);
   });
 }
 

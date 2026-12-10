@@ -1,15 +1,8 @@
 import dotenv from 'dotenv';
 import path from 'path';
-import { fileURLToPath } from 'url';
 
 if (process.env.VERCEL !== '1') {
-  try {
-    const __filename = fileURLToPath(import.meta.url);
-    const __dirname = path.dirname(__filename);
-    dotenv.config({ path: path.join(__dirname, '..', '.env') });
-  } catch {
-    dotenv.config();
-  }
+  dotenv.config({ path: path.join(process.cwd(), '.env') });
 }
 import { Pool } from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
