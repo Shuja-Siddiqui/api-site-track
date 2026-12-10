@@ -1,24 +1,52 @@
 # Deploying to Vercel
 
-## Why we bundle
+## Framework: Other (recommended for this repo)
 
-Vercel auto-detects Express from `src/index.ts` / `src/server.ts` and compiles those
-files without fixing ESM extensionless imports, which causes
+Keep **Framework Preset = Other** (`"framework": null` in `vercel.json`).
+
+Why not Express preset? This package is `"type": "module"` with TypeScript
+extensionless imports (`./registerRoutes`, `./routes/accounts`, …). Vercel’s
+Express preset compiles the entry (`src/index.ts` / `server.ts`) **without**
+rewriting those imports, so the live function crashes with
 `FUNCTION_INVOCATION_FAILED`.
 
-This repo:
+This repo avoids that by:
 
-1. Keeps the app entry at **`src/main.ts`** (name avoids Express autodetection)
-2. Sets **`"framework": null`** in `vercel.json` (Other)
-3. Runs **`npm run build`** → esbuild → **`api/index.js`** (single CJS bundle)
-4. Rewrites all traffic to `/api`
+1. Entry at **`src/main.ts`** (name avoids Express autodetection)
+2. **`"framework": null`** + build → esbuild → **`api/index.js`** (one CJS file)
+3. Rewrite all traffic to `/api`
+
+### If you really want Framework = Express
+
+Possible, but you must change the project so Vercel’s own bundler can load every
+module. Either:
+
+- switch the package to CommonJS (`"type": "commonjs"`), **or**
+- add explicit `.js` extensions on **all** relative imports,
+
+then:
+
+- put the default-exported app back at `src/index.ts` (or `src/server.ts`)
+- remove the `api/` rewrite approach and custom `build-vercel` path
+- drop `"framework": null` / leave Framework = Express
+
+Until those import/module fixes land, **Other + bundle is the working path**.
 
 ## Env vars (Production)
+
+Upload these only (no `TZ`):
 
 - `DATABASE_URL` – Supabase pooler (`:6543` + `pgbouncer=true`)
 - `FRONTEND_URL` – **FE origin only**, e.g. `https://site-track-acc.vercel.app` (no trailing slash; not the API URL)
 - `JWT_SECRET`, `JWT_REFRESH_SECRET`, `SESSION_SECRET`
-- `TZ=Asia/Karachi`
+
+### Do not set `TZ`
+
+`TZ` is a [reserved Vercel env name](https://vercel.com/docs/environment-variables/reserved-environment-variables).
+The dashboard correctly rejects `TZ=Asia/Karachi`.
+
+PKT is applied in code (`process.env.TZ` in `src/main.ts` + `src/utils/timezone.ts`).
+Keep `TZ=Asia/Karachi` in local `.env` only.
 
 ## After deploy
 

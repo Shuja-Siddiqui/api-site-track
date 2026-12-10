@@ -11,6 +11,9 @@ if (process.env.VERCEL !== "1") {
   dotenv.config({ path: path.join(process.cwd(), ".env") });
 }
 
+// TZ is reserved on Vercel (cannot set in dashboard). Set in-process for PKT.
+process.env.TZ = process.env.TZ || "Asia/Karachi";
+
 const app = express();
 const isVercel = process.env.VERCEL === "1";
 const bootStartedAt = new Date().toISOString();
