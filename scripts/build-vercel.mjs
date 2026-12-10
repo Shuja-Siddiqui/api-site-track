@@ -14,7 +14,7 @@ await esbuild.build({
   entryPoints: [path.join(root, 'api', 'index.ts')],
   bundle: true,
   platform: 'node',
-  target: 'node18',
+  target: 'node20',
   format: 'esm',
   outfile: path.join(root, 'api', 'index.js'),
   packages: 'external',
