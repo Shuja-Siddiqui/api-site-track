@@ -17,6 +17,8 @@ This repo avoids that by:
 3. Rewrite all traffic to `/api`
 4. **`api/index.js` is committed** — Vercel checks `functions` before `buildCommand`,
    so an empty/missing `api/` fails with `unused_function`
+5. Build also creates an empty **`public/`** (`outputDirectory`) so Vercel does not
+   fail with `STATIC_BUILD_NO_OUT_DIR` on this API-only project
 
 ### If you really want Framework = Express
 
