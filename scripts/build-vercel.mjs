@@ -15,7 +15,7 @@ const outFile = join(root, 'api', 'index.js');
 mkdirSync(join(root, 'api'), { recursive: true });
 
 await esbuild.build({
-  entryPoints: [join(root, 'src', 'index.ts')],
+  entryPoints: [join(root, 'src', 'main.ts')],
   bundle: true,
   platform: 'node',
   target: 'node20',

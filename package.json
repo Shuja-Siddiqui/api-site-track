@@ -7,10 +7,10 @@
     "node": "26.x"
   },
   "scripts": {
-    "dev": "tsx src/index.ts",
-    "dev:watch": "nodemon --exec tsx src/index.ts --watch src --ext ts,js",
+    "dev": "tsx src/main.ts",
+    "dev:watch": "nodemon --exec tsx src/main.ts --watch src --ext ts,js",
     "build": "tsc --noEmit && node scripts/build-vercel.mjs",
-    "build:local": "esbuild src/index.ts --platform=node --packages=external --bundle --format=esm --outdir=dist",
+    "build:local": "esbuild src/main.ts --platform=node --packages=external --bundle --format=esm --outdir=dist",
     "start": "node dist/index.js",
     "check": "tsc --noEmit",
     "setup": "node scripts/setup-db.js",
