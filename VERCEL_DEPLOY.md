@@ -15,6 +15,8 @@ This repo avoids that by:
 1. Entry at **`src/main.ts`** (name avoids Express autodetection)
 2. **`"framework": null`** + build → esbuild → **`api/index.js`** (one CJS file)
 3. Rewrite all traffic to `/api`
+4. **`api/index.js` is committed** — Vercel checks `functions` before `buildCommand`,
+   so an empty/missing `api/` fails with `unused_function`
 
 ### If you really want Framework = Express
 

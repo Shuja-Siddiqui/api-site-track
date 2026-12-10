@@ -16,8 +16,9 @@ package-lock.json
 # Build / compiled output
 dist/
 build/
-api/index.js
-api/package.json
+
+# Keep api/index.js + api/package.json in git: Vercel validates `functions`
+# against the repo before buildCommand runs, so a missing api/ fails deploy.
 
 
 # Logs
