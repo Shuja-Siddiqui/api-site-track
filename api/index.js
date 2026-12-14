@@ -19901,6 +19901,23 @@ function convertTimestampsToPKT(obj) {
   return converted;
 }
 
+// src/config/cors.ts
+var ALLOWED_ORIGINS = [
+  "https://site-track-acc.vercel.app",
+  "http://localhost:3000",
+  "http://localhost:5173"
+];
+var VERCEL_PREVIEW_ORIGIN_RE = /^https:\/\/site-track-acc[a-z0-9-]*\.vercel\.app$/i;
+function normalizeOrigin(value) {
+  return value.trim().replace(/\/+$/, "");
+}
+function isAllowedOrigin(origin) {
+  if (!origin) return true;
+  const normalized = normalizeOrigin(origin);
+  if (ALLOWED_ORIGINS.includes(normalized)) return true;
+  return VERCEL_PREVIEW_ORIGIN_RE.test(normalized);
+}
+
 // src/main.ts
 if (process.env.VERCEL !== "1") {
   import_dotenv2.default.config({ path: import_path3.default.join(process.cwd(), ".env") });
@@ -19910,19 +19927,10 @@ var app = (0, import_express32.default)();
 var isVercel2 = process.env.VERCEL === "1";
 var bootStartedAt = (/* @__PURE__ */ new Date()).toISOString();
 var bootState = { ready: false, error: null };
-var normalizeOrigin = (value) => value.trim().replace(/\/+$/, "");
-var defaultDevOrigins = ["http://localhost:3000", "http://localhost:5173"];
-var corsOrigins = process.env.FRONTEND_URL ? process.env.FRONTEND_URL.split(",").map(normalizeOrigin).filter(Boolean) : defaultDevOrigins;
-var isAllowedVercelPreview = (origin) => /^https:\/\/site-track-acc[a-z0-9-]*\.vercel\.app$/i.test(origin);
 app.use(
   (0, import_cors.default)({
     origin: (origin, cb) => {
-      if (!origin) return cb(null, true);
-      const normalized = normalizeOrigin(origin);
-      if (corsOrigins.includes(normalized)) return cb(null, true);
-      if (isAllowedVercelPreview(normalized)) return cb(null, true);
-      const allowAny = !process.env.FRONTEND_URL && process.env.NODE_ENV !== "production";
-      cb(null, allowAny);
+      cb(null, isAllowedOrigin(origin));
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -19949,7 +19957,7 @@ function healthPayload() {
       node: process.version,
       hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
       hasJwtSecret: Boolean(process.env.JWT_SECRET),
-      frontendUrl: process.env.FRONTEND_URL || null
+      allowedOrigins: [...ALLOWED_ORIGINS]
     }
   };
 }
@@ -19988,7 +19996,7 @@ function healthHtml() {
       <dt>node</dt><dd>${h.env.node}</dd>
       <dt>DATABASE_URL</dt><dd>${h.env.hasDatabaseUrl ? "set" : "MISSING"}</dd>
       <dt>JWT_SECRET</dt><dd>${h.env.hasJwtSecret ? "set" : "MISSING"}</dd>
-      <dt>FRONTEND_URL</dt><dd>${h.env.frontendUrl || "(not set)"}</dd>
+      <dt>CORS origins</dt><dd>${h.env.allowedOrigins.join(", ")}</dd>
       <dt>error</dt><dd>${h.boot.error || "none"}</dd>
     </dl>
   </main>

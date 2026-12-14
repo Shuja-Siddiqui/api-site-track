@@ -12,6 +12,7 @@ import {
 } from "../../shared/site-ops-schema";
 import { sendSiteOpsResponse } from "../response";
 import { canUserAccessSite, coerceUserId, wantsTruthyQuery } from "../utils";
+import { loadFulfillmentsForRequest } from "./fulfillmentService";
 
 const coerceInventoryProductId = (value: unknown): string | null => {
   const id = String(value ?? "").trim();
@@ -253,12 +254,27 @@ const serializeDashboardRequest = (request: any) => {
   };
 };
 
+/** Hard stage usage: prefer received (site intake). Fall back for legacy finals. */
 const getApprovedQtyForRequest = (request: any) => {
   const received = toFloat(request?.receivedQty);
   if (received && received > 0) return received;
   const released = toFloat(request?.releasedQty);
   if (released && released > 0) return released;
   return toFloat(request?.qty) || 0;
+};
+
+/** Soft hold while request is still open (pending / in progress). */
+const getHoldQtyForRequest = (request: any) => {
+  const qty = toFloat(request?.qty);
+  if (qty && qty > 0) return qty;
+  const released = toFloat(request?.releasedQty);
+  if (released && released > 0) return released;
+  return 0;
+};
+
+const isOpenRequestHoldStatus = (status: unknown) => {
+  const value = String(status || "").toUpperCase();
+  return value === "PENDING" || value === "IN_PROGRESS";
 };
 
 const normalizeStageLabel = (value: unknown) =>
@@ -303,6 +319,52 @@ const resolveStageMaterialKey = (requestStage: unknown, materialStageKeys: strin
   return bestScore >= 0.5 ? bestKey : null;
 };
 
+const accumulateStageProductQty = (
+  target: Map<string, number>,
+  req: any,
+  demandQty: number,
+  materialStageKeys: string[],
+  currentStage: string | null,
+) => {
+  if (!Number.isFinite(demandQty) || demandQty <= 0 || !req?.productId) return;
+
+  const stageWiseQty =
+    req?.stageWiseQty && typeof req.stageWiseQty === "object"
+      ? (req.stageWiseQty as Record<string, unknown>)
+      : null;
+  const stageEntries = stageWiseQty
+    ? Object.entries(stageWiseQty)
+        .map(
+          ([stage, qty]) =>
+            [resolveStageMaterialKey(stage, materialStageKeys), toFloat(qty) || 0] as const,
+        )
+        .filter(([stage, qty]) => Boolean(stage) && qty > 0)
+    : [];
+
+  if (stageEntries.length > 0) {
+    const stageWiseTotal = stageEntries.reduce((sum, [, qty]) => sum + qty, 0);
+    const ratio = stageWiseTotal > 0 ? demandQty / stageWiseTotal : 1;
+    stageEntries.forEach(([stage, qty]) => {
+      const mapKey = `${String(stage).toUpperCase()}::${req.productId}`;
+      const normalizedQty = Number((qty * ratio).toFixed(6));
+      target.set(
+        mapKey,
+        Number((Number(target.get(mapKey) || 0) + normalizedQty).toFixed(6)),
+      );
+    });
+    return;
+  }
+
+  const resolvedStage = resolveStageMaterialKey(currentStage, materialStageKeys);
+  const stageKey = resolvedStage ? String(resolvedStage).toUpperCase() : "";
+  if (!stageKey) return;
+  const mapKey = `${stageKey}::${req.productId}`;
+  target.set(
+    mapKey,
+    Number((Number(target.get(mapKey) || 0) + demandQty).toFixed(6)),
+  );
+};
+
 const normalizeConstructionStageStatus = (status: unknown) => {
   const raw = String(status || "").trim().toLowerCase();
   if (raw === "completed") return "completed";
@@ -338,6 +400,14 @@ const isRequestQtyCommitted = (request: any) => {
   return status === "APPROVED" || status === "CONFLICT" || status === "COMPLETED";
 };
 
+/**
+ * Stage trail:
+ * - used_qty / approved_qty = hard deduct after receiving (finalized requests)
+ * - reserved_qty = soft hold for open pending/in-progress requests
+ * - remaining_material = estimated − used
+ * - available_pool = remaining − reserved (what the next request can take)
+ * Product inventory is NOT held here; Procure deducts batches on booking/dispatch.
+ */
 export async function recalculateSiteStageUsage(siteId: number) {
   const [site] = await db
     .select({ currentStage: constructionSites.currentStage })
@@ -356,7 +426,7 @@ export async function recalculateSiteStageUsage(siteId: number) {
   const stageData = JSON.parse(JSON.stringify(stageMaterial.data || {}));
   const materialStageKeys = Object.keys(stageData);
 
-  const candidateRequests = await db
+  const siteRequests = await db
     .select({
       productId: materialRequests.productId,
       qty: materialRequests.qty,
@@ -370,49 +440,39 @@ export async function recalculateSiteStageUsage(siteId: number) {
     .where(
       and(
         eq(materialRequests.siteId, siteId),
-        inArray(materialRequests.status, ["APPROVED", "CONFLICT", "COMPLETED"]),
+        inArray(materialRequests.status, [
+          "PENDING",
+          "IN_PROGRESS",
+          "APPROVED",
+          "CONFLICT",
+          "COMPLETED",
+        ]),
       ),
     );
-  const finalizedRequests = candidateRequests.filter(isRequestQtyCommitted);
 
   const approvedByStageProduct = new Map<string, number>();
-  finalizedRequests.forEach((req) => {
-    const approvedQty = getApprovedQtyForRequest(req);
-    const stageWiseQty =
-      req?.stageWiseQty && typeof req.stageWiseQty === "object"
-        ? (req.stageWiseQty as Record<string, unknown>)
-        : null;
-    const stageEntries = stageWiseQty
-      ? Object.entries(stageWiseQty)
-          .map(([stage, qty]) => [
-            resolveStageMaterialKey(stage, materialStageKeys),
-            toFloat(qty) || 0,
-          ] as const)
-          .filter(([stage, qty]) => Boolean(stage) && qty > 0)
-      : [];
+  const reservedByStageProduct = new Map<string, number>();
 
-    if (stageEntries.length > 0) {
-      const stageWiseTotal = stageEntries.reduce((sum, [, qty]) => sum + qty, 0);
-      const ratio = stageWiseTotal > 0 ? approvedQty / stageWiseTotal : 1;
-      stageEntries.forEach(([stage, qty]) => {
-        const mapKey = `${String(stage).toUpperCase()}::${req.productId}`;
-        const normalizedQty = Number((qty * ratio).toFixed(6));
-        approvedByStageProduct.set(
-          mapKey,
-          Number((Number(approvedByStageProduct.get(mapKey) || 0) + normalizedQty).toFixed(6)),
-        );
-      });
+  siteRequests.forEach((req) => {
+    if (isRequestQtyCommitted(req)) {
+      accumulateStageProductQty(
+        approvedByStageProduct,
+        req,
+        getApprovedQtyForRequest(req),
+        materialStageKeys,
+        currentStage,
+      );
       return;
     }
-
-    const resolvedStage = resolveStageMaterialKey(currentStage, materialStageKeys);
-    const stageKey = resolvedStage ? String(resolvedStage).toUpperCase() : "";
-    if (!stageKey) return;
-    const mapKey = `${stageKey}::${req.productId}`;
-    approvedByStageProduct.set(
-      mapKey,
-      Number((Number(approvedByStageProduct.get(mapKey) || 0) + approvedQty).toFixed(6)),
-    );
+    if (isOpenRequestHoldStatus(req.status)) {
+      accumulateStageProductQty(
+        reservedByStageProduct,
+        req,
+        getHoldQtyForRequest(req),
+        materialStageKeys,
+        currentStage,
+      );
+    }
   });
 
   Object.keys(stageData).forEach((stageKey) => {
@@ -421,14 +481,19 @@ export async function recalculateSiteStageUsage(siteId: number) {
     const normalizedStageKey = String(stageKey || "").toUpperCase();
     section.items = section.items.map((item: any) => {
       const totalQty = toFloat(item.qty) || 0;
-      const usedQty = Number(
-        approvedByStageProduct.get(`${normalizedStageKey}::${item.productId}`) || 0,
-      );
+      const mapKey = `${normalizedStageKey}::${item.productId}`;
+      const usedQty = Number(approvedByStageProduct.get(mapKey) || 0);
+      const remaining = Number(Math.max(totalQty - usedQty, 0).toFixed(6));
+      const rawReserved = Number(reservedByStageProduct.get(mapKey) || 0);
+      const reservedQty = Number(Math.min(Math.max(rawReserved, 0), remaining).toFixed(6));
+      const availablePool = Number(Math.max(remaining - reservedQty, 0).toFixed(6));
       return {
         ...item,
         used_qty: usedQty,
         approved_qty: usedQty,
-        remaining_material: Number(Math.max(totalQty - usedQty, 0).toFixed(6)),
+        reserved_qty: reservedQty,
+        remaining_material: remaining,
+        available_pool: availablePool,
       };
     });
     stageData[stageKey] = section;
@@ -446,6 +511,7 @@ export async function recalculateSiteStageUsage(siteId: number) {
       if (!productId) return;
       const qty = toFloat(item?.qty) || 0;
       const usedQty = toFloat(item?.approved_qty ?? item?.used_qty) || 0;
+      const reservedQty = toFloat(item?.reserved_qty) || 0;
       const purchaseQty = toFloat(item?.purchase_qty) || 0;
       const amount = toFloat(item?.amount) || 0;
       const rate = toFloat(item?.rate) || 0;
@@ -454,6 +520,7 @@ export async function recalculateSiteStageUsage(siteId: number) {
         quantity: 0,
         used_qty: 0,
         approved_qty: 0,
+        reserved_qty: 0,
         purchase_qty: 0,
         amount: 0,
         rate: 0,
@@ -463,6 +530,7 @@ export async function recalculateSiteStageUsage(siteId: number) {
         quantity: Number((prev.quantity + qty).toFixed(6)),
         used_qty: Number((prev.used_qty + usedQty).toFixed(6)),
         approved_qty: Number((prev.approved_qty + usedQty).toFixed(6)),
+        reserved_qty: Number((prev.reserved_qty + reservedQty).toFixed(6)),
         purchase_qty: Number((prev.purchase_qty + purchaseQty).toFixed(6)),
         amount: Number((prev.amount + amount).toFixed(6)),
         rate: rate || prev.rate,
@@ -470,12 +538,18 @@ export async function recalculateSiteStageUsage(siteId: number) {
     });
   });
 
-  const materialTotalData = Array.from(totalsMap.values()).map((row) => ({
-    ...row,
-    remaining_material: Number(
+  const materialTotalData = Array.from(totalsMap.values()).map((row) => {
+    const remaining = Number(
       Math.max((row.quantity || 0) - (row.used_qty || 0), 0).toFixed(6),
-    ),
-  }));
+    );
+    const reserved = Number(Math.min(row.reserved_qty || 0, remaining).toFixed(6));
+    return {
+      ...row,
+      reserved_qty: reserved,
+      remaining_material: remaining,
+      available_pool: Number(Math.max(remaining - reserved, 0).toFixed(6)),
+    };
+  });
 
   const [existingTotal] = await db
     .select({ id: materialTotals.id })
@@ -499,12 +573,13 @@ export async function recalculateSiteStageUsage(siteId: number) {
 async function hydrateRequest(row: any) {
   const productId = coerceInventoryProductId(row.productId);
   const nominalId = Number(row.nominalId);
-  const [[site], productRows, nominalRows, stages] = await Promise.all([
+  const [[site], productRows, nominalRows, stages, fulfillments] = await Promise.all([
     db
       .select({
         id: constructionSites.id,
         name: constructionSites.name,
         status: constructionSites.status,
+        accountReceivableId: constructionSites.accountReceivableId,
       })
       .from(constructionSites)
       .where(eq(constructionSites.id, row.siteId))
@@ -535,6 +610,7 @@ async function hydrateRequest(row: any) {
           .limit(1)
       : Promise.resolve([] as any[]),
     db.select().from(requestStages).where(eq(requestStages.requestId, row.id)),
+    loadFulfillmentsForRequest(row.id).catch(() => []),
   ]);
   const product = productRows[0] || null;
   const nominal = nominalRows[0] || null;
@@ -548,7 +624,12 @@ async function hydrateRequest(row: any) {
   const userMap = new Map(userRows.map((u) => [u.id, u]));
   return {
     ...row,
-    site: site || null,
+    site: site
+      ? {
+          ...site,
+          account_receivable_id: site.accountReceivableId ?? null,
+        }
+      : null,
     product: product
       ? product
       : nominal
@@ -562,6 +643,7 @@ async function hydrateRequest(row: any) {
           }
         : null,
     nominal: nominal || null,
+    fulfillments: Array.isArray(fulfillments) ? fulfillments : [],
     stages: stages.map((s) => ({
       ...s,
       user: userMap.get(s.userId)
@@ -930,6 +1012,14 @@ export const requestsService = {
       });
 
       const hydrated = await hydrateRequest(created);
+      try {
+        await recalculateSiteStageUsage(hydrated.siteId);
+      } catch (recalcError) {
+        console.error(
+          `[Request.createRequest] recalculateSiteStageUsage failed for site ${hydrated.siteId}:`,
+          recalcError,
+        );
+      }
       return sendSiteOpsResponse(req, res, {
         status: 201,
         message: "Request created successfully",
@@ -1312,8 +1402,17 @@ export const requestsService = {
         return sendSiteOpsResponse(req, res, { status: 404, message: "Request not found" });
       }
       if (!(await ensureSiteAccess(req, res, existing.siteId))) return;
+      const siteId = existing.siteId;
       await db.delete(requestStages).where(eq(requestStages.requestId, requestId));
       await db.delete(materialRequests).where(eq(materialRequests.id, requestId));
+      try {
+        await recalculateSiteStageUsage(siteId);
+      } catch (recalcError) {
+        console.error(
+          `[Request.deleteRequest] recalculateSiteStageUsage failed for site ${siteId}:`,
+          recalcError,
+        );
+      }
       return sendSiteOpsResponse(req, res, { status: 200, message: "Request deleted" });
     } catch (error: any) {
       return sendSiteOpsResponse(req, res, {
@@ -1375,11 +1474,14 @@ export const requestsService = {
               siteRequestId: request.siteRequestId,
               siteId: request.siteId,
               productId: request.productId,
+              nominalId: request.nominalId ?? null,
+              nominal_id: request.nominalId ?? null,
               qty: request.qty,
               status: raw === "pending" ? "in_progress" : raw,
               priority: request.priority,
               stageName: request.stageName,
               stageWiseQty: request.stageWiseQty,
+              stage_wise_qty: request.stageWiseQty,
               createdAt: request.createdAt,
               updatedAt: request.updatedAt,
               product,

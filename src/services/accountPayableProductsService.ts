@@ -1,6 +1,6 @@
 import { accountPayableProductionJunction, accountPayables as accountPayablesTable, productsInventory, type AccountPayableProductionJunction, type InsertAccountPayableProductionJunction, type AccountPayable, type Product } from '../shared/schema';
 import { db, insertWithDefaults } from '../db';
-import { eq, desc, sql, count, and, or } from 'drizzle-orm';
+import { eq, desc, sql, count, and, inArray } from 'drizzle-orm';
 
 export const accountPayableProductsService = {
   // Get all account payable-product relationships with account payable and product details
@@ -76,6 +76,7 @@ export const accountPayableProductsService = {
           construction_category: productsInventory.construction_category,
           company_id: productsInventory.company_id,
           company_name: productsInventory.company_name,
+          nominal_id: productsInventory.nominal_id,
           created_at: productsInventory.created_at,
           updated_at: productsInventory.updated_at,
           junction_id: accountPayableProductionJunction.id,
@@ -255,12 +256,16 @@ export const accountPayableProductsService = {
           updated_at: accountPayablesTable.updated_at,
         })
         .from(accountPayableProductionJunction)
-        .leftJoin(accountPayablesTable, eq(accountPayableProductionJunction.account_payable_id, accountPayablesTable.id))
-        .where(
-          or(...productIds.map(productId => eq(accountPayableProductionJunction.product_id, productId)))
+        .innerJoin(
+          accountPayablesTable,
+          eq(
+            accountPayableProductionJunction.account_payable_id,
+            accountPayablesTable.id,
+          ),
         )
+        .where(inArray(accountPayableProductionJunction.product_id, productIds))
         .orderBy(accountPayablesTable.name);
-      
+
       return accountPayables as AccountPayable[];
     } catch (error) {
       console.error('Error in getAccountPayablesByProductIds service:', error);

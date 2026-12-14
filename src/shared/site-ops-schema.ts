@@ -24,6 +24,7 @@ import {
   accountReceivables,
   productNominals,
   productsInventory,
+  transactions,
   users,
 } from "./schema";
 
@@ -258,6 +259,43 @@ export const materialRequests = pgTable(
     siteStageIdx: index("material_requests_site_stage_idx").on(t.siteId, t.stageName),
     productCreatedIdx: index("material_requests_product_created_idx").on(t.productId, t.createdAt),
     nominalIdx: index("material_requests_nominal_id_idx").on(t.nominalId),
+  }),
+);
+
+/**
+ * Links a material request to a Procure Direct Delivery (dispatch_purchase).
+ * Expandable for partials: many rows per request.
+ */
+export const materialRequestFulfillments = pgTable(
+  "material_request_fulfillments",
+  {
+    id: serial("id").primaryKey(),
+    materialRequestId: integer("material_request_id")
+      .notNull()
+      .references(() => materialRequests.id, { onDelete: "cascade" }),
+    transactionId: varchar("transaction_id")
+      .notNull()
+      .references(() => transactions.id, { onDelete: "restrict" }),
+    saleTransactionId: varchar("sale_transaction_id").references(
+      () => transactions.id,
+      { onDelete: "set null" },
+    ),
+    status: text("status").default("posted").notNull(),
+    note: text("note"),
+    createdBy: varchar("created_by").references(() => users.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true }).defaultNow().notNull(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => ({
+    txnUnique: uniqueIndex("material_request_fulfillments_txn_uidx").on(
+      t.transactionId,
+    ),
+    mrIdx: index("material_request_fulfillments_mr_idx").on(t.materialRequestId),
+    saleTxnIdx: index("material_request_fulfillments_sale_txn_idx").on(
+      t.saleTransactionId,
+    ),
   }),
 );
 
@@ -515,7 +553,30 @@ export const materialRequestsRelations = relations(materialRequests, ({ one, man
     references: [productsInventory.id],
   }),
   stages: many(requestStages),
+  fulfillments: many(materialRequestFulfillments),
 }));
+
+export const materialRequestFulfillmentsRelations = relations(
+  materialRequestFulfillments,
+  ({ one }) => ({
+    request: one(materialRequests, {
+      fields: [materialRequestFulfillments.materialRequestId],
+      references: [materialRequests.id],
+    }),
+    transaction: one(transactions, {
+      fields: [materialRequestFulfillments.transactionId],
+      references: [transactions.id],
+    }),
+    saleTransaction: one(transactions, {
+      fields: [materialRequestFulfillments.saleTransactionId],
+      references: [transactions.id],
+    }),
+    createdByUser: one(users, {
+      fields: [materialRequestFulfillments.createdBy],
+      references: [users.id],
+    }),
+  }),
+);
 
 export const requestStagesRelations = relations(requestStages, ({ one }) => ({
   request: one(materialRequests, {
