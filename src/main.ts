@@ -5,6 +5,7 @@ import cors from "cors";
 import { createServer } from "http";
 import { registerRoutes } from "./registerRoutes";
 import { convertTimestampsToPKT } from "./utils/timezone";
+import { ALLOWED_ORIGINS, isAllowedOrigin } from "./config/cors";
 
 // Local .env only — Vercel injects env vars from the dashboard
 if (process.env.VERCEL !== "1") {
@@ -25,27 +26,13 @@ type BootState = {
 
 const bootState: BootState = { ready: false, error: null };
 
-const normalizeOrigin = (value: string) => value.trim().replace(/\/+$/, "");
-const defaultDevOrigins = ["http://localhost:3000", "http://localhost:5173"];
-const corsOrigins = process.env.FRONTEND_URL
-  ? process.env.FRONTEND_URL.split(",").map(normalizeOrigin).filter(Boolean)
-  : defaultDevOrigins;
-const isAllowedVercelPreview = (origin: string) =>
-  /^https:\/\/site-track-acc[a-z0-9-]*\.vercel\.app$/i.test(origin);
-
 app.use(
   cors({
     origin: (
       origin: string | undefined,
       cb: (err: Error | null, allow?: boolean) => void,
     ) => {
-      if (!origin) return cb(null, true);
-      const normalized = normalizeOrigin(origin);
-      if (corsOrigins.includes(normalized)) return cb(null, true);
-      if (isAllowedVercelPreview(normalized)) return cb(null, true);
-      const allowAny =
-        !process.env.FRONTEND_URL && process.env.NODE_ENV !== "production";
-      cb(null, allowAny);
+      cb(null, isAllowedOrigin(origin));
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
@@ -78,7 +65,7 @@ function healthPayload() {
       node: process.version,
       hasDatabaseUrl: Boolean(process.env.DATABASE_URL),
       hasJwtSecret: Boolean(process.env.JWT_SECRET),
-      frontendUrl: process.env.FRONTEND_URL || null,
+      allowedOrigins: [...ALLOWED_ORIGINS],
     },
   };
 }
@@ -118,7 +105,7 @@ function healthHtml() {
       <dt>node</dt><dd>${h.env.node}</dd>
       <dt>DATABASE_URL</dt><dd>${h.env.hasDatabaseUrl ? "set" : "MISSING"}</dd>
       <dt>JWT_SECRET</dt><dd>${h.env.hasJwtSecret ? "set" : "MISSING"}</dd>
-      <dt>FRONTEND_URL</dt><dd>${h.env.frontendUrl || "(not set)"}</dd>
+      <dt>CORS origins</dt><dd>${h.env.allowedOrigins.join(", ")}</dd>
       <dt>error</dt><dd>${h.boot.error || "none"}</dd>
     </dl>
   </main>

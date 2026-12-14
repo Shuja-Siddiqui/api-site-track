@@ -38,11 +38,12 @@ Until those import/module fixes land, **Other + bundle is the working path**.
 
 ## Env vars (Production)
 
-Upload these only (no `TZ`):
+Upload these only (no `TZ`, no `FRONTEND_URL`):
 
 - `DATABASE_URL` – Supabase pooler (`:6543` + `pgbouncer=true`)
-- `FRONTEND_URL` – **FE origin only**, e.g. `https://site-track-acc.vercel.app` (no trailing slash; not the API URL)
 - `JWT_SECRET`, `JWT_REFRESH_SECRET`, `SESSION_SECRET`
+
+CORS allowed origins are in **`src/config/cors.ts`** (commit + redeploy to change).
 
 ### Do not set `TZ`
 

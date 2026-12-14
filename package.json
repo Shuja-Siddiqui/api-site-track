@@ -33,6 +33,7 @@
     "db:migrate:drop-tracking-purchaser-products": "node scripts/apply-drop-tracking-purchaser-product.mjs",
     "db:migrate:site-products-to-inventory": "node scripts/apply-site-products-to-inventory.mjs",
     "db:migrate:mr-reissue": "node scripts/apply-mr-reissue-migration.mjs",
+    "db:migrate:mr-fulfillment": "node scripts/apply-mr-fulfillment-migration.mjs",
     "db:studio": "drizzle-kit studio"
   },
   "dependencies": {
