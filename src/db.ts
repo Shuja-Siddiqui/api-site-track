@@ -27,6 +27,14 @@ const getDatabaseUrl = (): string => {
 const DATABASE_URL = getDatabaseUrl();
 const isVercel = process.env.VERCEL === '1';
 
+/** Serverless keeps a small pool; override with DB_POOL_MAX on Vercel if needed. */
+const parsedPoolMax = Number(process.env.DB_POOL_MAX);
+const poolMax = Number.isFinite(parsedPoolMax) && parsedPoolMax > 0
+  ? Math.floor(parsedPoolMax)
+  : isVercel
+    ? 3
+    : 10;
+
 // Configure pool with SSL options to handle certificate issues.
 // On Vercel use a tiny pool (serverless); locally keep a warmer pool.
 export const pool = new Pool({
@@ -34,7 +42,7 @@ export const pool = new Pool({
   ssl: {
     rejectUnauthorized: false, // This allows self-signed or expired certificates
   },
-  max: isVercel ? 1 : 10,
+  max: poolMax,
   idleTimeoutMillis: isVercel ? 5_000 : 300_000,
   connectionTimeoutMillis: 10_000,
   keepAlive: !isVercel,
