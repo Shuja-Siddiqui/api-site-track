@@ -36,11 +36,12 @@ export const batchInventoryService = {
     }
   },
 
-  // Generate batch number for a product
-  async generateBatchNumber(productId: string): Promise<string> {
+  // Generate batch number for a product.
+  // Optional dbClient — must use the open transaction on Vercel (pool max=1).
+  async generateBatchNumber(productId: string, dbClient: any = db): Promise<string> {
     try {
       // Get product name to create short code
-      const [product] = await db
+      const [product] = await dbClient
         .select({ name: productsInventory.name })
         .from(productsInventory)
         .where(eq(productsInventory.id, productId));
@@ -53,7 +54,7 @@ export const batchInventoryService = {
       const productCode = product.name.substring(0, 3).toUpperCase().replace(/\s/g, '');
 
       // Get existing batches for this product
-      const existingBatches = await db
+      const existingBatches = await dbClient
         .select({ batch_number: batchInventory.batch_number })
         .from(batchInventory)
         .where(eq(batchInventory.product_id, productId))

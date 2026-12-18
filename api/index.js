@@ -12,11 +12,11 @@ var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, { get: all[name], enumerable: true });
 };
-var __copyProps = (to, from, except, desc24) => {
+var __copyProps = (to, from, except, desc25) => {
   if (from && typeof from === "object" || typeof from === "function") {
     for (let key of __getOwnPropNames(from))
       if (!__hasOwnProp.call(to, key) && key !== except)
-        __defProp(to, key, { get: () => from[key], enumerable: !(desc24 = __getOwnPropDesc(from, key)) || desc24.enumerable });
+        __defProp(to, key, { get: () => from[key], enumerable: !(desc25 = __getOwnPropDesc(from, key)) || desc25.enumerable });
   }
   return to;
 };
@@ -31,7 +31,7 @@ var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__ge
 var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
 
 // src/shared/site-ops-schema.ts
-var import_drizzle_orm, import_pg_core, bytea, stRequestStatusEnum, stStageNameEnum, constructionSites, plotSizes, stages, stageItems, siteSupervisors, sitePurchasers, siteSeniorEngineers, materialTotals, stageMaterials, extraMaterials, materialRequests, requestImages, requestStages, dailyMaterialUpdates, dailyIssueUpdates, dailySiteProgressUpdates, dailyUpdatePhotos, contractorData, agreementData, constructionSitesRelations, plotSizesRelations, stagesRelations, stageItemsRelations, siteSupervisorsRelations, sitePurchasersRelations, siteSeniorEngineersRelations, materialRequestsRelations, requestStagesRelations;
+var import_drizzle_orm, import_pg_core, bytea, stRequestStatusEnum, stStageNameEnum, constructionSites, plotSizes, stages, stageItems, siteSupervisors, sitePurchasers, siteSeniorEngineers, materialTotals, stageMaterials, extraMaterials, materialRequests, materialRequestFulfillments, requestImages, requestStages, dailyMaterialUpdates, dailyIssueUpdates, dailySiteProgressUpdates, dailyUpdatePhotos, contractorData, agreementData, constructionSitesRelations, plotSizesRelations, stagesRelations, stageItemsRelations, siteSupervisorsRelations, sitePurchasersRelations, siteSeniorEngineersRelations, materialRequestsRelations, materialRequestFulfillmentsRelations, requestStagesRelations;
 var init_site_ops_schema = __esm({
   "src/shared/site-ops-schema.ts"() {
     "use strict";
@@ -224,6 +224,34 @@ var init_site_ops_schema = __esm({
         siteStageIdx: (0, import_pg_core.index)("material_requests_site_stage_idx").on(t.siteId, t.stageName),
         productCreatedIdx: (0, import_pg_core.index)("material_requests_product_created_idx").on(t.productId, t.createdAt),
         nominalIdx: (0, import_pg_core.index)("material_requests_nominal_id_idx").on(t.nominalId)
+      })
+    );
+    materialRequestFulfillments = (0, import_pg_core.pgTable)(
+      "material_request_fulfillments",
+      {
+        id: (0, import_pg_core.serial)("id").primaryKey(),
+        materialRequestId: (0, import_pg_core.integer)("material_request_id").notNull().references(() => materialRequests.id, { onDelete: "cascade" }),
+        transactionId: (0, import_pg_core.varchar)("transaction_id").notNull().references(() => transactions.id, { onDelete: "restrict" }),
+        saleTransactionId: (0, import_pg_core.varchar)("sale_transaction_id").references(
+          () => transactions.id,
+          { onDelete: "set null" }
+        ),
+        status: (0, import_pg_core.text)("status").default("posted").notNull(),
+        note: (0, import_pg_core.text)("note"),
+        createdBy: (0, import_pg_core.varchar)("created_by").references(() => users.id, {
+          onDelete: "set null"
+        }),
+        createdAt: (0, import_pg_core.timestamp)("created_at", { withTimezone: true }).defaultNow().notNull(),
+        updatedAt: (0, import_pg_core.timestamp)("updated_at", { withTimezone: true }).defaultNow().notNull()
+      },
+      (t) => ({
+        txnUnique: (0, import_pg_core.uniqueIndex)("material_request_fulfillments_txn_uidx").on(
+          t.transactionId
+        ),
+        mrIdx: (0, import_pg_core.index)("material_request_fulfillments_mr_idx").on(t.materialRequestId),
+        saleTxnIdx: (0, import_pg_core.index)("material_request_fulfillments_sale_txn_idx").on(
+          t.saleTransactionId
+        )
       })
     );
     requestImages = (0, import_pg_core.pgTable)("request_images", {
@@ -445,8 +473,30 @@ var init_site_ops_schema = __esm({
         fields: [materialRequests.productId],
         references: [productsInventory.id]
       }),
-      stages: many(requestStages)
+      stages: many(requestStages),
+      fulfillments: many(materialRequestFulfillments)
     }));
+    materialRequestFulfillmentsRelations = (0, import_drizzle_orm.relations)(
+      materialRequestFulfillments,
+      ({ one }) => ({
+        request: one(materialRequests, {
+          fields: [materialRequestFulfillments.materialRequestId],
+          references: [materialRequests.id]
+        }),
+        transaction: one(transactions, {
+          fields: [materialRequestFulfillments.transactionId],
+          references: [transactions.id]
+        }),
+        saleTransaction: one(transactions, {
+          fields: [materialRequestFulfillments.saleTransactionId],
+          references: [transactions.id]
+        }),
+        createdByUser: one(users, {
+          fields: [materialRequestFulfillments.createdBy],
+          references: [users.id]
+        })
+      })
+    );
     requestStagesRelations = (0, import_drizzle_orm.relations)(requestStages, ({ one }) => ({
       request: one(materialRequests, {
         fields: [requestStages.requestId],
@@ -531,6 +581,8 @@ __export(schema_exports, {
   invoiceStatusEnum: () => invoiceStatusEnum,
   invoices: () => invoices,
   invoicesRelations: () => invoicesRelations,
+  materialRequestFulfillments: () => materialRequestFulfillments,
+  materialRequestFulfillmentsRelations: () => materialRequestFulfillmentsRelations,
   materialRequests: () => materialRequests,
   materialRequestsRelations: () => materialRequestsRelations,
   materialTotals: () => materialTotals,
@@ -1581,7 +1633,7 @@ async function insertWithDefaults(tableName, data) {
   }
   return processedData;
 }
-var import_dotenv, import_path, import_pg, import_node_postgres, getDatabaseUrl, DATABASE_URL, isVercel, pool, db, dbConfig;
+var import_dotenv, import_path, import_pg, import_node_postgres, getDatabaseUrl, DATABASE_URL, isVercel, parsedPoolMax, poolMax, pool, db, dbConfig;
 var init_db = __esm({
   "src/db.ts"() {
     "use strict";
@@ -1609,13 +1661,15 @@ var init_db = __esm({
     };
     DATABASE_URL = getDatabaseUrl();
     isVercel = process.env.VERCEL === "1";
+    parsedPoolMax = Number(process.env.DB_POOL_MAX);
+    poolMax = Number.isFinite(parsedPoolMax) && parsedPoolMax > 0 ? Math.floor(parsedPoolMax) : isVercel ? 3 : 10;
     pool = new import_pg.Pool({
       connectionString: DATABASE_URL,
       ssl: {
         rejectUnauthorized: false
         // This allows self-signed or expired certificates
       },
-      max: isVercel ? 1 : 10,
+      max: poolMax,
       idleTimeoutMillis: isVercel ? 5e3 : 3e5,
       connectionTimeoutMillis: 1e4,
       keepAlive: !isVercel,
@@ -1750,6 +1804,179 @@ var init_db = __esm({
   }
 });
 
+// src/utils/roleAccess.ts
+function roleCanAccess(role, resource) {
+  if (!role) return false;
+  return ROLE_API[resource].includes(role);
+}
+function shouldMaskAccountBalances(role) {
+  return role === "accountant";
+}
+function maskAccountRecord(account) {
+  return {
+    ...account,
+    balance: null,
+    initial_balance: null
+  };
+}
+function maskAccountsList(accounts2) {
+  return accounts2.map(maskAccountRecord);
+}
+function maskAccountStats(stats) {
+  return {
+    ...stats,
+    totalBalance: null,
+    balancesMasked: true
+  };
+}
+var ROLE_API;
+var init_roleAccess = __esm({
+  "src/utils/roleAccess.ts"() {
+    "use strict";
+    ROLE_API = {
+      accounts: ["admin", "accountant"],
+      accounts_write: ["admin"],
+      users: ["admin"],
+      masters: ["admin", "accountant"],
+      purchases: ["admin", "accountant", "purchaser"],
+      sales: ["admin", "accountant", "seller"],
+      payments: ["admin", "accountant", "purchaser"],
+      receipts: ["admin", "accountant", "seller"],
+      ledgers: ["admin", "accountant"],
+      purchaser_site_ledger: ["admin", "accountant", "purchaser"],
+      transactions: ["admin", "accountant", "purchaser", "seller"],
+      products: ["admin", "accountant", "purchaser", "seller"]
+    };
+  }
+});
+
+// src/utils/jwt.ts
+function generateAccessToken(payload) {
+  return import_jsonwebtoken.default.sign(payload, JWT_SECRET, {
+    expiresIn: "15m"
+  });
+}
+function generateRefreshToken(payload) {
+  return import_jsonwebtoken.default.sign(payload, JWT_REFRESH_SECRET, {
+    expiresIn: "7d"
+  });
+}
+function generateTokenPair(payload) {
+  return {
+    accessToken: generateAccessToken(payload),
+    refreshToken: generateRefreshToken(payload)
+  };
+}
+function verifyAccessToken(token) {
+  try {
+    return import_jsonwebtoken.default.verify(token, JWT_SECRET);
+  } catch (error) {
+    return null;
+  }
+}
+function verifyRefreshToken(token) {
+  try {
+    return import_jsonwebtoken.default.verify(token, JWT_REFRESH_SECRET);
+  } catch (error) {
+    return null;
+  }
+}
+function extractTokenFromHeader(authHeader) {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return null;
+  }
+  return authHeader.substring(7);
+}
+var import_jsonwebtoken, JWT_SECRET, JWT_REFRESH_SECRET;
+var init_jwt = __esm({
+  "src/utils/jwt.ts"() {
+    "use strict";
+    import_jsonwebtoken = __toESM(require("jsonwebtoken"), 1);
+    JWT_SECRET = process.env.JWT_SECRET || "your-secret-key-change-in-production";
+    JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || "your-refresh-secret-key-change-in-production";
+  }
+});
+
+// src/middleware/auth.ts
+function authenticateToken(req, res, next) {
+  const token = extractTokenFromHeader(req.headers.authorization);
+  if (!token) {
+    return res.status(401).json({
+      success: false,
+      message: "Access token required"
+    });
+  }
+  const payload = verifyAccessToken(token);
+  if (!payload) {
+    return res.status(401).json({
+      success: false,
+      message: "Invalid or expired token"
+    });
+  }
+  req.user = {
+    userId: payload.userId,
+    email: payload.email,
+    role: payload.role
+  };
+  next();
+}
+function requireAdmin(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({
+      success: false,
+      message: "Authentication required"
+    });
+  }
+  if (req.user.role !== "admin") {
+    return res.status(403).json({
+      success: false,
+      message: "Admin access required"
+    });
+  }
+  next();
+}
+function requireRoles(...roles) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required"
+      });
+    }
+    if (!roles.includes(req.user.role)) {
+      return res.status(403).json({
+        success: false,
+        message: "Insufficient permissions"
+      });
+    }
+    next();
+  };
+}
+function requireResource(resource) {
+  return (req, res, next) => {
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required"
+      });
+    }
+    if (!roleCanAccess(req.user.role, resource)) {
+      return res.status(403).json({
+        success: false,
+        message: "Insufficient permissions for this resource"
+      });
+    }
+    next();
+  };
+}
+var init_auth = __esm({
+  "src/middleware/auth.ts"() {
+    "use strict";
+    init_jwt();
+    init_roleAccess();
+  }
+});
+
 // src/services/batchInventoryService.ts
 var batchInventoryService_exports = {};
 __export(batchInventoryService_exports, {
@@ -1777,15 +2004,16 @@ var init_batchInventoryService = __esm({
           throw error;
         }
       },
-      // Generate batch number for a product
-      async generateBatchNumber(productId) {
+      // Generate batch number for a product.
+      // Optional dbClient — must use the open transaction on Vercel (pool max=1).
+      async generateBatchNumber(productId, dbClient = db) {
         try {
-          const [product] = await db.select({ name: productsInventory.name }).from(productsInventory).where((0, import_drizzle_orm5.eq)(productsInventory.id, productId));
+          const [product] = await dbClient.select({ name: productsInventory.name }).from(productsInventory).where((0, import_drizzle_orm5.eq)(productsInventory.id, productId));
           if (!product) {
             throw new Error("Product not found");
           }
           const productCode = product.name.substring(0, 3).toUpperCase().replace(/\s/g, "");
-          const existingBatches = await db.select({ batch_number: batchInventory.batch_number }).from(batchInventory).where((0, import_drizzle_orm5.eq)(batchInventory.product_id, productId)).orderBy((0, import_drizzle_orm5.desc)(batchInventory.created_at));
+          const existingBatches = await dbClient.select({ batch_number: batchInventory.batch_number }).from(batchInventory).where((0, import_drizzle_orm5.eq)(batchInventory.product_id, productId)).orderBy((0, import_drizzle_orm5.desc)(batchInventory.created_at));
           let maxNumber = 0;
           for (const batch of existingBatches) {
             const match = batch.batch_number.match(new RegExp(`^BATCH-${productCode}-(\\d+)$`));
@@ -2807,6 +3035,1956 @@ var init_productNominalsService = __esm({
   }
 });
 
+// src/site-ops/middleware.ts
+function mapProcureRoleToSiteOps(role) {
+  const r = String(role || "").trim().toLowerCase().replace(/\s+/g, "_");
+  if (r === "accountant" || r === "account") return "account";
+  if (r === "super_admin") return "admin";
+  if (r === "admin" || r === "director" || r === "purchaser" || r === "seller" || r === "qa" || r === "supervisor" || r === "sr_engineer") {
+    return r;
+  }
+  return r || "seller";
+}
+function isSiteOpsAdmin(role) {
+  return mapProcureRoleToSiteOps(role) === "admin";
+}
+function hasAnySiteOpsRole(role, allowed) {
+  const r = mapProcureRoleToSiteOps(role);
+  const allowedLower = allowed.map((a) => a.toLowerCase());
+  if (r === "admin" && (allowedLower.includes("admin") || allowedLower.includes("super_admin"))) {
+    return true;
+  }
+  if (r === "account" && (allowedLower.includes("account") || allowedLower.includes("accountant"))) {
+    return true;
+  }
+  return allowedLower.includes(r);
+}
+function siteOpsAuth(req, res, next) {
+  authenticateToken(req, res, (err) => {
+    if (err) return next(err);
+    if (!req.user) {
+      return res.status(401).json({
+        success: false,
+        message: "Authentication required"
+      });
+    }
+    const mappedRole = mapProcureRoleToSiteOps(req.user.role);
+    req.siteOpsUser = {
+      id: String(req.user.userId),
+      role: mappedRole,
+      email: req.user.email
+    };
+    req.user = {
+      ...req.user,
+      id: String(req.user.userId),
+      userId: String(req.user.userId),
+      role: mappedRole,
+      email: req.user.email
+    };
+    next();
+  });
+}
+var init_middleware = __esm({
+  "src/site-ops/middleware.ts"() {
+    "use strict";
+    init_auth();
+  }
+});
+
+// src/site-ops/response.ts
+function sendSiteOpsResponse(_req, res, { data, message, status, id, error }) {
+  try {
+    const obj = { data, message, status, id };
+    if (!obj.status) obj.status = 200;
+    if (!message && data === void 0 && error === void 0) {
+      return res.status(500).json({ message: "Data/Message is required", status: 500 });
+    }
+    if (error !== void 0) obj.error = error;
+    return res.status(obj.status).json({ ...obj, token: null });
+  } catch (err) {
+    console.error("[site-ops] sendSiteOpsResponse", err);
+    return res.status(500).json({ message: "Internal Server Error", status: 500 });
+  }
+}
+var init_response = __esm({
+  "src/site-ops/response.ts"() {
+    "use strict";
+  }
+});
+
+// src/site-ops/utils.ts
+function coerceUserId(value) {
+  if (value === null || value === void 0 || value === "") return null;
+  const s = String(value).trim();
+  if (!s || s === "0" || s === "null" || s === "undefined") return null;
+  return s;
+}
+function getUserIds(items = []) {
+  const list = Array.isArray(items) ? items : [];
+  const ids = list.map((i) => coerceUserId(i?.userId ?? i?.ids ?? i?.id ?? i)).filter((id) => Boolean(id));
+  return [...new Set(ids)];
+}
+function toDateOrNull(value) {
+  if (!value) return null;
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+function wantsTruthyQuery(value) {
+  return ["1", "true", "yes"].includes(String(value || "").trim().toLowerCase());
+}
+function mapUserRoleForFe(role) {
+  return mapProcureRoleToSiteOps(role);
+}
+function shapeAssigneeRow(row, user) {
+  return {
+    id: row.id,
+    siteId: row.siteId,
+    userId: row.userId,
+    status: row.status,
+    user: user ? {
+      id: user.id,
+      name: user.name,
+      role: mapUserRoleForFe(user.role),
+      email: user.email,
+      status: user.status
+    } : null
+  };
+}
+async function loadUsersByIds(ids) {
+  if (!ids.length) return /* @__PURE__ */ new Map();
+  const rows = await db.select({
+    id: users.id,
+    name: users.name,
+    role: users.role,
+    email: users.email,
+    status: users.status
+  }).from(users).where((0, import_drizzle_orm25.inArray)(users.id, ids));
+  return new Map(rows.map((u) => [u.id, u]));
+}
+async function hydrateSiteAssignees(siteIds) {
+  if (!siteIds.length) {
+    return {
+      supervisors: [],
+      purchasers: [],
+      seniorEngineers: []
+    };
+  }
+  const [supervisors, seniorEngineers] = await Promise.all([
+    db.select().from(siteSupervisors).where((0, import_drizzle_orm25.inArray)(siteSupervisors.siteId, siteIds)),
+    db.select().from(siteSeniorEngineers).where((0, import_drizzle_orm25.inArray)(siteSeniorEngineers.siteId, siteIds))
+  ]);
+  const userIds = [
+    ...supervisors.map((s) => s.userId),
+    ...seniorEngineers.map((s) => s.userId)
+  ];
+  const userMap = await loadUsersByIds([...new Set(userIds)]);
+  return {
+    supervisors: supervisors.map((s) => shapeAssigneeRow(s, userMap.get(s.userId))),
+    purchasers: [],
+    seniorEngineers: seniorEngineers.map(
+      (s) => shapeAssigneeRow(s, userMap.get(s.userId))
+    )
+  };
+}
+async function attachAssigneesToSites(sites) {
+  if (!sites.length) return sites;
+  const all = await hydrateSiteAssignees(sites.map((s) => s.id));
+  return sites.map((site) => ({
+    ...site,
+    supervisors: all.supervisors.filter((s) => s.siteId === site.id),
+    purchasers: all.purchasers.filter((p) => p.siteId === site.id),
+    seniorEngineers: all.seniorEngineers.filter((s) => s.siteId === site.id)
+  }));
+}
+async function getAssignedSiteIdsForUser(userId) {
+  if (!userId) return [];
+  const [sup, se] = await Promise.all([
+    db.select({ siteId: siteSupervisors.siteId }).from(siteSupervisors).where((0, import_drizzle_orm25.eq)(siteSupervisors.userId, userId)),
+    db.select({ siteId: siteSeniorEngineers.siteId }).from(siteSeniorEngineers).where((0, import_drizzle_orm25.eq)(siteSeniorEngineers.userId, userId))
+  ]);
+  return [
+    .../* @__PURE__ */ new Set([...sup.map((r) => r.siteId), ...se.map((r) => r.siteId)])
+  ];
+}
+async function canUserAccessSite(opts) {
+  const { userId, role, siteId } = opts;
+  if (!userId || !Number.isFinite(siteId)) return false;
+  if (isSiteOpsAdmin(role) || ["account", "qa", "seller", "purchaser"].includes(mapProcureRoleToSiteOps(role))) {
+    return true;
+  }
+  const r = mapProcureRoleToSiteOps(role);
+  if (r === "director") {
+    const assigned = await getAssignedSiteIdsForUser(userId);
+    return assigned.includes(siteId);
+  }
+  if (r === "supervisor") {
+    const [row] = await db.select({ id: siteSupervisors.id }).from(siteSupervisors).where((0, import_drizzle_orm25.and)((0, import_drizzle_orm25.eq)(siteSupervisors.siteId, siteId), (0, import_drizzle_orm25.eq)(siteSupervisors.userId, userId))).limit(1);
+    return Boolean(row);
+  }
+  if (r === "sr_engineer" || r === "site_engineer") {
+    const [row] = await db.select({ id: siteSeniorEngineers.id }).from(siteSeniorEngineers).where(
+      (0, import_drizzle_orm25.and)((0, import_drizzle_orm25.eq)(siteSeniorEngineers.siteId, siteId), (0, import_drizzle_orm25.eq)(siteSeniorEngineers.userId, userId))
+    ).limit(1);
+    return Boolean(row);
+  }
+  return false;
+}
+async function siteExists(siteId) {
+  const [row] = await db.select({ id: constructionSites.id }).from(constructionSites).where((0, import_drizzle_orm25.eq)(constructionSites.id, siteId)).limit(1);
+  return Boolean(row);
+}
+function normalizeDateOnly(input) {
+  if (!input) {
+    const now = /* @__PURE__ */ new Date();
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  }
+  const raw = String(input).trim();
+  const ymd = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
+  if (ymd) {
+    return new Date(Date.UTC(Number(ymd[1]), Number(ymd[2]) - 1, Number(ymd[3])));
+  }
+  const date2 = new Date(raw);
+  if (Number.isNaN(date2.getTime())) return null;
+  return new Date(Date.UTC(date2.getUTCFullYear(), date2.getUTCMonth(), date2.getUTCDate()));
+}
+function ilikeEquals(column, value) {
+  return import_drizzle_orm25.sql`LOWER(${column}) = ${value.toLowerCase()}`;
+}
+var import_drizzle_orm25;
+var init_utils = __esm({
+  "src/site-ops/utils.ts"() {
+    "use strict";
+    import_drizzle_orm25 = require("drizzle-orm");
+    init_db();
+    init_site_ops_schema();
+    init_schema();
+    init_middleware();
+  }
+});
+
+// src/site-ops/services/requestsService.ts
+var requestsService_exports = {};
+__export(requestsService_exports, {
+  recalculateSiteStageUsage: () => recalculateSiteStageUsage,
+  requestsService: () => requestsService
+});
+async function recalculateSiteStageUsage(siteId) {
+  const [site] = await db.select({ currentStage: constructionSites.currentStage }).from(constructionSites).where((0, import_drizzle_orm28.eq)(constructionSites.id, siteId)).limit(1);
+  const currentStage = site?.currentStage || null;
+  const [stageMaterial] = await db.select().from(stageMaterials).where((0, import_drizzle_orm28.eq)(stageMaterials.siteId, siteId)).limit(1);
+  if (!stageMaterial?.data) return;
+  const stageData = JSON.parse(JSON.stringify(stageMaterial.data || {}));
+  const materialStageKeys = Object.keys(stageData);
+  const siteRequests = await db.select({
+    productId: materialRequests.productId,
+    qty: materialRequests.qty,
+    releasedQty: materialRequests.releasedQty,
+    receivedQty: materialRequests.receivedQty,
+    stageName: materialRequests.stageName,
+    stageWiseQty: materialRequests.stageWiseQty,
+    status: materialRequests.status
+  }).from(materialRequests).where(
+    (0, import_drizzle_orm28.and)(
+      (0, import_drizzle_orm28.eq)(materialRequests.siteId, siteId),
+      (0, import_drizzle_orm28.inArray)(materialRequests.status, [
+        "PENDING",
+        "IN_PROGRESS",
+        "APPROVED",
+        "CONFLICT",
+        "COMPLETED"
+      ])
+    )
+  );
+  const approvedByStageProduct = /* @__PURE__ */ new Map();
+  const reservedByStageProduct = /* @__PURE__ */ new Map();
+  siteRequests.forEach((req) => {
+    if (isRequestQtyCommitted(req)) {
+      accumulateStageProductQty(
+        approvedByStageProduct,
+        req,
+        getApprovedQtyForRequest(req),
+        materialStageKeys,
+        currentStage
+      );
+      return;
+    }
+    if (isOpenRequestHoldStatus(req.status)) {
+      accumulateStageProductQty(
+        reservedByStageProduct,
+        req,
+        getHoldQtyForRequest(req),
+        materialStageKeys,
+        currentStage
+      );
+    }
+  });
+  Object.keys(stageData).forEach((stageKey) => {
+    const section = stageData[stageKey];
+    if (!section || !Array.isArray(section.items)) return;
+    const normalizedStageKey = String(stageKey || "").toUpperCase();
+    section.items = section.items.map((item) => {
+      const totalQty = toFloat(item.qty) || 0;
+      const mapKey = `${normalizedStageKey}::${item.productId}`;
+      const usedQty = Number(approvedByStageProduct.get(mapKey) || 0);
+      const remaining = Number(Math.max(totalQty - usedQty, 0).toFixed(6));
+      const rawReserved = Number(reservedByStageProduct.get(mapKey) || 0);
+      const reservedQty = Number(Math.min(Math.max(rawReserved, 0), remaining).toFixed(6));
+      const availablePool = Number(Math.max(remaining - reservedQty, 0).toFixed(6));
+      return {
+        ...item,
+        used_qty: usedQty,
+        approved_qty: usedQty,
+        reserved_qty: reservedQty,
+        remaining_material: remaining,
+        available_pool: availablePool
+      };
+    });
+    stageData[stageKey] = section;
+  });
+  await db.update(stageMaterials).set({ data: stageData, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm28.eq)(stageMaterials.siteId, siteId));
+  const totalsMap = /* @__PURE__ */ new Map();
+  Object.values(stageData || {}).forEach((stage) => {
+    (stage?.items || []).forEach((item) => {
+      const productId = coerceInventoryProductId(item?.productId);
+      if (!productId) return;
+      const qty = toFloat(item?.qty) || 0;
+      const usedQty = toFloat(item?.approved_qty ?? item?.used_qty) || 0;
+      const reservedQty = toFloat(item?.reserved_qty) || 0;
+      const purchaseQty = toFloat(item?.purchase_qty) || 0;
+      const amount = toFloat(item?.amount) || 0;
+      const rate = toFloat(item?.rate) || 0;
+      const prev = totalsMap.get(productId) || {
+        productId,
+        quantity: 0,
+        used_qty: 0,
+        approved_qty: 0,
+        reserved_qty: 0,
+        purchase_qty: 0,
+        amount: 0,
+        rate: 0
+      };
+      totalsMap.set(productId, {
+        ...prev,
+        quantity: Number((prev.quantity + qty).toFixed(6)),
+        used_qty: Number((prev.used_qty + usedQty).toFixed(6)),
+        approved_qty: Number((prev.approved_qty + usedQty).toFixed(6)),
+        reserved_qty: Number((prev.reserved_qty + reservedQty).toFixed(6)),
+        purchase_qty: Number((prev.purchase_qty + purchaseQty).toFixed(6)),
+        amount: Number((prev.amount + amount).toFixed(6)),
+        rate: rate || prev.rate
+      });
+    });
+  });
+  const materialTotalData = Array.from(totalsMap.values()).map((row) => {
+    const remaining = Number(
+      Math.max((row.quantity || 0) - (row.used_qty || 0), 0).toFixed(6)
+    );
+    const reserved = Number(Math.min(row.reserved_qty || 0, remaining).toFixed(6));
+    return {
+      ...row,
+      reserved_qty: reserved,
+      remaining_material: remaining,
+      available_pool: Number(Math.max(remaining - reserved, 0).toFixed(6))
+    };
+  });
+  const [existingTotal] = await db.select({ id: materialTotals.id }).from(materialTotals).where((0, import_drizzle_orm28.eq)(materialTotals.siteId, siteId)).limit(1);
+  if (existingTotal) {
+    await db.update(materialTotals).set({ data: materialTotalData, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm28.eq)(materialTotals.siteId, siteId));
+  } else {
+    await db.insert(materialTotals).values({
+      siteId,
+      data: materialTotalData,
+      file_name: "Auto Synced"
+    });
+  }
+}
+async function hydrateRequest(row) {
+  const productId = coerceInventoryProductId(row.productId);
+  const nominalId = Number(row.nominalId);
+  const [[site], productRows, nominalRows, stages2, fulfillments] = await Promise.all([
+    db.select({
+      id: constructionSites.id,
+      name: constructionSites.name,
+      status: constructionSites.status,
+      accountReceivableId: constructionSites.accountReceivableId
+    }).from(constructionSites).where((0, import_drizzle_orm28.eq)(constructionSites.id, row.siteId)).limit(1),
+    productId ? db.select({
+      id: productsInventory.id,
+      name: productsInventory.name,
+      unit: productsInventory.unit,
+      company_name: productsInventory.company_name,
+      brand: productsInventory.brand,
+      nominal_id: productsInventory.nominal_id
+    }).from(productsInventory).where((0, import_drizzle_orm28.eq)(productsInventory.id, productId)).limit(1) : Promise.resolve([]),
+    Number.isFinite(nominalId) && nominalId > 0 ? db.select({
+      id: productNominals.id,
+      name: productNominals.name,
+      unit: productNominals.unit
+    }).from(productNominals).where((0, import_drizzle_orm28.eq)(productNominals.id, nominalId)).limit(1) : Promise.resolve([]),
+    db.select().from(requestStages).where((0, import_drizzle_orm28.eq)(requestStages.requestId, row.id)),
+    loadFulfillmentsForRequest(row.id).catch(() => [])
+  ]);
+  const product = productRows[0] || null;
+  const nominal = nominalRows[0] || null;
+  const userIds = [...new Set(stages2.map((s) => s.userId))];
+  const userRows = userIds.length ? await db.select({ id: users.id, name: users.name, role: users.role }).from(users).where((0, import_drizzle_orm28.inArray)(users.id, userIds)) : [];
+  const userMap = new Map(userRows.map((u) => [u.id, u]));
+  return {
+    ...row,
+    site: site ? {
+      ...site,
+      account_receivable_id: site.accountReceivableId ?? null
+    } : null,
+    product: product ? product : nominal ? {
+      id: `nominal:${nominal.id}`,
+      name: nominal.name,
+      unit: nominal.unit || "",
+      company_name: null,
+      isNominal: true,
+      nominal_id: nominal.id
+    } : null,
+    nominal: nominal || null,
+    fulfillments: Array.isArray(fulfillments) ? fulfillments : [],
+    stages: stages2.map((s) => ({
+      ...s,
+      user: userMap.get(s.userId) ? {
+        id: userMap.get(s.userId).id,
+        name: userMap.get(s.userId).name,
+        role: String(userMap.get(s.userId).role).toLowerCase()
+      } : null
+    }))
+  };
+}
+async function ensureSiteAccess(req, res, siteId) {
+  const allowed = await canUserAccessSite({
+    userId: String(req.siteOpsUser?.id || ""),
+    role: String(req.siteOpsUser?.role || ""),
+    siteId
+  });
+  if (!allowed) {
+    sendSiteOpsResponse(req, res, {
+      status: 403,
+      message: "You do not have access to this site's material requests"
+    });
+    return false;
+  }
+  return true;
+}
+var import_drizzle_orm28, coerceInventoryProductId, STAGE_NAMES, toFloat, VALID_PRIORITIES, STEEL_SIZE_FACTOR, roundSteelQty, normalizeStatus, normalizeStageName, normalizeSteelItemsPayload, serializeSteelItems, normalizeStageStatus, toDate, stagePayloadToRows, deriveRequestStatus, serializeRequest, serializeDashboardRequest, getApprovedQtyForRequest, getHoldQtyForRequest, isOpenRequestHoldStatus, normalizeStageLabel, getStageWords, scoreStageMatch, resolveStageMaterialKey, accumulateStageProductQty, normalizeConstructionStageStatus, isConstructionStageCompleted, findCompletedStageInRequest, isRequestQtyCommitted, requestsService;
+var init_requestsService = __esm({
+  "src/site-ops/services/requestsService.ts"() {
+    "use strict";
+    import_drizzle_orm28 = require("drizzle-orm");
+    init_db();
+    init_schema();
+    init_site_ops_schema();
+    init_response();
+    init_utils();
+    init_fulfillmentService();
+    coerceInventoryProductId = (value) => {
+      const id = String(value ?? "").trim();
+      return id || null;
+    };
+    STAGE_NAMES = [
+      "QA",
+      "ACCOUNT",
+      "PURCHASER",
+      "SUPERVISOR",
+      "RECEIVING",
+      "PURCHASER_REISSUE",
+      "RECEIVING_REISSUE"
+    ];
+    toFloat = (v) => {
+      if (v === null || v === void 0 || v === "") return null;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : null;
+    };
+    VALID_PRIORITIES = ["low", "medium", "high"];
+    STEEL_SIZE_FACTOR = {
+      8: 1.2125,
+      6: 0.6825,
+      5: 0.47,
+      4: 0.3,
+      3: 0.175,
+      2: 0.09
+    };
+    roundSteelQty = (value) => Number((Number(value || 0) + Number.EPSILON).toFixed(2));
+    normalizeStatus = (status) => {
+      if (!status) return "IN_PROGRESS";
+      const value = String(status).toUpperCase().replace(/[\s-]+/g, "_");
+      if (value === "PENDING") return "IN_PROGRESS";
+      const allowed = [
+        "PENDING",
+        "IN_PROGRESS",
+        "APPROVED",
+        "REJECTED",
+        "COMPLETED",
+        "CONFLICT"
+      ];
+      return allowed.includes(value) ? value : "IN_PROGRESS";
+    };
+    normalizeStageName = (stageName) => {
+      if (!stageName) return null;
+      const value = String(stageName).toUpperCase();
+      return STAGE_NAMES.includes(value) ? value : null;
+    };
+    normalizeSteelItemsPayload = (items = []) => (Array.isArray(items) ? items : []).map((item) => {
+      const size = toFloat(item?.size ?? item?.steel_size ?? item?.steelSize);
+      const length = toFloat(item?.length ?? item?.steel_length ?? item?.steelLength);
+      const factor = size != null && STEEL_SIZE_FACTOR[size] || 0;
+      const totalKg = size != null && length != null && size > 0 && length > 0 && factor > 0 ? roundSteelQty(factor * length) : null;
+      return { size, length, totalKg };
+    }).filter(
+      (item) => item.size != null && item.length != null && item.totalKg != null && item.size > 0 && item.length > 0 && item.totalKg > 0
+    );
+    serializeSteelItems = (steelItes) => normalizeSteelItemsPayload(Array.isArray(steelItes) ? steelItes : []);
+    normalizeStageStatus = (status) => {
+      const value = String(status || "PENDING").toUpperCase();
+      if (["APPROVED", "REJECTED", "PENDING", "CONFLICT", "ISSUE"].includes(value)) {
+        return value;
+      }
+      return "PENDING";
+    };
+    toDate = (value) => {
+      if (!value) return null;
+      const d = new Date(value);
+      return Number.isNaN(d.getTime()) ? null : d;
+    };
+    stagePayloadToRows = (requestId, payload = {}, currentUserId) => {
+      const arrayRows = Array.isArray(payload.stages) ? payload.stages.map((item) => {
+        const stageName = normalizeStageName(item?.stageName);
+        const userId = coerceUserId(item?.userId ?? item?.user_id) || coerceUserId(currentUserId);
+        if (!stageName || !userId) return null;
+        return {
+          requestId,
+          stageName,
+          status: normalizeStageStatus(item?.status),
+          comment: item?.comment || null,
+          userId,
+          stageImageId: Number(item?.stageImageId ?? item?.stage_image_id ?? item?.imageId) || null,
+          receivedAt: toDate(item?.receivedAt ?? item?.received_at),
+          forwardAt: toDate(item?.forwardAt ?? item?.forward_at)
+        };
+      }).filter(Boolean) : [];
+      const deduped = /* @__PURE__ */ new Map();
+      arrayRows.forEach((row) => deduped.set(row.stageName, row));
+      return Array.from(deduped.values());
+    };
+    deriveRequestStatus = (request, stages2 = []) => {
+      if (stages2.some((s) => String(s.status || "").toUpperCase() === "CONFLICT")) return "CONFLICT";
+      if (stages2.some((s) => String(s.status || "").toUpperCase() === "REJECTED")) return "REJECTED";
+      if (stages2.some(
+        (s) => String(s?.stageName || "").toUpperCase() === "RECEIVING_REISSUE" && String(s?.status || "").toUpperCase() === "APPROVED"
+      )) {
+        return "APPROVED";
+      }
+      if (stages2.some(
+        (s) => String(s?.stageName || "").toUpperCase() === "RECEIVING" && String(s?.status || "").toUpperCase() === "APPROVED"
+      )) {
+        return "APPROVED";
+      }
+      const reReleasedQty = toFloat(request.reReleasedQty) ?? 0;
+      const reReceivedQty = toFloat(request.reReceivedQty) ?? 0;
+      if (reReleasedQty > 0 && reReceivedQty > 0 && reReceivedQty >= reReleasedQty) {
+        return "APPROVED";
+      }
+      const releasedQty = toFloat(request.releasedQty) ?? 0;
+      const receivedQty = toFloat(request.receivedQty) ?? 0;
+      if (releasedQty > 0 && receivedQty > 0 && receivedQty >= releasedQty) return "APPROVED";
+      return "IN_PROGRESS";
+    };
+    serializeRequest = (request) => {
+      const stages2 = Array.isArray(request?.stages) ? request.stages : [];
+      const steelItem = serializeSteelItems(request?.steelItes);
+      const sanitaryImage = request?.sanitaryImage || null;
+      const stageWiseQty = request?.stageWiseQty || null;
+      const totalMaterial = toFloat(request?.qty) ?? 0;
+      const releasedQty = toFloat(request?.releasedQty) ?? 0;
+      const receivedQty = toFloat(request?.receivedQty) ?? 0;
+      const reReleasedQty = toFloat(request?.reReleasedQty) ?? 0;
+      const reReceivedQty = toFloat(request?.reReceivedQty) ?? 0;
+      const usedMaterial = receivedQty > 0 ? receivedQty : releasedQty;
+      const remainingMaterial = Number(Math.max(totalMaterial - usedMaterial, 0).toFixed(6));
+      const raw = String(request?.status || "IN_PROGRESS").toLowerCase();
+      const receivedInGoodCondition = request?.receivedInGoodCondition === null || request?.receivedInGoodCondition === void 0 ? null : Boolean(request.receivedInGoodCondition);
+      const receivingIssueReason = String(request?.receivingIssueReason || "").trim();
+      const extraStageWiseQty = request?.extraStageWiseQty || null;
+      return {
+        ...request,
+        status: raw === "pending" ? "in_progress" : raw,
+        total_material: totalMaterial,
+        used_material: usedMaterial,
+        remaining_material: remainingMaterial,
+        totalMaterial,
+        usedMaterial,
+        remainingMaterial,
+        released_qty: releasedQty,
+        received_qty: receivedQty,
+        reReleasedQty,
+        reReceivedQty,
+        re_released_qty: reReleasedQty,
+        re_received_qty: reReceivedQty,
+        receivedInGoodCondition,
+        received_in_good_condition: receivedInGoodCondition,
+        receivingIssueReason,
+        receiving_issue_reason: receivingIssueReason,
+        extraStageWiseQty,
+        extra_stage_wise_qty: extraStageWiseQty,
+        nominalId: request?.nominalId ?? null,
+        nominal_id: request?.nominalId ?? null,
+        releaseAllocations: request?.releaseAllocations || null,
+        release_allocations: request?.releaseAllocations || null,
+        steelItem,
+        steel_items: steelItem,
+        sanitaryImage,
+        sanitary_image: sanitaryImage,
+        stageWiseQty,
+        stage_wise_qty: stageWiseQty,
+        stages: stages2
+      };
+    };
+    serializeDashboardRequest = (request) => {
+      const raw = String(request?.status || "IN_PROGRESS").toLowerCase();
+      return {
+        id: request?.id,
+        siteRequestId: request?.siteRequestId,
+        siteId: request?.siteId,
+        qty: request?.qty,
+        status: raw === "pending" ? "in_progress" : raw,
+        stageName: request?.stageName || null,
+        stageWiseQty: request?.stageWiseQty || null,
+        createdAt: request?.createdAt,
+        updatedAt: request?.updatedAt,
+        site: request?.site ? { id: request.site.id, name: request.site.name } : null,
+        product: request?.product ? { id: request.product.id, name: request.product.name, unit: request.product.unit } : null
+      };
+    };
+    getApprovedQtyForRequest = (request) => {
+      const received = toFloat(request?.receivedQty);
+      if (received && received > 0) return received;
+      const released = toFloat(request?.releasedQty);
+      if (released && released > 0) return released;
+      return toFloat(request?.qty) || 0;
+    };
+    getHoldQtyForRequest = (request) => {
+      const qty = toFloat(request?.qty);
+      if (qty && qty > 0) return qty;
+      const released = toFloat(request?.releasedQty);
+      if (released && released > 0) return released;
+      return 0;
+    };
+    isOpenRequestHoldStatus = (status) => {
+      const value = String(status || "").toUpperCase();
+      return value === "PENDING" || value === "IN_PROGRESS";
+    };
+    normalizeStageLabel = (value) => String(value || "").trim().toLowerCase().replace(/\s+/g, " ").replace(/\bgorund\b/g, "ground");
+    getStageWords = (value) => normalizeStageLabel(value).split(/\s+/).filter(Boolean);
+    scoreStageMatch = (requestStage, materialStage) => {
+      const requestWords = getStageWords(requestStage);
+      const materialWords = getStageWords(materialStage);
+      if (!requestWords.length || !materialWords.length) return 0;
+      const requestSet = new Set(requestWords);
+      const shared = materialWords.filter((word) => requestSet.has(word)).length;
+      const exactBonus = normalizeStageLabel(requestStage) === normalizeStageLabel(materialStage) ? 1 : 0;
+      return shared / Math.max(requestWords.length, materialWords.length, 1) + exactBonus;
+    };
+    resolveStageMaterialKey = (requestStage, materialStageKeys) => {
+      const trimmed = String(requestStage || "").trim();
+      if (!trimmed || !materialStageKeys.length) return null;
+      const exact = materialStageKeys.find(
+        (key) => normalizeStageLabel(key) === normalizeStageLabel(trimmed)
+      );
+      if (exact) return exact;
+      let bestKey = null;
+      let bestScore = 0;
+      materialStageKeys.forEach((key) => {
+        const score = scoreStageMatch(trimmed, key);
+        if (score > bestScore) {
+          bestScore = score;
+          bestKey = key;
+        }
+      });
+      return bestScore >= 0.5 ? bestKey : null;
+    };
+    accumulateStageProductQty = (target, req, demandQty, materialStageKeys, currentStage) => {
+      if (!Number.isFinite(demandQty) || demandQty <= 0 || !req?.productId) return;
+      const stageWiseQty = req?.stageWiseQty && typeof req.stageWiseQty === "object" ? req.stageWiseQty : null;
+      const stageEntries = stageWiseQty ? Object.entries(stageWiseQty).map(
+        ([stage, qty]) => [resolveStageMaterialKey(stage, materialStageKeys), toFloat(qty) || 0]
+      ).filter(([stage, qty]) => Boolean(stage) && qty > 0) : [];
+      if (stageEntries.length > 0) {
+        const stageWiseTotal = stageEntries.reduce((sum, [, qty]) => sum + qty, 0);
+        const ratio = stageWiseTotal > 0 ? demandQty / stageWiseTotal : 1;
+        stageEntries.forEach(([stage, qty]) => {
+          const mapKey2 = `${String(stage).toUpperCase()}::${req.productId}`;
+          const normalizedQty = Number((qty * ratio).toFixed(6));
+          target.set(
+            mapKey2,
+            Number((Number(target.get(mapKey2) || 0) + normalizedQty).toFixed(6))
+          );
+        });
+        return;
+      }
+      const resolvedStage = resolveStageMaterialKey(currentStage, materialStageKeys);
+      const stageKey = resolvedStage ? String(resolvedStage).toUpperCase() : "";
+      if (!stageKey) return;
+      const mapKey = `${stageKey}::${req.productId}`;
+      target.set(
+        mapKey,
+        Number((Number(target.get(mapKey) || 0) + demandQty).toFixed(6))
+      );
+    };
+    normalizeConstructionStageStatus = (status) => {
+      const raw = String(status || "").trim().toLowerCase();
+      if (raw === "completed") return "completed";
+      if (raw === "in progress" || raw === "in_progress") return "in_progress";
+      if (raw === "not started" || raw === "not_started") return "not_started";
+      return raw;
+    };
+    isConstructionStageCompleted = (section) => normalizeConstructionStageStatus(section?.status) === "completed";
+    findCompletedStageInRequest = (stageMaterial, stageWiseQty) => {
+      const stageData = stageMaterial?.data;
+      if (!stageData || typeof stageData !== "object") return null;
+      if (!stageWiseQty || typeof stageWiseQty !== "object") return null;
+      const materialStageKeys = Object.keys(stageData);
+      const completedKeys = new Set(
+        Object.entries(stageData).filter(([, section]) => isConstructionStageCompleted(section)).map(([key]) => key)
+      );
+      for (const requestedStage of Object.keys(stageWiseQty)) {
+        if (completedKeys.has(requestedStage)) return requestedStage;
+        const resolved = resolveStageMaterialKey(requestedStage, materialStageKeys);
+        if (resolved && completedKeys.has(resolved)) return resolved;
+      }
+      return null;
+    };
+    isRequestQtyCommitted = (request) => {
+      const status = String(request?.status || "").toUpperCase();
+      if (status === "REJECTED") return false;
+      return status === "APPROVED" || status === "CONFLICT" || status === "COMPLETED";
+    };
+    requestsService = {
+      uploadSanitaryImage: async (req, res) => {
+        try {
+          const body = req.body || {};
+          const file = req.file || req.files?.image;
+          let buffer = null;
+          let mimeType = "image/webp";
+          let fileNameIn = String(body.fileName || `sanitary-${Date.now()}.webp`);
+          if (file?.buffer && Buffer.isBuffer(file.buffer)) {
+            buffer = file.buffer;
+            mimeType = String(file.mimetype || mimeType);
+            if (file.originalname) fileNameIn = String(file.originalname);
+          } else if (Array.isArray(file) && file[0]?.data) {
+            buffer = Buffer.from(file[0].data);
+            mimeType = String(file[0].mimetype || mimeType);
+            if (file[0].name) fileNameIn = String(file[0].name);
+          } else if (file?.data) {
+            buffer = Buffer.from(file.data);
+            mimeType = String(file.mimetype || mimeType);
+            if (file.name) fileNameIn = String(file.name);
+          } else {
+            const base64 = body.data || body.base64 || body.image;
+            if (!base64 || typeof base64 !== "string") {
+              return sendSiteOpsResponse(req, res, {
+                status: 400,
+                message: "Image file is required"
+              });
+            }
+            const raw = base64.includes(",") ? base64.split(",")[1] : base64;
+            buffer = Buffer.from(raw, "base64");
+          }
+          if (!buffer?.length) {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "Invalid image data"
+            });
+          }
+          if (mimeType && !String(mimeType).startsWith("image/") && mimeType !== "application/octet-stream") {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "Only image files are allowed"
+            });
+          }
+          const storedName = fileNameIn.includes(".") ? fileNameIn.replace(/\.[^.]+$/, ".webp") : `${fileNameIn}.webp`;
+          const [imageRow] = await db.insert(requestImages).values({
+            fileName: storedName,
+            mimeType: "image/webp",
+            size: buffer.length,
+            data: buffer
+          }).returning();
+          const fileUrl = `/api/v1/request/sanitary-image/${imageRow.id}`;
+          return sendSiteOpsResponse(req, res, {
+            status: 201,
+            message: "Image uploaded successfully",
+            data: {
+              id: imageRow.id,
+              fileName: imageRow.fileName,
+              url: fileUrl,
+              type: "image/webp",
+              size: buffer.length
+            }
+          });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Failed to upload image",
+            error: error.message
+          });
+        }
+      },
+      getSanitaryImage: async (req, res) => {
+        try {
+          const imageId = Number(req.params.id);
+          if (!Number.isFinite(imageId)) {
+            return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid image id" });
+          }
+          const [imageRow] = await db.select().from(requestImages).where((0, import_drizzle_orm28.eq)(requestImages.id, imageId)).limit(1);
+          if (!imageRow?.data) {
+            return sendSiteOpsResponse(req, res, { status: 404, message: "Image not found" });
+          }
+          res.setHeader("Content-Type", imageRow.mimeType || "image/webp");
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          return res.send(Buffer.from(imageRow.data));
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Failed to retrieve image",
+            error: error.message
+          });
+        }
+      },
+      createRequests: async (req, res) => {
+        try {
+          const body = req.body || {};
+          const parsedSiteId = Number(body.siteId);
+          const parsedProductId = coerceInventoryProductId(body.productId);
+          const parsedNominalId = Number(body.nominalId ?? body.nominal_id);
+          const hasNominal = Number.isFinite(parsedNominalId) && parsedNominalId > 0 ? parsedNominalId : null;
+          const parsedQty = toFloat(body.qty);
+          const normalizedPriority = String(body.priority || "medium").toLowerCase();
+          if (!Number.isFinite(parsedSiteId) || !parsedProductId && !hasNominal) {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "Invalid siteId; provide productId or nominalId"
+            });
+          }
+          if (!VALID_PRIORITIES.includes(normalizedPriority)) {
+            return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid priority value" });
+          }
+          const [[siteExists2], productRows, nominalRows] = await Promise.all([
+            db.select({ id: constructionSites.id }).from(constructionSites).where((0, import_drizzle_orm28.eq)(constructionSites.id, parsedSiteId)).limit(1),
+            parsedProductId ? db.select({
+              id: productsInventory.id,
+              name: productsInventory.name,
+              nominal_id: productsInventory.nominal_id
+            }).from(productsInventory).where((0, import_drizzle_orm28.eq)(productsInventory.id, parsedProductId)).limit(1) : Promise.resolve([]),
+            hasNominal ? db.select({
+              id: productNominals.id,
+              name: productNominals.name,
+              unit: productNominals.unit
+            }).from(productNominals).where((0, import_drizzle_orm28.eq)(productNominals.id, hasNominal)).limit(1) : Promise.resolve([])
+          ]);
+          const productExists = productRows[0] || null;
+          const nominalExists = nominalRows[0] || null;
+          if (!siteExists2) {
+            return sendSiteOpsResponse(req, res, {
+              status: 404,
+              message: "Site not found"
+            });
+          }
+          if (parsedProductId && !productExists) {
+            return sendSiteOpsResponse(req, res, {
+              status: 404,
+              message: "Product not found"
+            });
+          }
+          if (hasNominal && !nominalExists) {
+            return sendSiteOpsResponse(req, res, {
+              status: 404,
+              message: "Product nominal not found"
+            });
+          }
+          if (!await ensureSiteAccess(req, res, parsedSiteId)) return;
+          const resolvedNominalId = hasNominal || (productExists?.nominal_id ? Number(productExists.nominal_id) : null);
+          const requestStageWiseQty = body.stageWiseQty && typeof body.stageWiseQty === "object" ? body.stageWiseQty : body.stage_wise_qty && typeof body.stage_wise_qty === "object" ? body.stage_wise_qty : null;
+          if (requestStageWiseQty && Object.keys(requestStageWiseQty).length > 0) {
+            const [stageMaterial] = await db.select().from(stageMaterials).where((0, import_drizzle_orm28.eq)(stageMaterials.siteId, parsedSiteId)).limit(1);
+            const blockedStage = findCompletedStageInRequest(stageMaterial, requestStageWiseQty);
+            if (blockedStage) {
+              return sendSiteOpsResponse(req, res, {
+                status: 400,
+                message: `Cannot create material requests for completed stage: ${blockedStage}`
+              });
+            }
+          }
+          const steelItemsInput = Array.isArray(body.steel_items) ? body.steel_items : Array.isArray(body.steelItems) ? body.steelItems : [];
+          const normalizedSteelItems = normalizeSteelItemsPayload(steelItemsInput);
+          const materialNameForType = String(
+            productExists?.name || nominalExists?.name || ""
+          ).toLowerCase();
+          const isSteelProduct = materialNameForType.includes("steel");
+          const isSanitaryProduct = materialNameForType.includes("sanitary");
+          const incomingSanitaryImage = body.sanitary_image && typeof body.sanitary_image === "object" ? body.sanitary_image : body.sanitaryImage && typeof body.sanitaryImage === "object" ? body.sanitaryImage : null;
+          const computedSteelItemsQty = normalizedSteelItems.reduce(
+            (sum, item) => sum + (toFloat(item?.totalKg) || 0),
+            0
+          );
+          const steelSizeValue = toFloat(body.steel_size ?? body.steelSize);
+          const steelLengthValue = toFloat(body.steel_length ?? body.steelLength);
+          const steelSizeFactor = steelSizeValue != null && STEEL_SIZE_FACTOR[steelSizeValue] || 0;
+          const computedSteelQty = isSteelProduct && computedSteelItemsQty > 0 ? roundSteelQty(computedSteelItemsQty) : isSteelProduct && steelSizeValue != null && steelLengthValue != null && steelSizeFactor > 0 ? roundSteelQty(steelSizeFactor * steelLengthValue) : null;
+          if (isSanitaryProduct && !incomingSanitaryImage) {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "Sanitary request requires an image"
+            });
+          }
+          const finalQty = isSteelProduct ? computedSteelQty != null && computedSteelQty > 0 ? computedSteelQty : parsedQty : isSanitaryProduct ? parsedQty || 1 : parsedQty;
+          if (!Number.isFinite(finalQty) || finalQty <= 0) {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "qty must be greater than 0"
+            });
+          }
+          const actorId = coerceUserId(req.siteOpsUser?.id);
+          if (!actorId) {
+            return sendSiteOpsResponse(req, res, {
+              status: 401,
+              message: "Authenticated user required to create material request"
+            });
+          }
+          const incomingStageRows = stagePayloadToRows(0, body, actorId);
+          const primaryStageName = incomingStageRows[0]?.stageName || normalizeStageName(body.stageName);
+          const created = await db.transaction(async (tx) => {
+            const [lastRequest] = await tx.select({ siteRequestId: materialRequests.siteRequestId }).from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.siteId, parsedSiteId)).orderBy((0, import_drizzle_orm28.desc)(materialRequests.siteRequestId)).limit(1);
+            const nextSiteRequestId = lastRequest ? lastRequest.siteRequestId + 1 : 1;
+            const [createdRow] = await tx.insert(materialRequests).values({
+              stageName: primaryStageName,
+              siteRequestId: nextSiteRequestId,
+              productId: parsedProductId || null,
+              nominalId: Number.isFinite(resolvedNominalId) && resolvedNominalId > 0 ? resolvedNominalId : null,
+              qty: finalQty,
+              stageWiseQty: requestStageWiseQty,
+              steelItes: normalizedSteelItems,
+              sanitaryImage: incomingSanitaryImage,
+              priority: normalizedPriority,
+              releasedQty: toFloat(body.releasedQty ?? body.released_qty),
+              receivedQty: toFloat(body.receivedQty ?? body.received_qty),
+              status: normalizeStatus(body.status),
+              siteId: parsedSiteId
+            }).returning();
+            const stageRows = incomingStageRows.map((row) => ({
+              ...row,
+              requestId: createdRow.id
+            }));
+            const safeStageRows = stageRows.length > 0 ? stageRows : [
+              {
+                requestId: createdRow.id,
+                stageName: "SUPERVISOR",
+                status: "PENDING",
+                comment: null,
+                userId: actorId,
+                stageImageId: null,
+                receivedAt: null,
+                forwardAt: /* @__PURE__ */ new Date()
+              }
+            ];
+            for (const row of safeStageRows) {
+              await tx.insert(requestStages).values({
+                requestId: row.requestId,
+                stageName: row.stageName,
+                status: row.status,
+                comment: row.comment,
+                userId: row.userId,
+                stageImageId: row.stageImageId || null,
+                receivedAt: row.receivedAt,
+                forwardAt: row.forwardAt
+              });
+            }
+            return createdRow;
+          });
+          const hydrated = await hydrateRequest(created);
+          try {
+            await recalculateSiteStageUsage(hydrated.siteId);
+          } catch (recalcError) {
+            console.error(
+              `[Request.createRequest] recalculateSiteStageUsage failed for site ${hydrated.siteId}:`,
+              recalcError
+            );
+          }
+          return sendSiteOpsResponse(req, res, {
+            status: 201,
+            message: "Request created successfully",
+            data: serializeRequest(hydrated)
+          });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 400,
+            message: "Failed to create request",
+            error: error.message
+          });
+        }
+      },
+      getRequests: async (req, res) => {
+        try {
+          const dashboardOnly = wantsTruthyQuery(req.query.dashboard || req.query.lite);
+          const limitParam = parseInt(String(req.query.limit), 10);
+          const take = Number.isFinite(limitParam) ? Math.min(100, Math.max(1, limitParam)) : dashboardOnly ? 10 : void 0;
+          let q = db.select().from(materialRequests).$dynamic();
+          q = q.orderBy((0, import_drizzle_orm28.desc)(materialRequests.createdAt));
+          if (take != null) q = q.limit(take);
+          const rows = await q;
+          const hydrated = await Promise.all(rows.map((r) => hydrateRequest(r)));
+          return sendSiteOpsResponse(req, res, {
+            status: 200,
+            data: dashboardOnly ? hydrated.map(serializeDashboardRequest) : hydrated.map(serializeRequest)
+          });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Could not retrieve requests",
+            error: error.message
+          });
+        }
+      },
+      getRequestById: async (req, res) => {
+        try {
+          const id = Number(req.params.id);
+          const siteIdFromQuery = req.query.siteId ? Number(req.query.siteId) : null;
+          let row = null;
+          if (Number.isFinite(siteIdFromQuery) && siteIdFromQuery > 0) {
+            const rows = await db.select().from(materialRequests).where(
+              (0, import_drizzle_orm28.and)(
+                (0, import_drizzle_orm28.eq)(materialRequests.siteId, siteIdFromQuery),
+                import_drizzle_orm28.sql`(${materialRequests.id} = ${id} OR ${materialRequests.siteRequestId} = ${id})`
+              )
+            ).limit(1);
+            row = rows[0] || null;
+          } else {
+            const rows = await db.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, id)).limit(1);
+            row = rows[0] || null;
+          }
+          if (!row) {
+            return sendSiteOpsResponse(req, res, { status: 404, message: "Request not found" });
+          }
+          if (Number.isFinite(siteIdFromQuery) && siteIdFromQuery > 0 && row.siteId !== siteIdFromQuery) {
+            return sendSiteOpsResponse(req, res, {
+              status: 403,
+              message: "This material request does not belong to the requested site"
+            });
+          }
+          if (!await ensureSiteAccess(req, res, row.siteId)) return;
+          const hydrated = await hydrateRequest(row);
+          return sendSiteOpsResponse(req, res, {
+            status: 200,
+            data: serializeRequest(hydrated)
+          });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Error retrieving request",
+            error: error.message
+          });
+        }
+      },
+      updateRequest: async (req, res) => {
+        try {
+          const requestId = Number(req.params.id);
+          if (!Number.isFinite(requestId)) {
+            return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid request id" });
+          }
+          const [existing] = await db.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId)).limit(1);
+          if (!existing) {
+            return sendSiteOpsResponse(req, res, { status: 404, message: "Request not found" });
+          }
+          if (!await ensureSiteAccess(req, res, existing.siteId)) return;
+          const existingTotalMaterial = toFloat(existing.qty) ?? 0;
+          const existingReleasedQty = toFloat(existing.releasedQty) ?? 0;
+          const existingReceivedQty = toFloat(existing.receivedQty) ?? 0;
+          const existingUsedMaterial = existingReceivedQty > 0 ? existingReceivedQty : existingReleasedQty;
+          const existingRemainingMaterial = Number(
+            Math.max(existingTotalMaterial - existingUsedMaterial, 0).toFixed(6)
+          );
+          const isFinalApprovedStatusLocked = existing.status === "APPROVED" && existingRemainingMaterial <= 0;
+          const data = { updatedAt: /* @__PURE__ */ new Date() };
+          const body = req.body || {};
+          if (body.productId !== void 0) {
+            const parsedProductId = coerceInventoryProductId(body.productId);
+            if (!parsedProductId && body.productId !== null && body.productId !== "") {
+              return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid productId" });
+            }
+            data.productId = parsedProductId;
+          }
+          if (body.nominalId !== void 0 || body.nominal_id !== void 0) {
+            const raw = body.nominalId ?? body.nominal_id;
+            const n = Number(raw);
+            data.nominalId = raw === null || raw === "" || !Number.isFinite(n) || n <= 0 ? null : n;
+          }
+          if (body.releaseAllocations !== void 0 || body.release_allocations !== void 0) {
+            const alloc = body.releaseAllocations ?? body.release_allocations;
+            data.releaseAllocations = Array.isArray(alloc) ? alloc : null;
+          }
+          if (body.qty !== void 0) data.qty = toFloat(body.qty) ?? existing.qty;
+          if (body.stageWiseQty !== void 0 || body.stage_wise_qty !== void 0) {
+            data.stageWiseQty = body.stageWiseQty && typeof body.stageWiseQty === "object" ? body.stageWiseQty : body.stage_wise_qty && typeof body.stage_wise_qty === "object" ? body.stage_wise_qty : null;
+          }
+          if (body.steel_items !== void 0 || body.steelItems !== void 0) {
+            const payloadSteelItems = Array.isArray(body.steel_items) ? body.steel_items : Array.isArray(body.steelItems) ? body.steelItems : [];
+            data.steelItes = normalizeSteelItemsPayload(payloadSteelItems);
+          }
+          if (body.sanitary_image !== void 0 || body.sanitaryImage !== void 0) {
+            data.sanitaryImage = body.sanitary_image && typeof body.sanitary_image === "object" ? body.sanitary_image : body.sanitaryImage && typeof body.sanitaryImage === "object" ? body.sanitaryImage : null;
+          }
+          if (body.releasedQty !== void 0 || body.released_qty !== void 0) {
+            data.releasedQty = toFloat(body.releasedQty ?? body.released_qty);
+          }
+          if (body.receivedQty !== void 0 || body.received_qty !== void 0) {
+            data.receivedQty = toFloat(body.receivedQty ?? body.received_qty);
+          }
+          if (body.reReleasedQty !== void 0 || body.re_released_qty !== void 0) {
+            data.reReleasedQty = toFloat(body.reReleasedQty ?? body.re_released_qty);
+          }
+          if (body.reReceivedQty !== void 0 || body.re_received_qty !== void 0) {
+            data.reReceivedQty = toFloat(body.reReceivedQty ?? body.re_received_qty);
+          }
+          if (body.receivedInGoodCondition !== void 0 || body.received_in_good_condition !== void 0) {
+            const raw = body.receivedInGoodCondition ?? body.received_in_good_condition;
+            data.receivedInGoodCondition = raw === null || raw === void 0 || raw === "" ? null : Boolean(raw);
+          }
+          if (body.receivingIssueReason !== void 0 || body.receiving_issue_reason !== void 0) {
+            data.receivingIssueReason = String(
+              body.receivingIssueReason ?? body.receiving_issue_reason ?? ""
+            ).trim() || null;
+          }
+          if (body.extraStageWiseQty !== void 0 || body.extra_stage_wise_qty !== void 0) {
+            const extra = body.extraStageWiseQty && typeof body.extraStageWiseQty === "object" ? body.extraStageWiseQty : body.extra_stage_wise_qty && typeof body.extra_stage_wise_qty === "object" ? body.extra_stage_wise_qty : null;
+            data.extraStageWiseQty = extra;
+          }
+          if (body.status !== void 0) {
+            const requestedStatus = normalizeStatus(body.status);
+            if (isFinalApprovedStatusLocked && requestedStatus !== existing.status) {
+              return sendSiteOpsResponse(req, res, {
+                status: 400,
+                message: "Status cannot be changed after request is approved and remaining material is zero"
+              });
+            }
+            data.status = requestedStatus;
+          }
+          if (body.siteId !== void 0) {
+            const parsedSiteId = Number(body.siteId);
+            if (!Number.isFinite(parsedSiteId)) {
+              return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid siteId" });
+            }
+            data.siteId = parsedSiteId;
+          }
+          if (body.stageName !== void 0) {
+            const parsedStageName = normalizeStageName(body.stageName);
+            if (parsedStageName) data.stageName = parsedStageName;
+          }
+          if (body.priority !== void 0) {
+            const normalizedPriority = String(body.priority).toLowerCase();
+            if (!VALID_PRIORITIES.includes(normalizedPriority)) {
+              return sendSiteOpsResponse(req, res, {
+                status: 400,
+                message: "Invalid priority value"
+              });
+            }
+            data.priority = normalizedPriority;
+          }
+          const actorId = String(req.siteOpsUser?.id || "");
+          const stageRows = stagePayloadToRows(requestId, body, actorId);
+          const receivedQtyForStage = toFloat(body.receivedQty ?? body.received_qty) ?? toFloat(existing.receivedQty) ?? 0;
+          const releasedQtyForStage = toFloat(body.releasedQty ?? body.released_qty) ?? toFloat(existing.releasedQty) ?? 0;
+          const shouldUpsertReceivingStage = receivedQtyForStage > 0 && releasedQtyForStage > 0 && receivedQtyForStage >= releasedQtyForStage;
+          if (shouldUpsertReceivingStage) {
+            const existingReceivingIndex = stageRows.findIndex(
+              (row) => row.stageName === "RECEIVING"
+            );
+            if (existingReceivingIndex >= 0) {
+              stageRows[existingReceivingIndex] = {
+                ...stageRows[existingReceivingIndex],
+                status: "APPROVED",
+                receivedAt: stageRows[existingReceivingIndex].receivedAt || /* @__PURE__ */ new Date(),
+                forwardAt: stageRows[existingReceivingIndex].forwardAt || /* @__PURE__ */ new Date()
+              };
+            } else {
+              stageRows.push({
+                requestId,
+                stageName: "RECEIVING",
+                status: "APPROVED",
+                comment: null,
+                userId: actorId,
+                stageImageId: null,
+                receivedAt: /* @__PURE__ */ new Date(),
+                forwardAt: /* @__PURE__ */ new Date()
+              });
+            }
+          }
+          const dedupedStages = /* @__PURE__ */ new Map();
+          stageRows.forEach((row) => {
+            if (row?.stageName) dedupedStages.set(row.stageName, row);
+          });
+          const uniqueStageRows = Array.from(dedupedStages.values());
+          const updated = await db.transaction(async (tx) => {
+            await tx.update(materialRequests).set(data).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId));
+            for (const row of uniqueStageRows) {
+              const [existingStage] = await tx.select({ id: requestStages.id }).from(requestStages).where(
+                (0, import_drizzle_orm28.and)(
+                  (0, import_drizzle_orm28.eq)(requestStages.requestId, requestId),
+                  (0, import_drizzle_orm28.eq)(requestStages.stageName, row.stageName)
+                )
+              ).limit(1);
+              if (existingStage) {
+                await tx.update(requestStages).set({
+                  status: row.status,
+                  comment: row.comment,
+                  userId: row.userId,
+                  stageImageId: row.stageImageId,
+                  receivedAt: row.receivedAt,
+                  forwardAt: row.forwardAt
+                }).where((0, import_drizzle_orm28.eq)(requestStages.id, existingStage.id));
+              } else {
+                await tx.insert(requestStages).values(row);
+              }
+            }
+            const [updatedRow] = await tx.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId)).limit(1);
+            const stageSnapshot = await tx.select().from(requestStages).where((0, import_drizzle_orm28.eq)(requestStages.requestId, requestId));
+            const derivedStatus = deriveRequestStatus(updatedRow, stageSnapshot);
+            if (!isFinalApprovedStatusLocked && derivedStatus !== updatedRow.status) {
+              await tx.update(materialRequests).set({ status: derivedStatus, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId));
+              return { ...updatedRow, status: derivedStatus };
+            }
+            if (isFinalApprovedStatusLocked) {
+              return { ...updatedRow, status: existing.status };
+            }
+            return updatedRow;
+          });
+          const hydrated = await hydrateRequest(updated);
+          try {
+            await recalculateSiteStageUsage(hydrated.siteId);
+          } catch (recalcError) {
+            console.error(
+              `[Request.updateRequest] recalculateSiteStageUsage failed for site ${hydrated.siteId}:`,
+              recalcError
+            );
+          }
+          return sendSiteOpsResponse(req, res, {
+            status: 200,
+            message: "Request updated",
+            data: serializeRequest(hydrated)
+          });
+        } catch (error) {
+          console.error("Request update failed:", error);
+          return sendSiteOpsResponse(req, res, {
+            status: 400,
+            message: `Update failed: ${error.message}`
+          });
+        }
+      },
+      deleteRequest: async (req, res) => {
+        try {
+          const requestId = Number(req.params.id);
+          if (!Number.isFinite(requestId) || requestId <= 0) {
+            return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid request id" });
+          }
+          const [existing] = await db.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId)).limit(1);
+          if (!existing) {
+            return sendSiteOpsResponse(req, res, { status: 404, message: "Request not found" });
+          }
+          if (!await ensureSiteAccess(req, res, existing.siteId)) return;
+          const siteId = existing.siteId;
+          await db.delete(requestStages).where((0, import_drizzle_orm28.eq)(requestStages.requestId, requestId));
+          await db.delete(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId));
+          try {
+            await recalculateSiteStageUsage(siteId);
+          } catch (recalcError) {
+            console.error(
+              `[Request.deleteRequest] recalculateSiteStageUsage failed for site ${siteId}:`,
+              recalcError
+            );
+          }
+          return sendSiteOpsResponse(req, res, { status: 200, message: "Request deleted" });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 400,
+            message: "Deletion failed",
+            error: error.message
+          });
+        }
+      },
+      getRequestBySiteId: async (req, res) => {
+        try {
+          const siteId = Number(req.params.siteId);
+          if (!Number.isFinite(siteId) || siteId <= 0) {
+            return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid siteId" });
+          }
+          if (!await ensureSiteAccess(req, res, siteId)) return;
+          const summary = wantsTruthyQuery(req.query.summary);
+          const limitRaw = Number(req.query.limit);
+          const take = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 200) : void 0;
+          let q = db.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.siteId, siteId)).orderBy((0, import_drizzle_orm28.desc)(materialRequests.createdAt)).$dynamic();
+          if (take != null) q = q.limit(take);
+          const rows = await q;
+          if (summary) {
+            const productIds = [
+              ...new Set(rows.map((r) => r.productId).filter(Boolean))
+            ];
+            const productRows = productIds.length ? await db.select({
+              id: productsInventory.id,
+              name: productsInventory.name,
+              unit: productsInventory.unit
+            }).from(productsInventory).where((0, import_drizzle_orm28.inArray)(productsInventory.id, productIds)) : [];
+            const productMap = new Map(productRows.map((p) => [p.id, p]));
+            return sendSiteOpsResponse(req, res, {
+              status: 200,
+              data: rows.map((request) => {
+                const raw = String(request?.status || "IN_PROGRESS").toLowerCase();
+                const product = request.productId ? productMap.get(request.productId) || null : null;
+                return {
+                  id: request.id,
+                  siteRequestId: request.siteRequestId,
+                  siteId: request.siteId,
+                  productId: request.productId,
+                  nominalId: request.nominalId ?? null,
+                  nominal_id: request.nominalId ?? null,
+                  qty: request.qty,
+                  status: raw === "pending" ? "in_progress" : raw,
+                  priority: request.priority,
+                  stageName: request.stageName,
+                  stageWiseQty: request.stageWiseQty,
+                  stage_wise_qty: request.stageWiseQty,
+                  createdAt: request.createdAt,
+                  updatedAt: request.updatedAt,
+                  product
+                };
+              })
+            });
+          }
+          const hydrated = await Promise.all(rows.map((r) => hydrateRequest(r)));
+          return sendSiteOpsResponse(req, res, {
+            status: 200,
+            data: hydrated.map(serializeRequest)
+          });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Failed to fetch site requests",
+            error: error.message
+          });
+        }
+      },
+      getRequestsByStageNameFromBody: async (req, res) => {
+        try {
+          const body = req.body || {};
+          const stageName = normalizeStageName(body.stageName);
+          const siteId = body.siteId != null ? Number(body.siteId) : null;
+          if (Number.isFinite(siteId) && siteId > 0) {
+            if (!await ensureSiteAccess(req, res, siteId)) return;
+          }
+          const pageParam = body.page ?? req.query?.page;
+          const limitParam = body.limit ?? req.query?.limit;
+          const usePagination = pageParam != null || limitParam != null;
+          const statusFilterRaw = String(body.status || "").trim();
+          const statusFilter = statusFilterRaw ? normalizeStatus(statusFilterRaw) : null;
+          const priorityFilter = String(body.priority || "").trim().toLowerCase();
+          const search = String(body.search || "").trim();
+          const constructionStage = String(
+            body.stageFilter || body.constructionStage || ""
+          ).trim();
+          const conditions = [];
+          if (Number.isFinite(siteId) && siteId > 0) {
+            conditions.push((0, import_drizzle_orm28.eq)(materialRequests.siteId, siteId));
+          }
+          if (stageName) {
+            conditions.push(
+              (0, import_drizzle_orm28.or)(
+                (0, import_drizzle_orm28.eq)(materialRequests.stageName, stageName),
+                import_drizzle_orm28.sql`EXISTS (
+              SELECT 1 FROM request_stages rs
+              WHERE rs.request_id = ${materialRequests.id}
+                AND rs.stage_name = ${stageName}
+            )`
+              )
+            );
+          }
+          if (priorityFilter && VALID_PRIORITIES.includes(priorityFilter)) {
+            conditions.push((0, import_drizzle_orm28.eq)(materialRequests.priority, priorityFilter));
+          }
+          if (constructionStage) {
+            conditions.push(
+              import_drizzle_orm28.sql`${materialRequests.stageWiseQty} ? ${constructionStage}`
+            );
+          }
+          if (search) {
+            const searchNum = Number(search);
+            const searchConds = [
+              import_drizzle_orm28.sql`EXISTS (
+            SELECT 1 FROM products_inventory p
+            WHERE p.id = ${materialRequests.productId}
+              AND p.name ILIKE ${`%${search}%`}
+          )`,
+              import_drizzle_orm28.sql`EXISTS (
+            SELECT 1 FROM construction_sites s
+            WHERE s.id = ${materialRequests.siteId}
+              AND s.name ILIKE ${`%${search}%`}
+          )`
+            ];
+            if (Number.isFinite(searchNum) && searchNum > 0) {
+              searchConds.push((0, import_drizzle_orm28.eq)(materialRequests.siteRequestId, searchNum));
+              searchConds.push((0, import_drizzle_orm28.eq)(materialRequests.id, searchNum));
+            }
+            conditions.push((0, import_drizzle_orm28.or)(...searchConds));
+          }
+          const tabWhere = conditions.length ? (0, import_drizzle_orm28.and)(...conditions) : void 0;
+          const listConditions = [...conditions];
+          if (statusFilter) {
+            listConditions.push((0, import_drizzle_orm28.eq)(materialRequests.status, statusFilter));
+          }
+          const listWhere = listConditions.length ? (0, import_drizzle_orm28.and)(...listConditions) : void 0;
+          if (!usePagination) {
+            const rows = await db.select().from(materialRequests).where(listWhere).orderBy((0, import_drizzle_orm28.desc)(materialRequests.createdAt));
+            const hydrated2 = await Promise.all(rows.map((r) => hydrateRequest(r)));
+            return sendSiteOpsResponse(req, res, {
+              status: 200,
+              data: hydrated2.map(serializeRequest)
+            });
+          }
+          const page = Math.max(1, parseInt(String(pageParam), 10) || 1);
+          const limit = Math.min(100, Math.max(1, parseInt(String(limitParam), 10) || 10));
+          const [totalRow] = await db.select({ value: (0, import_drizzle_orm28.count)() }).from(materialRequests).where(listWhere);
+          const total = Number(totalRow?.value || 0);
+          const totalPages = Math.max(1, Math.ceil(total / limit) || 1);
+          const safePage = Math.min(page, totalPages);
+          const skip = (safePage - 1) * limit;
+          const pageRows = await db.select().from(materialRequests).where(listWhere).orderBy((0, import_drizzle_orm28.desc)(materialRequests.createdAt)).limit(limit).offset(skip);
+          const statusGroups = await db.select({
+            status: materialRequests.status,
+            cnt: (0, import_drizzle_orm28.count)()
+          }).from(materialRequests).where(tabWhere).groupBy(materialRequests.status);
+          const statusCounts = {
+            all: 0,
+            pending: 0,
+            in_progress: 0,
+            approved: 0,
+            rejected: 0,
+            completed: 0,
+            conflict: 0
+          };
+          statusGroups.forEach((row) => {
+            const key = String(row.status || "").toLowerCase().replace(/\s+/g, "_");
+            const c = Number(row.cnt || 0);
+            statusCounts.all += c;
+            if (Object.prototype.hasOwnProperty.call(statusCounts, key)) {
+              statusCounts[key] = c;
+            }
+          });
+          const hydrated = await Promise.all(pageRows.map((r) => hydrateRequest(r)));
+          return sendSiteOpsResponse(req, res, {
+            status: 200,
+            message: "Requests fetched successfully",
+            data: {
+              items: hydrated.map(serializeRequest),
+              pagination: {
+                page: safePage,
+                limit,
+                total,
+                totalPages,
+                from: total === 0 ? 0 : skip + 1,
+                to: Math.min(skip + pageRows.length, total)
+              },
+              statusCounts
+            }
+          });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Failed to fetch requests by stage",
+            error: error.message
+          });
+        }
+      },
+      recalculateSiteUsage: async (req, res) => {
+        try {
+          const siteId = Number(req.params.siteId);
+          if (!Number.isFinite(siteId) || siteId <= 0) {
+            return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid siteId" });
+          }
+          if (!await ensureSiteAccess(req, res, siteId)) return;
+          await recalculateSiteStageUsage(siteId);
+          const [[stageMaterial], [materialTotal]] = await Promise.all([
+            db.select().from(stageMaterials).where((0, import_drizzle_orm28.eq)(stageMaterials.siteId, siteId)).limit(1),
+            db.select().from(materialTotals).where((0, import_drizzle_orm28.eq)(materialTotals.siteId, siteId)).limit(1)
+          ]);
+          return sendSiteOpsResponse(req, res, {
+            status: 200,
+            message: "Site material usage recalculated",
+            data: {
+              stageMaterial: stageMaterial || null,
+              materialTotal: materialTotal || null
+            }
+          });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Failed to recalculate site material usage",
+            error: error.message
+          });
+        }
+      }
+    };
+  }
+});
+
+// src/site-ops/services/fulfillmentService.ts
+async function ensureRequestAccess(req, res, requestId) {
+  const [row] = await db.select({ id: materialRequests.id, siteId: materialRequests.siteId }).from(materialRequests).where((0, import_drizzle_orm29.eq)(materialRequests.id, requestId)).limit(1);
+  if (!row) {
+    sendSiteOpsResponse(req, res, { status: 404, message: "Request not found" });
+    return null;
+  }
+  const allowed = await canUserAccessSite({
+    userId: String(req.siteOpsUser?.id || ""),
+    role: String(req.siteOpsUser?.role || ""),
+    siteId: row.siteId
+  });
+  if (!allowed) {
+    sendSiteOpsResponse(req, res, {
+      status: 403,
+      message: "You do not have access to this site's material requests"
+    });
+    return null;
+  }
+  return row;
+}
+async function loadFulfillmentsForRequest(requestId) {
+  const rows = await db.select().from(materialRequestFulfillments).where((0, import_drizzle_orm29.eq)(materialRequestFulfillments.materialRequestId, requestId)).orderBy((0, import_drizzle_orm29.desc)(materialRequestFulfillments.createdAt));
+  const txnIds = [
+    ...new Set(
+      rows.flatMap((r) => [r.transactionId, r.saleTransactionId]).filter(Boolean)
+    )
+  ];
+  const txnRows = txnIds.length ? await db.select().from(transactions).where((0, import_drizzle_orm29.inArray)(transactions.id, txnIds)) : [];
+  const txnMap = new Map(txnRows.map((t) => [t.id, t]));
+  return rows.map(
+    (r) => serializeFulfillment(
+      r,
+      txnMap.get(r.transactionId),
+      r.saleTransactionId ? txnMap.get(r.saleTransactionId) : null
+    )
+  );
+}
+async function approveAccountStageForRequest(opts) {
+  const { requestId, actorId, note, productId, deliveredQty } = opts;
+  const stages2 = await db.select().from(requestStages).where((0, import_drizzle_orm29.eq)(requestStages.requestId, requestId));
+  const [mr] = await db.select().from(materialRequests).where((0, import_drizzle_orm29.eq)(materialRequests.id, requestId)).limit(1);
+  const account = stages2.find((s) => String(s.stageName).toUpperCase() === "ACCOUNT");
+  const purchaser = stages2.find(
+    (s) => String(s.stageName).toUpperCase() === "PURCHASER"
+  );
+  const receiving = stages2.find(
+    (s) => String(s.stageName).toUpperCase() === "RECEIVING"
+  );
+  const now = /* @__PURE__ */ new Date();
+  const delivered = deliveredQty != null && Number.isFinite(Number(deliveredQty)) ? Number(deliveredQty) : null;
+  const purchaserNote = (delivered != null && delivered > 0 ? `Purchaser auto-approved via Direct Delivery (released qty ${delivered}). ${note}` : `Purchaser auto-approved via Direct Delivery. ${note}`).trim();
+  if (account) {
+    const alreadyApproved = String(account.status || "").toUpperCase() === "APPROVED";
+    if (!alreadyApproved) {
+      await db.update(requestStages).set({
+        status: "APPROVED",
+        comment: note,
+        userId: actorId,
+        forwardAt: now
+      }).where((0, import_drizzle_orm29.eq)(requestStages.id, account.id));
+    } else if (note && !String(account.comment || "").includes("Direct Delivery")) {
+      await db.update(requestStages).set({
+        comment: [account.comment, note].filter(Boolean).join("\n")
+      }).where((0, import_drizzle_orm29.eq)(requestStages.id, account.id));
+    }
+  } else {
+    await db.insert(requestStages).values({
+      requestId,
+      stageName: "ACCOUNT",
+      status: "APPROVED",
+      comment: note,
+      userId: actorId,
+      forwardAt: now,
+      receivedAt: now
+    });
+  }
+  if (purchaser) {
+    const purchaserApproved = String(purchaser.status || "").toUpperCase() === "APPROVED";
+    await db.update(requestStages).set({
+      status: "APPROVED",
+      comment: purchaserApproved ? [purchaser.comment, purchaserNote].filter(Boolean).join("\n") : purchaserNote,
+      userId: actorId,
+      forwardAt: now,
+      receivedAt: purchaser.receivedAt || now
+    }).where((0, import_drizzle_orm29.eq)(requestStages.id, purchaser.id));
+  } else {
+    await db.insert(requestStages).values({
+      requestId,
+      stageName: "PURCHASER",
+      status: "APPROVED",
+      comment: purchaserNote,
+      userId: actorId,
+      receivedAt: now,
+      forwardAt: now
+    });
+  }
+  if (receiving) {
+    if (!receiving.receivedAt) {
+      await db.update(requestStages).set({ receivedAt: now }).where((0, import_drizzle_orm29.eq)(requestStages.id, receiving.id));
+    }
+  } else {
+    await db.insert(requestStages).values({
+      requestId,
+      stageName: "RECEIVING",
+      status: "PENDING",
+      comment: "",
+      userId: actorId,
+      receivedAt: now
+    });
+  }
+  const requestedQty = Number(mr?.qty || 0);
+  const currentReleased = Number(mr?.releasedQty || 0);
+  const fromDelivery = delivered != null && Number.isFinite(delivered) && delivered > 0 ? delivered : null;
+  const nextReleased = Math.max(
+    currentReleased,
+    fromDelivery != null ? fromDelivery : 0,
+    Number.isFinite(requestedQty) && requestedQty > 0 && fromDelivery == null ? requestedQty : 0
+  );
+  const mrPatch = {
+    status: "IN_PROGRESS",
+    updatedAt: now
+  };
+  if (Number.isFinite(nextReleased) && nextReleased > 0) {
+    mrPatch.releasedQty = nextReleased;
+  }
+  if (!mr?.productId && productId) {
+    mrPatch.productId = String(productId);
+  }
+  await db.update(materialRequests).set(mrPatch).where((0, import_drizzle_orm29.eq)(materialRequests.id, requestId));
+  return {
+    releasedQty: nextReleased,
+    productId: mrPatch.productId || mr?.productId || null,
+    deliveredQty: fromDelivery
+  };
+}
+var import_drizzle_orm29, serializeFulfillment, fulfillmentService;
+var init_fulfillmentService = __esm({
+  "src/site-ops/services/fulfillmentService.ts"() {
+    "use strict";
+    import_drizzle_orm29 = require("drizzle-orm");
+    init_db();
+    init_schema();
+    init_site_ops_schema();
+    init_response();
+    init_utils();
+    serializeFulfillment = (row, txn, saleTxn) => ({
+      id: row.id,
+      materialRequestId: row.materialRequestId,
+      material_request_id: row.materialRequestId,
+      transactionId: row.transactionId,
+      transaction_id: row.transactionId,
+      saleTransactionId: row.saleTransactionId ?? null,
+      sale_transaction_id: row.saleTransactionId ?? null,
+      status: row.status,
+      note: row.note ?? null,
+      createdBy: row.createdBy ?? null,
+      created_by: row.createdBy ?? null,
+      createdAt: row.createdAt,
+      created_at: row.createdAt,
+      transaction: txn ? {
+        id: txn.id,
+        txn_uid: txn.txn_uid,
+        type: txn.type,
+        total_amount: txn.total_amount,
+        purchase_invoice_number: txn.purchase_invoice_number,
+        date: txn.date,
+        account_payable_id: txn.account_payable_id,
+        account_receivable_id: txn.account_receivable_id,
+        company_id: txn.company_id
+      } : null,
+      saleTransaction: saleTxn ? {
+        id: saleTxn.id,
+        txn_uid: saleTxn.txn_uid,
+        type: saleTxn.type,
+        total_amount: saleTxn.total_amount,
+        sale_invoice_number: saleTxn.sale_invoice_number,
+        date: saleTxn.date
+      } : null
+    });
+    fulfillmentService = {
+      listForRequest: async (req, res) => {
+        try {
+          const requestId = Number(req.params.id);
+          if (!Number.isFinite(requestId) || requestId <= 0) {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "Invalid request id"
+            });
+          }
+          if (!await ensureRequestAccess(req, res, requestId)) return;
+          const data = await loadFulfillmentsForRequest(requestId);
+          return sendSiteOpsResponse(req, res, { status: 200, data });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Failed to list fulfillments",
+            error: error.message
+          });
+        }
+      },
+      /**
+       * After Procure Direct Delivery is saved:
+       * create fulfillment row + auto-approve ACCOUNT with delivery details.
+       */
+      completeFromDirectDelivery: async (req, res) => {
+        try {
+          const requestId = Number(req.params.id);
+          const body = req.body || {};
+          const transactionId = String(body.transactionId || body.transaction_id || "").trim();
+          const saleTransactionId = String(
+            body.saleTransactionId || body.sale_transaction_id || ""
+          ).trim();
+          const noteFromBody = String(body.note || "").trim();
+          if (!Number.isFinite(requestId) || requestId <= 0 || !transactionId) {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "material request id and transactionId are required"
+            });
+          }
+          if (!await ensureRequestAccess(req, res, requestId)) return;
+          const actorId = coerceUserId(req.siteOpsUser?.id);
+          if (!actorId) {
+            return sendSiteOpsResponse(req, res, {
+              status: 401,
+              message: "Authenticated user required"
+            });
+          }
+          const [purchaseTxn] = await db.select().from(transactions).where((0, import_drizzle_orm29.eq)(transactions.id, transactionId)).limit(1);
+          if (!purchaseTxn) {
+            return sendSiteOpsResponse(req, res, {
+              status: 404,
+              message: "Direct Delivery transaction not found"
+            });
+          }
+          const txnType = String(purchaseTxn.type || "");
+          if (txnType !== "dispatch_purchase" && !(txnType === "purchase" && String(purchaseTxn.stock_destination || "") === "client")) {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "Only Direct Delivery (dispatch) purchases can fulfill a material request"
+            });
+          }
+          const [existing] = await db.select().from(materialRequestFulfillments).where((0, import_drizzle_orm29.eq)(materialRequestFulfillments.transactionId, transactionId)).limit(1);
+          if (existing && existing.materialRequestId !== requestId) {
+            return sendSiteOpsResponse(req, res, {
+              status: 409,
+              message: "This Direct Delivery is already linked to another request"
+            });
+          }
+          const invoice = purchaseTxn.purchase_invoice_number || purchaseTxn.txn_uid || transactionId;
+          const autoNote = noteFromBody || `Direct Delivery ${invoice} posted (txn ${purchaseTxn.txn_uid || transactionId})`;
+          let fulfillmentRow = existing;
+          if (!fulfillmentRow) {
+            const [created] = await db.insert(materialRequestFulfillments).values({
+              materialRequestId: requestId,
+              transactionId,
+              saleTransactionId: saleTransactionId || null,
+              status: "posted",
+              note: autoNote,
+              createdBy: actorId
+            }).returning();
+            fulfillmentRow = created;
+          } else {
+            const [updated] = await db.update(materialRequestFulfillments).set({
+              saleTransactionId: saleTransactionId || fulfillmentRow.saleTransactionId || null,
+              status: "posted",
+              note: autoNote,
+              updatedAt: /* @__PURE__ */ new Date()
+            }).where((0, import_drizzle_orm29.eq)(materialRequestFulfillments.id, fulfillmentRow.id)).returning();
+            fulfillmentRow = updated;
+          }
+          const ddLines = await db.select({
+            product_id: transactionProductJunction.product_id,
+            quantity: transactionProductJunction.quantity
+          }).from(transactionProductJunction).where((0, import_drizzle_orm29.eq)(transactionProductJunction.transaction_id, transactionId));
+          const [mrBefore] = await db.select({
+            productId: materialRequests.productId,
+            qty: materialRequests.qty
+          }).from(materialRequests).where((0, import_drizzle_orm29.eq)(materialRequests.id, requestId)).limit(1);
+          let fulfilledProductId = mrBefore?.productId ? String(mrBefore.productId) : null;
+          let deliveredQty = 0;
+          for (const line of ddLines) {
+            const q = Number(line.quantity || 0);
+            if (!Number.isFinite(q) || q <= 0) continue;
+            if (fulfilledProductId && String(line.product_id) === fulfilledProductId) {
+              deliveredQty += q;
+            } else if (!fulfilledProductId) {
+              fulfilledProductId = String(line.product_id);
+              deliveredQty += q;
+            }
+          }
+          if ((!deliveredQty || deliveredQty <= 0) && ddLines.length > 0) {
+            fulfilledProductId = String(ddLines[0].product_id);
+            deliveredQty = ddLines.reduce(
+              (sum, line) => sum + (Number(line.quantity || 0) || 0),
+              0
+            );
+          }
+          const approval = await approveAccountStageForRequest({
+            requestId,
+            actorId,
+            note: autoNote,
+            productId: fulfilledProductId,
+            deliveredQty: deliveredQty > 0 ? deliveredQty : null
+          });
+          const fulfillments = await loadFulfillmentsForRequest(requestId);
+          const [mr] = await db.select().from(materialRequests).where((0, import_drizzle_orm29.eq)(materialRequests.id, requestId)).limit(1);
+          if (mr?.siteId) {
+            try {
+              const { recalculateSiteStageUsage: recalculateSiteStageUsage2 } = await Promise.resolve().then(() => (init_requestsService(), requestsService_exports));
+              await recalculateSiteStageUsage2(Number(mr.siteId));
+            } catch (recalcError) {
+              console.error(
+                `[fulfillment] recalculateSiteStageUsage failed for site ${mr.siteId}:`,
+                recalcError
+              );
+            }
+          }
+          return sendSiteOpsResponse(req, res, {
+            status: 200,
+            message: "Direct Delivery linked; Account and Purchaser stages approved",
+            data: {
+              fulfillment: serializeFulfillment(
+                fulfillmentRow,
+                purchaseTxn,
+                null
+              ),
+              fulfillments,
+              requestId,
+              material_request_id: requestId,
+              accountApproved: true,
+              purchaserApproved: true,
+              releasedQty: approval?.releasedQty ?? mr?.releasedQty ?? null,
+              deliveredQty: approval?.deliveredQty ?? deliveredQty ?? null,
+              productId: approval?.productId ?? mr?.productId ?? null,
+              requestStatus: mr?.status || null
+            }
+          });
+        } catch (error) {
+          console.error("[fulfillment] completeFromDirectDelivery failed:", error);
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Failed to link Direct Delivery",
+            error: error.message
+          });
+        }
+      },
+      /** Prefill helpers for opening Direct Delivery from ACCOUNT step. */
+      getDispatchContext: async (req, res) => {
+        try {
+          const requestId = Number(req.params.id);
+          if (!Number.isFinite(requestId) || requestId <= 0) {
+            return sendSiteOpsResponse(req, res, {
+              status: 400,
+              message: "Invalid request id"
+            });
+          }
+          if (!await ensureRequestAccess(req, res, requestId)) return;
+          const [mr] = await db.select().from(materialRequests).where((0, import_drizzle_orm29.eq)(materialRequests.id, requestId)).limit(1);
+          if (!mr) {
+            return sendSiteOpsResponse(req, res, {
+              status: 404,
+              message: "Request not found"
+            });
+          }
+          const [site] = await db.select({
+            id: constructionSites.id,
+            name: constructionSites.name,
+            accountReceivableId: constructionSites.accountReceivableId
+          }).from(constructionSites).where((0, import_drizzle_orm29.eq)(constructionSites.id, mr.siteId)).limit(1);
+          const fulfillments = await loadFulfillmentsForRequest(requestId);
+          let materialName = null;
+          const productId = mr.productId ? String(mr.productId) : null;
+          const nominalId = mr.nominalId != null && Number.isFinite(Number(mr.nominalId)) ? Number(mr.nominalId) : null;
+          const matchingProductIds = /* @__PURE__ */ new Set();
+          const preferredCompanyIds = /* @__PURE__ */ new Set();
+          if (productId) matchingProductIds.add(productId);
+          const rememberSku = (row) => {
+            if (row.id) matchingProductIds.add(String(row.id));
+            if (row.company_id) preferredCompanyIds.add(String(row.company_id));
+          };
+          if (productId) {
+            const [prod] = await db.select({
+              id: productsInventory.id,
+              name: productsInventory.name,
+              brand: productsInventory.brand,
+              nominal_id: productsInventory.nominal_id,
+              company_id: productsInventory.company_id
+            }).from(productsInventory).where((0, import_drizzle_orm29.eq)(productsInventory.id, productId)).limit(1);
+            if (prod) {
+              rememberSku(prod);
+              if (prod.name) {
+                materialName = prod.brand ? `${prod.brand} - ${prod.name}` : prod.name;
+              }
+            }
+            if ((nominalId == null || nominalId <= 0) && prod?.nominal_id != null && Number(prod.nominal_id) > 0) {
+              const inferredNominal = Number(prod.nominal_id);
+              const siblings = await db.select({
+                id: productsInventory.id,
+                company_id: productsInventory.company_id,
+                name: productsInventory.name,
+                brand: productsInventory.brand
+              }).from(productsInventory).where((0, import_drizzle_orm29.eq)(productsInventory.nominal_id, inferredNominal));
+              for (const row of siblings) rememberSku(row);
+            }
+          }
+          let materialUnit = null;
+          if (nominalId != null && nominalId > 0) {
+            const [nom] = await db.select({ name: productNominals.name, unit: productNominals.unit }).from(productNominals).where((0, import_drizzle_orm29.eq)(productNominals.id, nominalId)).limit(1);
+            if (!materialName && nom?.name) materialName = nom.name;
+            if (nom?.unit) materialUnit = nom.unit;
+            const skus = await db.select({
+              id: productsInventory.id,
+              company_id: productsInventory.company_id,
+              name: productsInventory.name,
+              brand: productsInventory.brand
+            }).from(productsInventory).where((0, import_drizzle_orm29.eq)(productsInventory.nominal_id, nominalId));
+            for (const row of skus) rememberSku(row);
+          }
+          return sendSiteOpsResponse(req, res, {
+            status: 200,
+            data: {
+              materialRequestId: mr.id,
+              siteRequestId: mr.siteRequestId,
+              siteId: mr.siteId,
+              siteName: site?.name || null,
+              accountReceivableId: site?.accountReceivableId || null,
+              productId,
+              nominalId,
+              materialName,
+              matchingProductIds: [...matchingProductIds],
+              preferredCompanyIds: [...preferredCompanyIds],
+              qty: mr.qty,
+              unit: materialUnit,
+              fulfillments,
+              hasPostedFulfillment: fulfillments.some((f) => f.status === "posted")
+            }
+          });
+        } catch (error) {
+          return sendSiteOpsResponse(req, res, {
+            status: 500,
+            message: "Failed to load dispatch context",
+            error: error.message
+          });
+        }
+      }
+    };
+  }
+});
+
 // src/main.ts
 var main_exports = {};
 __export(main_exports, {
@@ -3486,48 +5664,7 @@ var accountsService = {
 // src/controllers/accountsController.ts
 init_schema();
 var import_zod2 = require("zod");
-
-// src/utils/roleAccess.ts
-var ROLE_API = {
-  accounts: ["admin", "accountant"],
-  accounts_write: ["admin"],
-  users: ["admin"],
-  masters: ["admin", "accountant"],
-  purchases: ["admin", "accountant", "purchaser"],
-  sales: ["admin", "accountant", "seller"],
-  payments: ["admin", "accountant", "purchaser"],
-  receipts: ["admin", "accountant", "seller"],
-  ledgers: ["admin", "accountant"],
-  purchaser_site_ledger: ["admin", "accountant", "purchaser"],
-  transactions: ["admin", "accountant", "purchaser", "seller"],
-  products: ["admin", "accountant", "purchaser", "seller"]
-};
-function roleCanAccess(role, resource) {
-  if (!role) return false;
-  return ROLE_API[resource].includes(role);
-}
-function shouldMaskAccountBalances(role) {
-  return role === "accountant";
-}
-function maskAccountRecord(account) {
-  return {
-    ...account,
-    balance: null,
-    initial_balance: null
-  };
-}
-function maskAccountsList(accounts2) {
-  return accounts2.map(maskAccountRecord);
-}
-function maskAccountStats(stats) {
-  return {
-    ...stats,
-    totalBalance: null,
-    balancesMasked: true
-  };
-}
-
-// src/controllers/accountsController.ts
+init_roleAccess();
 function maybeMaskAccount(req, account) {
   if (shouldMaskAccountBalances(req.user?.role)) {
     return maskAccountRecord(account);
@@ -3858,121 +5995,8 @@ var validateUser = (req, res, next) => {
   }
 };
 
-// src/utils/jwt.ts
-var import_jsonwebtoken = __toESM(require("jsonwebtoken"), 1);
-var JWT_SECRET = process.env.JWT_SECRET || "your-secret-key-change-in-production";
-var JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || "your-refresh-secret-key-change-in-production";
-function generateAccessToken(payload) {
-  return import_jsonwebtoken.default.sign(payload, JWT_SECRET, {
-    expiresIn: "15m"
-  });
-}
-function generateRefreshToken(payload) {
-  return import_jsonwebtoken.default.sign(payload, JWT_REFRESH_SECRET, {
-    expiresIn: "7d"
-  });
-}
-function generateTokenPair(payload) {
-  return {
-    accessToken: generateAccessToken(payload),
-    refreshToken: generateRefreshToken(payload)
-  };
-}
-function verifyAccessToken(token) {
-  try {
-    return import_jsonwebtoken.default.verify(token, JWT_SECRET);
-  } catch (error) {
-    return null;
-  }
-}
-function verifyRefreshToken(token) {
-  try {
-    return import_jsonwebtoken.default.verify(token, JWT_REFRESH_SECRET);
-  } catch (error) {
-    return null;
-  }
-}
-function extractTokenFromHeader(authHeader) {
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
-    return null;
-  }
-  return authHeader.substring(7);
-}
-
-// src/middleware/auth.ts
-function authenticateToken(req, res, next) {
-  const token = extractTokenFromHeader(req.headers.authorization);
-  if (!token) {
-    return res.status(401).json({
-      success: false,
-      message: "Access token required"
-    });
-  }
-  const payload = verifyAccessToken(token);
-  if (!payload) {
-    return res.status(401).json({
-      success: false,
-      message: "Invalid or expired token"
-    });
-  }
-  req.user = {
-    userId: payload.userId,
-    email: payload.email,
-    role: payload.role
-  };
-  next();
-}
-function requireAdmin(req, res, next) {
-  if (!req.user) {
-    return res.status(401).json({
-      success: false,
-      message: "Authentication required"
-    });
-  }
-  if (req.user.role !== "admin") {
-    return res.status(403).json({
-      success: false,
-      message: "Admin access required"
-    });
-  }
-  next();
-}
-function requireRoles(...roles) {
-  return (req, res, next) => {
-    if (!req.user) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required"
-      });
-    }
-    if (!roles.includes(req.user.role)) {
-      return res.status(403).json({
-        success: false,
-        message: "Insufficient permissions"
-      });
-    }
-    next();
-  };
-}
-function requireResource(resource) {
-  return (req, res, next) => {
-    if (!req.user) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required"
-      });
-    }
-    if (!roleCanAccess(req.user.role, resource)) {
-      return res.status(403).json({
-        success: false,
-        message: "Insufficient permissions for this resource"
-      });
-    }
-    next();
-  };
-}
-
 // src/routes/accounts.ts
+init_auth();
 var router = (0, import_express.Router)();
 router.use(authenticateToken);
 router.use(requireResource("accounts"));
@@ -4879,6 +6903,7 @@ var productsController = {
 
 // src/routes/products.ts
 init_schema();
+init_auth();
 var router2 = (0, import_express2.Router)();
 router2.use(authenticateToken);
 router2.get("/", productsController.getAllProducts);
@@ -5010,6 +7035,7 @@ var productNominalsController = {
 };
 
 // src/routes/product-nominals.ts
+init_auth();
 var router3 = (0, import_express3.Router)();
 router3.use(authenticateToken);
 router3.get("/", productNominalsController.list);
@@ -5430,6 +7456,7 @@ var accountPayableProductsService = {
         construction_category: productsInventory.construction_category,
         company_id: productsInventory.company_id,
         company_name: productsInventory.company_name,
+        nominal_id: productsInventory.nominal_id,
         created_at: productsInventory.created_at,
         updated_at: productsInventory.updated_at,
         junction_id: accountPayableProductionJunction.id,
@@ -5563,9 +7590,13 @@ var accountPayableProductsService = {
         initial_balance: accountPayables.initial_balance,
         created_at: accountPayables.created_at,
         updated_at: accountPayables.updated_at
-      }).from(accountPayableProductionJunction).leftJoin(accountPayables, (0, import_drizzle_orm11.eq)(accountPayableProductionJunction.account_payable_id, accountPayables.id)).where(
-        (0, import_drizzle_orm11.or)(...productIds.map((productId) => (0, import_drizzle_orm11.eq)(accountPayableProductionJunction.product_id, productId)))
-      ).orderBy(accountPayables.name);
+      }).from(accountPayableProductionJunction).innerJoin(
+        accountPayables,
+        (0, import_drizzle_orm11.eq)(
+          accountPayableProductionJunction.account_payable_id,
+          accountPayables.id
+        )
+      ).where((0, import_drizzle_orm11.inArray)(accountPayableProductionJunction.product_id, productIds)).orderBy(accountPayables.name);
       return accountPayables2;
     } catch (error) {
       console.error("Error in getAccountPayablesByProductIds service:", error);
@@ -5954,6 +7985,7 @@ var accountPayablesController = {
 
 // src/routes/account-payables.ts
 init_schema();
+init_auth();
 var router4 = (0, import_express4.Router)();
 router4.use(authenticateToken);
 router4.get("/", accountPayablesController.getAllAccountPayables);
@@ -6127,6 +8159,7 @@ var batchInventoryController = {
 };
 
 // src/routes/batch-inventory.ts
+init_auth();
 var router5 = (0, import_express5.Router)();
 router5.use(authenticateToken);
 router5.get("/", batchInventoryController.getAllBatches);
@@ -6324,6 +8357,7 @@ var accountPayableProductsController = {
 
 // src/routes/account-payable-products.ts
 init_schema();
+init_auth();
 var router6 = (0, import_express6.Router)();
 router6.use(authenticateToken);
 router6.get("/", accountPayableProductsController.getAllAccountPayableProducts);
@@ -6970,6 +9004,7 @@ var accountReceivablesController = {
 
 // src/routes/account-receivables.ts
 init_schema();
+init_auth();
 var router7 = (0, import_express7.Router)();
 router7.use(authenticateToken);
 router7.get("/", accountReceivablesController.getAllAccountReceivables);
@@ -7352,6 +9387,7 @@ var purchasersController = {
 
 // src/routes/purchasers.ts
 init_schema();
+init_auth();
 var router8 = (0, import_express8.Router)();
 router8.use(authenticateToken);
 router8.get("/", purchasersController.getAllPurchasers);
@@ -7783,6 +9819,7 @@ var purchaserProductsController = {
 
 // src/routes/purchaser-products.ts
 init_schema();
+init_auth();
 var router9 = (0, import_express9.Router)();
 router9.use(authenticateToken);
 router9.get("/", purchaserProductsController.getAllPurchaserProducts);
@@ -7953,6 +9990,7 @@ var purchaserAccountPayablesController = {
 
 // src/routes/purchaser-account-payables.ts
 init_schema();
+init_auth();
 var router10 = (0, import_express10.Router)();
 router10.use(authenticateToken);
 router10.get("/", purchaserAccountPayablesController.getAllPurchaserAccountPayables);
@@ -8283,6 +10321,7 @@ var invoicesController = {
 
 // src/routes/invoices.ts
 init_schema();
+init_auth();
 var router11 = (0, import_express11.Router)();
 router11.use(authenticateToken);
 router11.get("/", invoicesController.getAllInvoices);
@@ -8634,6 +10673,7 @@ var invoiceProductsController = {
 
 // src/routes/invoice-products.ts
 init_schema();
+init_auth();
 var router12 = (0, import_express12.Router)();
 router12.use(authenticateToken);
 router12.get("/", invoiceProductsController.getAllInvoiceProducts);
@@ -10847,7 +12887,10 @@ var transactionsService = {
           const lineDiscountPerUnit = Number(productCalc.discountPerUnit) || 0;
           const lineFreightAmount = freightPerUnitAll * purchaseQuantity;
           const newQuantity = stockDestination === "warehouse" ? currentQuantity + purchaseQuantity : currentQuantity;
-          const batchNumber = await batchInventoryService.generateBatchNumber(productCalc.product_id);
+          const batchNumber = await batchInventoryService.generateBatchNumber(
+            productCalc.product_id,
+            tx
+          );
           const batchData = {
             product_id: productCalc.product_id,
             batch_number: batchNumber,
@@ -12111,7 +14154,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
             outboundNote = `cleared ${split.amount.toFixed(2)} (Case 1: remittance to vendor = company+client; vendor share absorbed)`;
           }
         }
-        const desc24 = [
+        const desc25 = [
           title,
           outboundNote,
           `total ${split.amount.toFixed(2)}`,
@@ -12146,7 +14189,7 @@ Return freight loss (company paid): ${returnFreightLoss.toFixed(2)}${clientShare
           opening_balance: sourceId ? opening.toFixed(2) : void 0,
           closing_balance: sourceId ? closing.toFixed(2) : void 0,
           mode_of_payment: payload.mode_of_payment || "cash",
-          description: desc24,
+          description: desc25,
           stock_destination: "client",
           profit_loss: companyLoss !== 0 ? companyLoss.toFixed(2) : void 0,
           user_id: payload.user_id || void 0
@@ -13055,6 +15098,7 @@ var transactionsController = {
 };
 
 // src/routes/transactions.ts
+init_auth();
 var router13 = (0, import_express13.Router)();
 router13.use(authenticateToken);
 router13.get("/", transactionsController.getAllTransactions);
@@ -13090,6 +15134,7 @@ var import_express14 = require("express");
 init_db();
 init_schema();
 var import_drizzle_orm19 = require("drizzle-orm");
+init_jwt();
 var authService = {
   // Login with email or phone
   async login(identifier, password) {
@@ -13348,6 +15393,7 @@ var authController = {
 };
 
 // src/routes/auth.ts
+init_auth();
 var router14 = (0, import_express14.Router)();
 router14.post("/login", authController.login);
 router14.post("/refresh", authController.refreshToken);
@@ -13753,6 +15799,7 @@ var usersController = {
 };
 
 // src/routes/users.ts
+init_auth();
 var router15 = (0, import_express15.Router)();
 router15.get(
   "/accountants",
@@ -13937,6 +15984,7 @@ var companiesController = {
 
 // src/routes/companies.ts
 init_schema();
+init_auth();
 var router16 = (0, import_express16.Router)();
 router16.use(authenticateToken);
 router16.get("/", companiesController.getAllCompanies);
@@ -14289,6 +16337,7 @@ var agenciesController = {
 
 // src/routes/agencies.ts
 init_schema();
+init_auth();
 var router17 = (0, import_express17.Router)();
 router17.use(authenticateToken);
 router17.get("/", agenciesController.getAllAgencies);
@@ -14432,6 +16481,7 @@ var dashboardController = {
 };
 
 // src/routes/dashboard.ts
+init_auth();
 var router18 = (0, import_express18.Router)();
 router18.use(authenticateToken);
 router18.get("/company-party-balances", dashboardController.getCompanyPartyBalances);
@@ -14439,6 +16489,7 @@ var dashboard_default = router18;
 
 // src/routes/admin-migration.ts
 var import_express19 = require("express");
+init_auth();
 
 // src/services/migrationBalancesService.ts
 init_schema();
@@ -15088,221 +17139,16 @@ var admin_migration_default = router19;
 
 // src/site-ops/routes/site.ts
 var import_express20 = require("express");
-
-// src/site-ops/middleware.ts
-function mapProcureRoleToSiteOps(role) {
-  const r = String(role || "").trim().toLowerCase().replace(/\s+/g, "_");
-  if (r === "accountant" || r === "account") return "account";
-  if (r === "super_admin") return "admin";
-  if (r === "admin" || r === "director" || r === "purchaser" || r === "seller" || r === "qa" || r === "supervisor" || r === "sr_engineer") {
-    return r;
-  }
-  return r || "seller";
-}
-function isSiteOpsAdmin(role) {
-  return mapProcureRoleToSiteOps(role) === "admin";
-}
-function hasAnySiteOpsRole(role, allowed) {
-  const r = mapProcureRoleToSiteOps(role);
-  const allowedLower = allowed.map((a) => a.toLowerCase());
-  if (r === "admin" && (allowedLower.includes("admin") || allowedLower.includes("super_admin"))) {
-    return true;
-  }
-  if (r === "account" && (allowedLower.includes("account") || allowedLower.includes("accountant"))) {
-    return true;
-  }
-  return allowedLower.includes(r);
-}
-function siteOpsAuth(req, res, next) {
-  authenticateToken(req, res, (err) => {
-    if (err) return next(err);
-    if (!req.user) {
-      return res.status(401).json({
-        success: false,
-        message: "Authentication required"
-      });
-    }
-    const mappedRole = mapProcureRoleToSiteOps(req.user.role);
-    req.siteOpsUser = {
-      id: String(req.user.userId),
-      role: mappedRole,
-      email: req.user.email
-    };
-    req.user = {
-      ...req.user,
-      id: String(req.user.userId),
-      userId: String(req.user.userId),
-      role: mappedRole,
-      email: req.user.email
-    };
-    next();
-  });
-}
+init_middleware();
 
 // src/site-ops/services/sitesService.ts
 var import_drizzle_orm27 = require("drizzle-orm");
 init_db();
 init_schema();
 init_site_ops_schema();
-
-// src/site-ops/response.ts
-function sendSiteOpsResponse(_req, res, { data, message, status, id, error }) {
-  try {
-    const obj = { data, message, status, id };
-    if (!obj.status) obj.status = 200;
-    if (!message && data === void 0 && error === void 0) {
-      return res.status(500).json({ message: "Data/Message is required", status: 500 });
-    }
-    if (error !== void 0) obj.error = error;
-    return res.status(obj.status).json({ ...obj, token: null });
-  } catch (err) {
-    console.error("[site-ops] sendSiteOpsResponse", err);
-    return res.status(500).json({ message: "Internal Server Error", status: 500 });
-  }
-}
-
-// src/site-ops/utils.ts
-var import_drizzle_orm25 = require("drizzle-orm");
-init_db();
-init_site_ops_schema();
-init_schema();
-function coerceUserId(value) {
-  if (value === null || value === void 0 || value === "") return null;
-  const s = String(value).trim();
-  if (!s || s === "0" || s === "null" || s === "undefined") return null;
-  return s;
-}
-function getUserIds(items = []) {
-  const list = Array.isArray(items) ? items : [];
-  const ids = list.map((i) => coerceUserId(i?.userId ?? i?.ids ?? i?.id ?? i)).filter((id) => Boolean(id));
-  return [...new Set(ids)];
-}
-function toDateOrNull(value) {
-  if (!value) return null;
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? null : parsed;
-}
-function wantsTruthyQuery(value) {
-  return ["1", "true", "yes"].includes(String(value || "").trim().toLowerCase());
-}
-function mapUserRoleForFe(role) {
-  return mapProcureRoleToSiteOps(role);
-}
-function shapeAssigneeRow(row, user) {
-  return {
-    id: row.id,
-    siteId: row.siteId,
-    userId: row.userId,
-    status: row.status,
-    user: user ? {
-      id: user.id,
-      name: user.name,
-      role: mapUserRoleForFe(user.role),
-      email: user.email,
-      status: user.status
-    } : null
-  };
-}
-async function loadUsersByIds(ids) {
-  if (!ids.length) return /* @__PURE__ */ new Map();
-  const rows = await db.select({
-    id: users.id,
-    name: users.name,
-    role: users.role,
-    email: users.email,
-    status: users.status
-  }).from(users).where((0, import_drizzle_orm25.inArray)(users.id, ids));
-  return new Map(rows.map((u) => [u.id, u]));
-}
-async function hydrateSiteAssignees(siteIds) {
-  if (!siteIds.length) {
-    return {
-      supervisors: [],
-      purchasers: [],
-      seniorEngineers: []
-    };
-  }
-  const [supervisors, seniorEngineers] = await Promise.all([
-    db.select().from(siteSupervisors).where((0, import_drizzle_orm25.inArray)(siteSupervisors.siteId, siteIds)),
-    db.select().from(siteSeniorEngineers).where((0, import_drizzle_orm25.inArray)(siteSeniorEngineers.siteId, siteIds))
-  ]);
-  const userIds = [
-    ...supervisors.map((s) => s.userId),
-    ...seniorEngineers.map((s) => s.userId)
-  ];
-  const userMap = await loadUsersByIds([...new Set(userIds)]);
-  return {
-    supervisors: supervisors.map((s) => shapeAssigneeRow(s, userMap.get(s.userId))),
-    purchasers: [],
-    seniorEngineers: seniorEngineers.map(
-      (s) => shapeAssigneeRow(s, userMap.get(s.userId))
-    )
-  };
-}
-async function attachAssigneesToSites(sites) {
-  if (!sites.length) return sites;
-  const all = await hydrateSiteAssignees(sites.map((s) => s.id));
-  return sites.map((site) => ({
-    ...site,
-    supervisors: all.supervisors.filter((s) => s.siteId === site.id),
-    purchasers: all.purchasers.filter((p) => p.siteId === site.id),
-    seniorEngineers: all.seniorEngineers.filter((s) => s.siteId === site.id)
-  }));
-}
-async function getAssignedSiteIdsForUser(userId) {
-  if (!userId) return [];
-  const [sup, se] = await Promise.all([
-    db.select({ siteId: siteSupervisors.siteId }).from(siteSupervisors).where((0, import_drizzle_orm25.eq)(siteSupervisors.userId, userId)),
-    db.select({ siteId: siteSeniorEngineers.siteId }).from(siteSeniorEngineers).where((0, import_drizzle_orm25.eq)(siteSeniorEngineers.userId, userId))
-  ]);
-  return [
-    .../* @__PURE__ */ new Set([...sup.map((r) => r.siteId), ...se.map((r) => r.siteId)])
-  ];
-}
-async function canUserAccessSite(opts) {
-  const { userId, role, siteId } = opts;
-  if (!userId || !Number.isFinite(siteId)) return false;
-  if (isSiteOpsAdmin(role) || ["account", "qa", "seller", "purchaser"].includes(mapProcureRoleToSiteOps(role))) {
-    return true;
-  }
-  const r = mapProcureRoleToSiteOps(role);
-  if (r === "director") {
-    const assigned = await getAssignedSiteIdsForUser(userId);
-    return assigned.includes(siteId);
-  }
-  if (r === "supervisor") {
-    const [row] = await db.select({ id: siteSupervisors.id }).from(siteSupervisors).where((0, import_drizzle_orm25.and)((0, import_drizzle_orm25.eq)(siteSupervisors.siteId, siteId), (0, import_drizzle_orm25.eq)(siteSupervisors.userId, userId))).limit(1);
-    return Boolean(row);
-  }
-  if (r === "sr_engineer" || r === "site_engineer") {
-    const [row] = await db.select({ id: siteSeniorEngineers.id }).from(siteSeniorEngineers).where(
-      (0, import_drizzle_orm25.and)((0, import_drizzle_orm25.eq)(siteSeniorEngineers.siteId, siteId), (0, import_drizzle_orm25.eq)(siteSeniorEngineers.userId, userId))
-    ).limit(1);
-    return Boolean(row);
-  }
-  return false;
-}
-async function siteExists(siteId) {
-  const [row] = await db.select({ id: constructionSites.id }).from(constructionSites).where((0, import_drizzle_orm25.eq)(constructionSites.id, siteId)).limit(1);
-  return Boolean(row);
-}
-function normalizeDateOnly(input) {
-  if (!input) {
-    const now = /* @__PURE__ */ new Date();
-    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  }
-  const raw = String(input).trim();
-  const ymd = /^(\d{4})-(\d{2})-(\d{2})/.exec(raw);
-  if (ymd) {
-    return new Date(Date.UTC(Number(ymd[1]), Number(ymd[2]) - 1, Number(ymd[3])));
-  }
-  const date2 = new Date(raw);
-  if (Number.isNaN(date2.getTime())) return null;
-  return new Date(Date.UTC(date2.getUTCFullYear(), date2.getUTCMonth(), date2.getUTCDate()));
-}
-function ilikeEquals(column, value) {
-  return import_drizzle_orm25.sql`LOWER(${column}) = ${value.toLowerCase()}`;
-}
+init_middleware();
+init_response();
+init_utils();
 
 // src/site-ops/services/procurePurchaserNominalScope.ts
 var import_drizzle_orm26 = require("drizzle-orm");
@@ -15485,6 +17331,10 @@ var seedSiteStagesFromPlotSize = async (siteId, plotSizeName) => {
         productId,
         qty: safeQty,
         used_qty: 0,
+        approved_qty: 0,
+        reserved_qty: 0,
+        remaining_material: safeQty,
+        available_pool: safeQty,
         purchase_qty: 0,
         rate,
         amount
@@ -16206,1190 +18056,9 @@ var site_default = router20;
 // src/site-ops/routes/request.ts
 var import_express21 = require("express");
 var import_multer = __toESM(require("multer"), 1);
-
-// src/site-ops/services/requestsService.ts
-var import_drizzle_orm28 = require("drizzle-orm");
-init_db();
-init_schema();
-init_site_ops_schema();
-var coerceInventoryProductId = (value) => {
-  const id = String(value ?? "").trim();
-  return id || null;
-};
-var STAGE_NAMES = [
-  "QA",
-  "ACCOUNT",
-  "PURCHASER",
-  "SUPERVISOR",
-  "RECEIVING",
-  "PURCHASER_REISSUE",
-  "RECEIVING_REISSUE"
-];
-var toFloat = (v) => {
-  if (v === null || v === void 0 || v === "") return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-};
-var VALID_PRIORITIES = ["low", "medium", "high"];
-var STEEL_SIZE_FACTOR = {
-  8: 1.2125,
-  6: 0.6825,
-  5: 0.47,
-  4: 0.3,
-  3: 0.175,
-  2: 0.09
-};
-var roundSteelQty = (value) => Number((Number(value || 0) + Number.EPSILON).toFixed(2));
-var normalizeStatus = (status) => {
-  if (!status) return "IN_PROGRESS";
-  const value = String(status).toUpperCase().replace(/[\s-]+/g, "_");
-  if (value === "PENDING") return "IN_PROGRESS";
-  const allowed = [
-    "PENDING",
-    "IN_PROGRESS",
-    "APPROVED",
-    "REJECTED",
-    "COMPLETED",
-    "CONFLICT"
-  ];
-  return allowed.includes(value) ? value : "IN_PROGRESS";
-};
-var normalizeStageName = (stageName) => {
-  if (!stageName) return null;
-  const value = String(stageName).toUpperCase();
-  return STAGE_NAMES.includes(value) ? value : null;
-};
-var normalizeSteelItemsPayload = (items = []) => (Array.isArray(items) ? items : []).map((item) => {
-  const size = toFloat(item?.size ?? item?.steel_size ?? item?.steelSize);
-  const length = toFloat(item?.length ?? item?.steel_length ?? item?.steelLength);
-  const factor = size != null && STEEL_SIZE_FACTOR[size] || 0;
-  const totalKg = size != null && length != null && size > 0 && length > 0 && factor > 0 ? roundSteelQty(factor * length) : null;
-  return { size, length, totalKg };
-}).filter(
-  (item) => item.size != null && item.length != null && item.totalKg != null && item.size > 0 && item.length > 0 && item.totalKg > 0
-);
-var serializeSteelItems = (steelItes) => normalizeSteelItemsPayload(Array.isArray(steelItes) ? steelItes : []);
-var normalizeStageStatus = (status) => {
-  const value = String(status || "PENDING").toUpperCase();
-  if (["APPROVED", "REJECTED", "PENDING", "CONFLICT", "ISSUE"].includes(value)) {
-    return value;
-  }
-  return "PENDING";
-};
-var toDate = (value) => {
-  if (!value) return null;
-  const d = new Date(value);
-  return Number.isNaN(d.getTime()) ? null : d;
-};
-var stagePayloadToRows = (requestId, payload = {}, currentUserId) => {
-  const arrayRows = Array.isArray(payload.stages) ? payload.stages.map((item) => {
-    const stageName = normalizeStageName(item?.stageName);
-    const userId = coerceUserId(item?.userId ?? item?.user_id) || coerceUserId(currentUserId);
-    if (!stageName || !userId) return null;
-    return {
-      requestId,
-      stageName,
-      status: normalizeStageStatus(item?.status),
-      comment: item?.comment || null,
-      userId,
-      stageImageId: Number(item?.stageImageId ?? item?.stage_image_id ?? item?.imageId) || null,
-      receivedAt: toDate(item?.receivedAt ?? item?.received_at),
-      forwardAt: toDate(item?.forwardAt ?? item?.forward_at)
-    };
-  }).filter(Boolean) : [];
-  const deduped = /* @__PURE__ */ new Map();
-  arrayRows.forEach((row) => deduped.set(row.stageName, row));
-  return Array.from(deduped.values());
-};
-var deriveRequestStatus = (request, stages2 = []) => {
-  if (stages2.some((s) => String(s.status || "").toUpperCase() === "CONFLICT")) return "CONFLICT";
-  if (stages2.some((s) => String(s.status || "").toUpperCase() === "REJECTED")) return "REJECTED";
-  if (stages2.some(
-    (s) => String(s?.stageName || "").toUpperCase() === "RECEIVING_REISSUE" && String(s?.status || "").toUpperCase() === "APPROVED"
-  )) {
-    return "APPROVED";
-  }
-  if (stages2.some(
-    (s) => String(s?.stageName || "").toUpperCase() === "RECEIVING" && String(s?.status || "").toUpperCase() === "APPROVED"
-  )) {
-    return "APPROVED";
-  }
-  const reReleasedQty = toFloat(request.reReleasedQty) ?? 0;
-  const reReceivedQty = toFloat(request.reReceivedQty) ?? 0;
-  if (reReleasedQty > 0 && reReceivedQty > 0 && reReceivedQty >= reReleasedQty) {
-    return "APPROVED";
-  }
-  const releasedQty = toFloat(request.releasedQty) ?? 0;
-  const receivedQty = toFloat(request.receivedQty) ?? 0;
-  if (releasedQty > 0 && receivedQty > 0 && receivedQty >= releasedQty) return "APPROVED";
-  return "IN_PROGRESS";
-};
-var serializeRequest = (request) => {
-  const stages2 = Array.isArray(request?.stages) ? request.stages : [];
-  const steelItem = serializeSteelItems(request?.steelItes);
-  const sanitaryImage = request?.sanitaryImage || null;
-  const stageWiseQty = request?.stageWiseQty || null;
-  const totalMaterial = toFloat(request?.qty) ?? 0;
-  const releasedQty = toFloat(request?.releasedQty) ?? 0;
-  const receivedQty = toFloat(request?.receivedQty) ?? 0;
-  const reReleasedQty = toFloat(request?.reReleasedQty) ?? 0;
-  const reReceivedQty = toFloat(request?.reReceivedQty) ?? 0;
-  const usedMaterial = receivedQty > 0 ? receivedQty : releasedQty;
-  const remainingMaterial = Number(Math.max(totalMaterial - usedMaterial, 0).toFixed(6));
-  const raw = String(request?.status || "IN_PROGRESS").toLowerCase();
-  const receivedInGoodCondition = request?.receivedInGoodCondition === null || request?.receivedInGoodCondition === void 0 ? null : Boolean(request.receivedInGoodCondition);
-  const receivingIssueReason = String(request?.receivingIssueReason || "").trim();
-  const extraStageWiseQty = request?.extraStageWiseQty || null;
-  return {
-    ...request,
-    status: raw === "pending" ? "in_progress" : raw,
-    total_material: totalMaterial,
-    used_material: usedMaterial,
-    remaining_material: remainingMaterial,
-    totalMaterial,
-    usedMaterial,
-    remainingMaterial,
-    released_qty: releasedQty,
-    received_qty: receivedQty,
-    reReleasedQty,
-    reReceivedQty,
-    re_released_qty: reReleasedQty,
-    re_received_qty: reReceivedQty,
-    receivedInGoodCondition,
-    received_in_good_condition: receivedInGoodCondition,
-    receivingIssueReason,
-    receiving_issue_reason: receivingIssueReason,
-    extraStageWiseQty,
-    extra_stage_wise_qty: extraStageWiseQty,
-    nominalId: request?.nominalId ?? null,
-    nominal_id: request?.nominalId ?? null,
-    releaseAllocations: request?.releaseAllocations || null,
-    release_allocations: request?.releaseAllocations || null,
-    steelItem,
-    steel_items: steelItem,
-    sanitaryImage,
-    sanitary_image: sanitaryImage,
-    stageWiseQty,
-    stage_wise_qty: stageWiseQty,
-    stages: stages2
-  };
-};
-var serializeDashboardRequest = (request) => {
-  const raw = String(request?.status || "IN_PROGRESS").toLowerCase();
-  return {
-    id: request?.id,
-    siteRequestId: request?.siteRequestId,
-    siteId: request?.siteId,
-    qty: request?.qty,
-    status: raw === "pending" ? "in_progress" : raw,
-    stageName: request?.stageName || null,
-    stageWiseQty: request?.stageWiseQty || null,
-    createdAt: request?.createdAt,
-    updatedAt: request?.updatedAt,
-    site: request?.site ? { id: request.site.id, name: request.site.name } : null,
-    product: request?.product ? { id: request.product.id, name: request.product.name, unit: request.product.unit } : null
-  };
-};
-var getApprovedQtyForRequest = (request) => {
-  const received = toFloat(request?.receivedQty);
-  if (received && received > 0) return received;
-  const released = toFloat(request?.releasedQty);
-  if (released && released > 0) return released;
-  return toFloat(request?.qty) || 0;
-};
-var normalizeStageLabel = (value) => String(value || "").trim().toLowerCase().replace(/\s+/g, " ").replace(/\bgorund\b/g, "ground");
-var getStageWords = (value) => normalizeStageLabel(value).split(/\s+/).filter(Boolean);
-var scoreStageMatch = (requestStage, materialStage) => {
-  const requestWords = getStageWords(requestStage);
-  const materialWords = getStageWords(materialStage);
-  if (!requestWords.length || !materialWords.length) return 0;
-  const requestSet = new Set(requestWords);
-  const shared = materialWords.filter((word) => requestSet.has(word)).length;
-  const exactBonus = normalizeStageLabel(requestStage) === normalizeStageLabel(materialStage) ? 1 : 0;
-  return shared / Math.max(requestWords.length, materialWords.length, 1) + exactBonus;
-};
-var resolveStageMaterialKey = (requestStage, materialStageKeys) => {
-  const trimmed = String(requestStage || "").trim();
-  if (!trimmed || !materialStageKeys.length) return null;
-  const exact = materialStageKeys.find(
-    (key) => normalizeStageLabel(key) === normalizeStageLabel(trimmed)
-  );
-  if (exact) return exact;
-  let bestKey = null;
-  let bestScore = 0;
-  materialStageKeys.forEach((key) => {
-    const score = scoreStageMatch(trimmed, key);
-    if (score > bestScore) {
-      bestScore = score;
-      bestKey = key;
-    }
-  });
-  return bestScore >= 0.5 ? bestKey : null;
-};
-var normalizeConstructionStageStatus = (status) => {
-  const raw = String(status || "").trim().toLowerCase();
-  if (raw === "completed") return "completed";
-  if (raw === "in progress" || raw === "in_progress") return "in_progress";
-  if (raw === "not started" || raw === "not_started") return "not_started";
-  return raw;
-};
-var isConstructionStageCompleted = (section) => normalizeConstructionStageStatus(section?.status) === "completed";
-var findCompletedStageInRequest = (stageMaterial, stageWiseQty) => {
-  const stageData = stageMaterial?.data;
-  if (!stageData || typeof stageData !== "object") return null;
-  if (!stageWiseQty || typeof stageWiseQty !== "object") return null;
-  const materialStageKeys = Object.keys(stageData);
-  const completedKeys = new Set(
-    Object.entries(stageData).filter(([, section]) => isConstructionStageCompleted(section)).map(([key]) => key)
-  );
-  for (const requestedStage of Object.keys(stageWiseQty)) {
-    if (completedKeys.has(requestedStage)) return requestedStage;
-    const resolved = resolveStageMaterialKey(requestedStage, materialStageKeys);
-    if (resolved && completedKeys.has(resolved)) return resolved;
-  }
-  return null;
-};
-var isRequestQtyCommitted = (request) => {
-  const status = String(request?.status || "").toUpperCase();
-  if (status === "REJECTED") return false;
-  return status === "APPROVED" || status === "CONFLICT" || status === "COMPLETED";
-};
-async function recalculateSiteStageUsage(siteId) {
-  const [site] = await db.select({ currentStage: constructionSites.currentStage }).from(constructionSites).where((0, import_drizzle_orm28.eq)(constructionSites.id, siteId)).limit(1);
-  const currentStage = site?.currentStage || null;
-  const [stageMaterial] = await db.select().from(stageMaterials).where((0, import_drizzle_orm28.eq)(stageMaterials.siteId, siteId)).limit(1);
-  if (!stageMaterial?.data) return;
-  const stageData = JSON.parse(JSON.stringify(stageMaterial.data || {}));
-  const materialStageKeys = Object.keys(stageData);
-  const candidateRequests = await db.select({
-    productId: materialRequests.productId,
-    qty: materialRequests.qty,
-    releasedQty: materialRequests.releasedQty,
-    receivedQty: materialRequests.receivedQty,
-    stageName: materialRequests.stageName,
-    stageWiseQty: materialRequests.stageWiseQty,
-    status: materialRequests.status
-  }).from(materialRequests).where(
-    (0, import_drizzle_orm28.and)(
-      (0, import_drizzle_orm28.eq)(materialRequests.siteId, siteId),
-      (0, import_drizzle_orm28.inArray)(materialRequests.status, ["APPROVED", "CONFLICT", "COMPLETED"])
-    )
-  );
-  const finalizedRequests = candidateRequests.filter(isRequestQtyCommitted);
-  const approvedByStageProduct = /* @__PURE__ */ new Map();
-  finalizedRequests.forEach((req) => {
-    const approvedQty = getApprovedQtyForRequest(req);
-    const stageWiseQty = req?.stageWiseQty && typeof req.stageWiseQty === "object" ? req.stageWiseQty : null;
-    const stageEntries = stageWiseQty ? Object.entries(stageWiseQty).map(([stage, qty]) => [
-      resolveStageMaterialKey(stage, materialStageKeys),
-      toFloat(qty) || 0
-    ]).filter(([stage, qty]) => Boolean(stage) && qty > 0) : [];
-    if (stageEntries.length > 0) {
-      const stageWiseTotal = stageEntries.reduce((sum, [, qty]) => sum + qty, 0);
-      const ratio = stageWiseTotal > 0 ? approvedQty / stageWiseTotal : 1;
-      stageEntries.forEach(([stage, qty]) => {
-        const mapKey2 = `${String(stage).toUpperCase()}::${req.productId}`;
-        const normalizedQty = Number((qty * ratio).toFixed(6));
-        approvedByStageProduct.set(
-          mapKey2,
-          Number((Number(approvedByStageProduct.get(mapKey2) || 0) + normalizedQty).toFixed(6))
-        );
-      });
-      return;
-    }
-    const resolvedStage = resolveStageMaterialKey(currentStage, materialStageKeys);
-    const stageKey = resolvedStage ? String(resolvedStage).toUpperCase() : "";
-    if (!stageKey) return;
-    const mapKey = `${stageKey}::${req.productId}`;
-    approvedByStageProduct.set(
-      mapKey,
-      Number((Number(approvedByStageProduct.get(mapKey) || 0) + approvedQty).toFixed(6))
-    );
-  });
-  Object.keys(stageData).forEach((stageKey) => {
-    const section = stageData[stageKey];
-    if (!section || !Array.isArray(section.items)) return;
-    const normalizedStageKey = String(stageKey || "").toUpperCase();
-    section.items = section.items.map((item) => {
-      const totalQty = toFloat(item.qty) || 0;
-      const usedQty = Number(
-        approvedByStageProduct.get(`${normalizedStageKey}::${item.productId}`) || 0
-      );
-      return {
-        ...item,
-        used_qty: usedQty,
-        approved_qty: usedQty,
-        remaining_material: Number(Math.max(totalQty - usedQty, 0).toFixed(6))
-      };
-    });
-    stageData[stageKey] = section;
-  });
-  await db.update(stageMaterials).set({ data: stageData, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm28.eq)(stageMaterials.siteId, siteId));
-  const totalsMap = /* @__PURE__ */ new Map();
-  Object.values(stageData || {}).forEach((stage) => {
-    (stage?.items || []).forEach((item) => {
-      const productId = coerceInventoryProductId(item?.productId);
-      if (!productId) return;
-      const qty = toFloat(item?.qty) || 0;
-      const usedQty = toFloat(item?.approved_qty ?? item?.used_qty) || 0;
-      const purchaseQty = toFloat(item?.purchase_qty) || 0;
-      const amount = toFloat(item?.amount) || 0;
-      const rate = toFloat(item?.rate) || 0;
-      const prev = totalsMap.get(productId) || {
-        productId,
-        quantity: 0,
-        used_qty: 0,
-        approved_qty: 0,
-        purchase_qty: 0,
-        amount: 0,
-        rate: 0
-      };
-      totalsMap.set(productId, {
-        ...prev,
-        quantity: Number((prev.quantity + qty).toFixed(6)),
-        used_qty: Number((prev.used_qty + usedQty).toFixed(6)),
-        approved_qty: Number((prev.approved_qty + usedQty).toFixed(6)),
-        purchase_qty: Number((prev.purchase_qty + purchaseQty).toFixed(6)),
-        amount: Number((prev.amount + amount).toFixed(6)),
-        rate: rate || prev.rate
-      });
-    });
-  });
-  const materialTotalData = Array.from(totalsMap.values()).map((row) => ({
-    ...row,
-    remaining_material: Number(
-      Math.max((row.quantity || 0) - (row.used_qty || 0), 0).toFixed(6)
-    )
-  }));
-  const [existingTotal] = await db.select({ id: materialTotals.id }).from(materialTotals).where((0, import_drizzle_orm28.eq)(materialTotals.siteId, siteId)).limit(1);
-  if (existingTotal) {
-    await db.update(materialTotals).set({ data: materialTotalData, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm28.eq)(materialTotals.siteId, siteId));
-  } else {
-    await db.insert(materialTotals).values({
-      siteId,
-      data: materialTotalData,
-      file_name: "Auto Synced"
-    });
-  }
-}
-async function hydrateRequest(row) {
-  const productId = coerceInventoryProductId(row.productId);
-  const nominalId = Number(row.nominalId);
-  const [[site], productRows, nominalRows, stages2] = await Promise.all([
-    db.select({
-      id: constructionSites.id,
-      name: constructionSites.name,
-      status: constructionSites.status
-    }).from(constructionSites).where((0, import_drizzle_orm28.eq)(constructionSites.id, row.siteId)).limit(1),
-    productId ? db.select({
-      id: productsInventory.id,
-      name: productsInventory.name,
-      unit: productsInventory.unit,
-      company_name: productsInventory.company_name,
-      brand: productsInventory.brand,
-      nominal_id: productsInventory.nominal_id
-    }).from(productsInventory).where((0, import_drizzle_orm28.eq)(productsInventory.id, productId)).limit(1) : Promise.resolve([]),
-    Number.isFinite(nominalId) && nominalId > 0 ? db.select({
-      id: productNominals.id,
-      name: productNominals.name,
-      unit: productNominals.unit
-    }).from(productNominals).where((0, import_drizzle_orm28.eq)(productNominals.id, nominalId)).limit(1) : Promise.resolve([]),
-    db.select().from(requestStages).where((0, import_drizzle_orm28.eq)(requestStages.requestId, row.id))
-  ]);
-  const product = productRows[0] || null;
-  const nominal = nominalRows[0] || null;
-  const userIds = [...new Set(stages2.map((s) => s.userId))];
-  const userRows = userIds.length ? await db.select({ id: users.id, name: users.name, role: users.role }).from(users).where((0, import_drizzle_orm28.inArray)(users.id, userIds)) : [];
-  const userMap = new Map(userRows.map((u) => [u.id, u]));
-  return {
-    ...row,
-    site: site || null,
-    product: product ? product : nominal ? {
-      id: `nominal:${nominal.id}`,
-      name: nominal.name,
-      unit: nominal.unit || "",
-      company_name: null,
-      isNominal: true,
-      nominal_id: nominal.id
-    } : null,
-    nominal: nominal || null,
-    stages: stages2.map((s) => ({
-      ...s,
-      user: userMap.get(s.userId) ? {
-        id: userMap.get(s.userId).id,
-        name: userMap.get(s.userId).name,
-        role: String(userMap.get(s.userId).role).toLowerCase()
-      } : null
-    }))
-  };
-}
-async function ensureSiteAccess(req, res, siteId) {
-  const allowed = await canUserAccessSite({
-    userId: String(req.siteOpsUser?.id || ""),
-    role: String(req.siteOpsUser?.role || ""),
-    siteId
-  });
-  if (!allowed) {
-    sendSiteOpsResponse(req, res, {
-      status: 403,
-      message: "You do not have access to this site's material requests"
-    });
-    return false;
-  }
-  return true;
-}
-var requestsService = {
-  uploadSanitaryImage: async (req, res) => {
-    try {
-      const body = req.body || {};
-      const file = req.file || req.files?.image;
-      let buffer = null;
-      let mimeType = "image/webp";
-      let fileNameIn = String(body.fileName || `sanitary-${Date.now()}.webp`);
-      if (file?.buffer && Buffer.isBuffer(file.buffer)) {
-        buffer = file.buffer;
-        mimeType = String(file.mimetype || mimeType);
-        if (file.originalname) fileNameIn = String(file.originalname);
-      } else if (Array.isArray(file) && file[0]?.data) {
-        buffer = Buffer.from(file[0].data);
-        mimeType = String(file[0].mimetype || mimeType);
-        if (file[0].name) fileNameIn = String(file[0].name);
-      } else if (file?.data) {
-        buffer = Buffer.from(file.data);
-        mimeType = String(file.mimetype || mimeType);
-        if (file.name) fileNameIn = String(file.name);
-      } else {
-        const base64 = body.data || body.base64 || body.image;
-        if (!base64 || typeof base64 !== "string") {
-          return sendSiteOpsResponse(req, res, {
-            status: 400,
-            message: "Image file is required"
-          });
-        }
-        const raw = base64.includes(",") ? base64.split(",")[1] : base64;
-        buffer = Buffer.from(raw, "base64");
-      }
-      if (!buffer?.length) {
-        return sendSiteOpsResponse(req, res, {
-          status: 400,
-          message: "Invalid image data"
-        });
-      }
-      if (mimeType && !String(mimeType).startsWith("image/") && mimeType !== "application/octet-stream") {
-        return sendSiteOpsResponse(req, res, {
-          status: 400,
-          message: "Only image files are allowed"
-        });
-      }
-      const storedName = fileNameIn.includes(".") ? fileNameIn.replace(/\.[^.]+$/, ".webp") : `${fileNameIn}.webp`;
-      const [imageRow] = await db.insert(requestImages).values({
-        fileName: storedName,
-        mimeType: "image/webp",
-        size: buffer.length,
-        data: buffer
-      }).returning();
-      const fileUrl = `/api/v1/request/sanitary-image/${imageRow.id}`;
-      return sendSiteOpsResponse(req, res, {
-        status: 201,
-        message: "Image uploaded successfully",
-        data: {
-          id: imageRow.id,
-          fileName: imageRow.fileName,
-          url: fileUrl,
-          type: "image/webp",
-          size: buffer.length
-        }
-      });
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 500,
-        message: "Failed to upload image",
-        error: error.message
-      });
-    }
-  },
-  getSanitaryImage: async (req, res) => {
-    try {
-      const imageId = Number(req.params.id);
-      if (!Number.isFinite(imageId)) {
-        return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid image id" });
-      }
-      const [imageRow] = await db.select().from(requestImages).where((0, import_drizzle_orm28.eq)(requestImages.id, imageId)).limit(1);
-      if (!imageRow?.data) {
-        return sendSiteOpsResponse(req, res, { status: 404, message: "Image not found" });
-      }
-      res.setHeader("Content-Type", imageRow.mimeType || "image/webp");
-      res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-      return res.send(Buffer.from(imageRow.data));
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 500,
-        message: "Failed to retrieve image",
-        error: error.message
-      });
-    }
-  },
-  createRequests: async (req, res) => {
-    try {
-      const body = req.body || {};
-      const parsedSiteId = Number(body.siteId);
-      const parsedProductId = coerceInventoryProductId(body.productId);
-      const parsedNominalId = Number(body.nominalId ?? body.nominal_id);
-      const hasNominal = Number.isFinite(parsedNominalId) && parsedNominalId > 0 ? parsedNominalId : null;
-      const parsedQty = toFloat(body.qty);
-      const normalizedPriority = String(body.priority || "medium").toLowerCase();
-      if (!Number.isFinite(parsedSiteId) || !parsedProductId && !hasNominal) {
-        return sendSiteOpsResponse(req, res, {
-          status: 400,
-          message: "Invalid siteId; provide productId or nominalId"
-        });
-      }
-      if (!VALID_PRIORITIES.includes(normalizedPriority)) {
-        return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid priority value" });
-      }
-      const [[siteExists2], productRows, nominalRows] = await Promise.all([
-        db.select({ id: constructionSites.id }).from(constructionSites).where((0, import_drizzle_orm28.eq)(constructionSites.id, parsedSiteId)).limit(1),
-        parsedProductId ? db.select({
-          id: productsInventory.id,
-          name: productsInventory.name,
-          nominal_id: productsInventory.nominal_id
-        }).from(productsInventory).where((0, import_drizzle_orm28.eq)(productsInventory.id, parsedProductId)).limit(1) : Promise.resolve([]),
-        hasNominal ? db.select({
-          id: productNominals.id,
-          name: productNominals.name,
-          unit: productNominals.unit
-        }).from(productNominals).where((0, import_drizzle_orm28.eq)(productNominals.id, hasNominal)).limit(1) : Promise.resolve([])
-      ]);
-      const productExists = productRows[0] || null;
-      const nominalExists = nominalRows[0] || null;
-      if (!siteExists2) {
-        return sendSiteOpsResponse(req, res, {
-          status: 404,
-          message: "Site not found"
-        });
-      }
-      if (parsedProductId && !productExists) {
-        return sendSiteOpsResponse(req, res, {
-          status: 404,
-          message: "Product not found"
-        });
-      }
-      if (hasNominal && !nominalExists) {
-        return sendSiteOpsResponse(req, res, {
-          status: 404,
-          message: "Product nominal not found"
-        });
-      }
-      if (!await ensureSiteAccess(req, res, parsedSiteId)) return;
-      const resolvedNominalId = hasNominal || (productExists?.nominal_id ? Number(productExists.nominal_id) : null);
-      const requestStageWiseQty = body.stageWiseQty && typeof body.stageWiseQty === "object" ? body.stageWiseQty : body.stage_wise_qty && typeof body.stage_wise_qty === "object" ? body.stage_wise_qty : null;
-      if (requestStageWiseQty && Object.keys(requestStageWiseQty).length > 0) {
-        const [stageMaterial] = await db.select().from(stageMaterials).where((0, import_drizzle_orm28.eq)(stageMaterials.siteId, parsedSiteId)).limit(1);
-        const blockedStage = findCompletedStageInRequest(stageMaterial, requestStageWiseQty);
-        if (blockedStage) {
-          return sendSiteOpsResponse(req, res, {
-            status: 400,
-            message: `Cannot create material requests for completed stage: ${blockedStage}`
-          });
-        }
-      }
-      const steelItemsInput = Array.isArray(body.steel_items) ? body.steel_items : Array.isArray(body.steelItems) ? body.steelItems : [];
-      const normalizedSteelItems = normalizeSteelItemsPayload(steelItemsInput);
-      const materialNameForType = String(
-        productExists?.name || nominalExists?.name || ""
-      ).toLowerCase();
-      const isSteelProduct = materialNameForType.includes("steel");
-      const isSanitaryProduct = materialNameForType.includes("sanitary");
-      const incomingSanitaryImage = body.sanitary_image && typeof body.sanitary_image === "object" ? body.sanitary_image : body.sanitaryImage && typeof body.sanitaryImage === "object" ? body.sanitaryImage : null;
-      const computedSteelItemsQty = normalizedSteelItems.reduce(
-        (sum, item) => sum + (toFloat(item?.totalKg) || 0),
-        0
-      );
-      const steelSizeValue = toFloat(body.steel_size ?? body.steelSize);
-      const steelLengthValue = toFloat(body.steel_length ?? body.steelLength);
-      const steelSizeFactor = steelSizeValue != null && STEEL_SIZE_FACTOR[steelSizeValue] || 0;
-      const computedSteelQty = isSteelProduct && computedSteelItemsQty > 0 ? roundSteelQty(computedSteelItemsQty) : isSteelProduct && steelSizeValue != null && steelLengthValue != null && steelSizeFactor > 0 ? roundSteelQty(steelSizeFactor * steelLengthValue) : null;
-      if (isSanitaryProduct && !incomingSanitaryImage) {
-        return sendSiteOpsResponse(req, res, {
-          status: 400,
-          message: "Sanitary request requires an image"
-        });
-      }
-      const finalQty = isSteelProduct ? computedSteelQty != null && computedSteelQty > 0 ? computedSteelQty : parsedQty : isSanitaryProduct ? parsedQty || 1 : parsedQty;
-      if (!Number.isFinite(finalQty) || finalQty <= 0) {
-        return sendSiteOpsResponse(req, res, {
-          status: 400,
-          message: "qty must be greater than 0"
-        });
-      }
-      const actorId = coerceUserId(req.siteOpsUser?.id);
-      if (!actorId) {
-        return sendSiteOpsResponse(req, res, {
-          status: 401,
-          message: "Authenticated user required to create material request"
-        });
-      }
-      const incomingStageRows = stagePayloadToRows(0, body, actorId);
-      const primaryStageName = incomingStageRows[0]?.stageName || normalizeStageName(body.stageName);
-      const created = await db.transaction(async (tx) => {
-        const [lastRequest] = await tx.select({ siteRequestId: materialRequests.siteRequestId }).from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.siteId, parsedSiteId)).orderBy((0, import_drizzle_orm28.desc)(materialRequests.siteRequestId)).limit(1);
-        const nextSiteRequestId = lastRequest ? lastRequest.siteRequestId + 1 : 1;
-        const [createdRow] = await tx.insert(materialRequests).values({
-          stageName: primaryStageName,
-          siteRequestId: nextSiteRequestId,
-          productId: parsedProductId || null,
-          nominalId: Number.isFinite(resolvedNominalId) && resolvedNominalId > 0 ? resolvedNominalId : null,
-          qty: finalQty,
-          stageWiseQty: requestStageWiseQty,
-          steelItes: normalizedSteelItems,
-          sanitaryImage: incomingSanitaryImage,
-          priority: normalizedPriority,
-          releasedQty: toFloat(body.releasedQty ?? body.released_qty),
-          receivedQty: toFloat(body.receivedQty ?? body.received_qty),
-          status: normalizeStatus(body.status),
-          siteId: parsedSiteId
-        }).returning();
-        const stageRows = incomingStageRows.map((row) => ({
-          ...row,
-          requestId: createdRow.id
-        }));
-        const safeStageRows = stageRows.length > 0 ? stageRows : [
-          {
-            requestId: createdRow.id,
-            stageName: "SUPERVISOR",
-            status: "PENDING",
-            comment: null,
-            userId: actorId,
-            stageImageId: null,
-            receivedAt: null,
-            forwardAt: /* @__PURE__ */ new Date()
-          }
-        ];
-        for (const row of safeStageRows) {
-          await tx.insert(requestStages).values({
-            requestId: row.requestId,
-            stageName: row.stageName,
-            status: row.status,
-            comment: row.comment,
-            userId: row.userId,
-            stageImageId: row.stageImageId || null,
-            receivedAt: row.receivedAt,
-            forwardAt: row.forwardAt
-          });
-        }
-        return createdRow;
-      });
-      const hydrated = await hydrateRequest(created);
-      return sendSiteOpsResponse(req, res, {
-        status: 201,
-        message: "Request created successfully",
-        data: serializeRequest(hydrated)
-      });
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 400,
-        message: "Failed to create request",
-        error: error.message
-      });
-    }
-  },
-  getRequests: async (req, res) => {
-    try {
-      const dashboardOnly = wantsTruthyQuery(req.query.dashboard || req.query.lite);
-      const limitParam = parseInt(String(req.query.limit), 10);
-      const take = Number.isFinite(limitParam) ? Math.min(100, Math.max(1, limitParam)) : dashboardOnly ? 10 : void 0;
-      let q = db.select().from(materialRequests).$dynamic();
-      q = q.orderBy((0, import_drizzle_orm28.desc)(materialRequests.createdAt));
-      if (take != null) q = q.limit(take);
-      const rows = await q;
-      const hydrated = await Promise.all(rows.map((r) => hydrateRequest(r)));
-      return sendSiteOpsResponse(req, res, {
-        status: 200,
-        data: dashboardOnly ? hydrated.map(serializeDashboardRequest) : hydrated.map(serializeRequest)
-      });
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 500,
-        message: "Could not retrieve requests",
-        error: error.message
-      });
-    }
-  },
-  getRequestById: async (req, res) => {
-    try {
-      const id = Number(req.params.id);
-      const siteIdFromQuery = req.query.siteId ? Number(req.query.siteId) : null;
-      let row = null;
-      if (Number.isFinite(siteIdFromQuery) && siteIdFromQuery > 0) {
-        const rows = await db.select().from(materialRequests).where(
-          (0, import_drizzle_orm28.and)(
-            (0, import_drizzle_orm28.eq)(materialRequests.siteId, siteIdFromQuery),
-            import_drizzle_orm28.sql`(${materialRequests.id} = ${id} OR ${materialRequests.siteRequestId} = ${id})`
-          )
-        ).limit(1);
-        row = rows[0] || null;
-      } else {
-        const rows = await db.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, id)).limit(1);
-        row = rows[0] || null;
-      }
-      if (!row) {
-        return sendSiteOpsResponse(req, res, { status: 404, message: "Request not found" });
-      }
-      if (Number.isFinite(siteIdFromQuery) && siteIdFromQuery > 0 && row.siteId !== siteIdFromQuery) {
-        return sendSiteOpsResponse(req, res, {
-          status: 403,
-          message: "This material request does not belong to the requested site"
-        });
-      }
-      if (!await ensureSiteAccess(req, res, row.siteId)) return;
-      const hydrated = await hydrateRequest(row);
-      return sendSiteOpsResponse(req, res, {
-        status: 200,
-        data: serializeRequest(hydrated)
-      });
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 500,
-        message: "Error retrieving request",
-        error: error.message
-      });
-    }
-  },
-  updateRequest: async (req, res) => {
-    try {
-      const requestId = Number(req.params.id);
-      if (!Number.isFinite(requestId)) {
-        return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid request id" });
-      }
-      const [existing] = await db.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId)).limit(1);
-      if (!existing) {
-        return sendSiteOpsResponse(req, res, { status: 404, message: "Request not found" });
-      }
-      if (!await ensureSiteAccess(req, res, existing.siteId)) return;
-      const existingTotalMaterial = toFloat(existing.qty) ?? 0;
-      const existingReleasedQty = toFloat(existing.releasedQty) ?? 0;
-      const existingReceivedQty = toFloat(existing.receivedQty) ?? 0;
-      const existingUsedMaterial = existingReceivedQty > 0 ? existingReceivedQty : existingReleasedQty;
-      const existingRemainingMaterial = Number(
-        Math.max(existingTotalMaterial - existingUsedMaterial, 0).toFixed(6)
-      );
-      const isFinalApprovedStatusLocked = existing.status === "APPROVED" && existingRemainingMaterial <= 0;
-      const data = { updatedAt: /* @__PURE__ */ new Date() };
-      const body = req.body || {};
-      if (body.productId !== void 0) {
-        const parsedProductId = coerceInventoryProductId(body.productId);
-        if (!parsedProductId && body.productId !== null && body.productId !== "") {
-          return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid productId" });
-        }
-        data.productId = parsedProductId;
-      }
-      if (body.nominalId !== void 0 || body.nominal_id !== void 0) {
-        const raw = body.nominalId ?? body.nominal_id;
-        const n = Number(raw);
-        data.nominalId = raw === null || raw === "" || !Number.isFinite(n) || n <= 0 ? null : n;
-      }
-      if (body.releaseAllocations !== void 0 || body.release_allocations !== void 0) {
-        const alloc = body.releaseAllocations ?? body.release_allocations;
-        data.releaseAllocations = Array.isArray(alloc) ? alloc : null;
-      }
-      if (body.qty !== void 0) data.qty = toFloat(body.qty) ?? existing.qty;
-      if (body.stageWiseQty !== void 0 || body.stage_wise_qty !== void 0) {
-        data.stageWiseQty = body.stageWiseQty && typeof body.stageWiseQty === "object" ? body.stageWiseQty : body.stage_wise_qty && typeof body.stage_wise_qty === "object" ? body.stage_wise_qty : null;
-      }
-      if (body.steel_items !== void 0 || body.steelItems !== void 0) {
-        const payloadSteelItems = Array.isArray(body.steel_items) ? body.steel_items : Array.isArray(body.steelItems) ? body.steelItems : [];
-        data.steelItes = normalizeSteelItemsPayload(payloadSteelItems);
-      }
-      if (body.sanitary_image !== void 0 || body.sanitaryImage !== void 0) {
-        data.sanitaryImage = body.sanitary_image && typeof body.sanitary_image === "object" ? body.sanitary_image : body.sanitaryImage && typeof body.sanitaryImage === "object" ? body.sanitaryImage : null;
-      }
-      if (body.releasedQty !== void 0 || body.released_qty !== void 0) {
-        data.releasedQty = toFloat(body.releasedQty ?? body.released_qty);
-      }
-      if (body.receivedQty !== void 0 || body.received_qty !== void 0) {
-        data.receivedQty = toFloat(body.receivedQty ?? body.received_qty);
-      }
-      if (body.reReleasedQty !== void 0 || body.re_released_qty !== void 0) {
-        data.reReleasedQty = toFloat(body.reReleasedQty ?? body.re_released_qty);
-      }
-      if (body.reReceivedQty !== void 0 || body.re_received_qty !== void 0) {
-        data.reReceivedQty = toFloat(body.reReceivedQty ?? body.re_received_qty);
-      }
-      if (body.receivedInGoodCondition !== void 0 || body.received_in_good_condition !== void 0) {
-        const raw = body.receivedInGoodCondition ?? body.received_in_good_condition;
-        data.receivedInGoodCondition = raw === null || raw === void 0 || raw === "" ? null : Boolean(raw);
-      }
-      if (body.receivingIssueReason !== void 0 || body.receiving_issue_reason !== void 0) {
-        data.receivingIssueReason = String(
-          body.receivingIssueReason ?? body.receiving_issue_reason ?? ""
-        ).trim() || null;
-      }
-      if (body.extraStageWiseQty !== void 0 || body.extra_stage_wise_qty !== void 0) {
-        const extra = body.extraStageWiseQty && typeof body.extraStageWiseQty === "object" ? body.extraStageWiseQty : body.extra_stage_wise_qty && typeof body.extra_stage_wise_qty === "object" ? body.extra_stage_wise_qty : null;
-        data.extraStageWiseQty = extra;
-      }
-      if (body.status !== void 0) {
-        const requestedStatus = normalizeStatus(body.status);
-        if (isFinalApprovedStatusLocked && requestedStatus !== existing.status) {
-          return sendSiteOpsResponse(req, res, {
-            status: 400,
-            message: "Status cannot be changed after request is approved and remaining material is zero"
-          });
-        }
-        data.status = requestedStatus;
-      }
-      if (body.siteId !== void 0) {
-        const parsedSiteId = Number(body.siteId);
-        if (!Number.isFinite(parsedSiteId)) {
-          return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid siteId" });
-        }
-        data.siteId = parsedSiteId;
-      }
-      if (body.stageName !== void 0) {
-        const parsedStageName = normalizeStageName(body.stageName);
-        if (parsedStageName) data.stageName = parsedStageName;
-      }
-      if (body.priority !== void 0) {
-        const normalizedPriority = String(body.priority).toLowerCase();
-        if (!VALID_PRIORITIES.includes(normalizedPriority)) {
-          return sendSiteOpsResponse(req, res, {
-            status: 400,
-            message: "Invalid priority value"
-          });
-        }
-        data.priority = normalizedPriority;
-      }
-      const actorId = String(req.siteOpsUser?.id || "");
-      const stageRows = stagePayloadToRows(requestId, body, actorId);
-      const receivedQtyForStage = toFloat(body.receivedQty ?? body.received_qty) ?? toFloat(existing.receivedQty) ?? 0;
-      const releasedQtyForStage = toFloat(body.releasedQty ?? body.released_qty) ?? toFloat(existing.releasedQty) ?? 0;
-      const shouldUpsertReceivingStage = receivedQtyForStage > 0 && releasedQtyForStage > 0 && receivedQtyForStage >= releasedQtyForStage;
-      if (shouldUpsertReceivingStage) {
-        const existingReceivingIndex = stageRows.findIndex(
-          (row) => row.stageName === "RECEIVING"
-        );
-        if (existingReceivingIndex >= 0) {
-          stageRows[existingReceivingIndex] = {
-            ...stageRows[existingReceivingIndex],
-            status: "APPROVED",
-            receivedAt: stageRows[existingReceivingIndex].receivedAt || /* @__PURE__ */ new Date(),
-            forwardAt: stageRows[existingReceivingIndex].forwardAt || /* @__PURE__ */ new Date()
-          };
-        } else {
-          stageRows.push({
-            requestId,
-            stageName: "RECEIVING",
-            status: "APPROVED",
-            comment: null,
-            userId: actorId,
-            stageImageId: null,
-            receivedAt: /* @__PURE__ */ new Date(),
-            forwardAt: /* @__PURE__ */ new Date()
-          });
-        }
-      }
-      const dedupedStages = /* @__PURE__ */ new Map();
-      stageRows.forEach((row) => {
-        if (row?.stageName) dedupedStages.set(row.stageName, row);
-      });
-      const uniqueStageRows = Array.from(dedupedStages.values());
-      const updated = await db.transaction(async (tx) => {
-        await tx.update(materialRequests).set(data).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId));
-        for (const row of uniqueStageRows) {
-          const [existingStage] = await tx.select({ id: requestStages.id }).from(requestStages).where(
-            (0, import_drizzle_orm28.and)(
-              (0, import_drizzle_orm28.eq)(requestStages.requestId, requestId),
-              (0, import_drizzle_orm28.eq)(requestStages.stageName, row.stageName)
-            )
-          ).limit(1);
-          if (existingStage) {
-            await tx.update(requestStages).set({
-              status: row.status,
-              comment: row.comment,
-              userId: row.userId,
-              stageImageId: row.stageImageId,
-              receivedAt: row.receivedAt,
-              forwardAt: row.forwardAt
-            }).where((0, import_drizzle_orm28.eq)(requestStages.id, existingStage.id));
-          } else {
-            await tx.insert(requestStages).values(row);
-          }
-        }
-        const [updatedRow] = await tx.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId)).limit(1);
-        const stageSnapshot = await tx.select().from(requestStages).where((0, import_drizzle_orm28.eq)(requestStages.requestId, requestId));
-        const derivedStatus = deriveRequestStatus(updatedRow, stageSnapshot);
-        if (!isFinalApprovedStatusLocked && derivedStatus !== updatedRow.status) {
-          await tx.update(materialRequests).set({ status: derivedStatus, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId));
-          return { ...updatedRow, status: derivedStatus };
-        }
-        if (isFinalApprovedStatusLocked) {
-          return { ...updatedRow, status: existing.status };
-        }
-        return updatedRow;
-      });
-      const hydrated = await hydrateRequest(updated);
-      try {
-        await recalculateSiteStageUsage(hydrated.siteId);
-      } catch (recalcError) {
-        console.error(
-          `[Request.updateRequest] recalculateSiteStageUsage failed for site ${hydrated.siteId}:`,
-          recalcError
-        );
-      }
-      return sendSiteOpsResponse(req, res, {
-        status: 200,
-        message: "Request updated",
-        data: serializeRequest(hydrated)
-      });
-    } catch (error) {
-      console.error("Request update failed:", error);
-      return sendSiteOpsResponse(req, res, {
-        status: 400,
-        message: `Update failed: ${error.message}`
-      });
-    }
-  },
-  deleteRequest: async (req, res) => {
-    try {
-      const requestId = Number(req.params.id);
-      if (!Number.isFinite(requestId) || requestId <= 0) {
-        return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid request id" });
-      }
-      const [existing] = await db.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId)).limit(1);
-      if (!existing) {
-        return sendSiteOpsResponse(req, res, { status: 404, message: "Request not found" });
-      }
-      if (!await ensureSiteAccess(req, res, existing.siteId)) return;
-      await db.delete(requestStages).where((0, import_drizzle_orm28.eq)(requestStages.requestId, requestId));
-      await db.delete(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.id, requestId));
-      return sendSiteOpsResponse(req, res, { status: 200, message: "Request deleted" });
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 400,
-        message: "Deletion failed",
-        error: error.message
-      });
-    }
-  },
-  getRequestBySiteId: async (req, res) => {
-    try {
-      const siteId = Number(req.params.siteId);
-      if (!Number.isFinite(siteId) || siteId <= 0) {
-        return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid siteId" });
-      }
-      if (!await ensureSiteAccess(req, res, siteId)) return;
-      const summary = wantsTruthyQuery(req.query.summary);
-      const limitRaw = Number(req.query.limit);
-      const take = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 200) : void 0;
-      let q = db.select().from(materialRequests).where((0, import_drizzle_orm28.eq)(materialRequests.siteId, siteId)).orderBy((0, import_drizzle_orm28.desc)(materialRequests.createdAt)).$dynamic();
-      if (take != null) q = q.limit(take);
-      const rows = await q;
-      if (summary) {
-        const productIds = [
-          ...new Set(rows.map((r) => r.productId).filter(Boolean))
-        ];
-        const productRows = productIds.length ? await db.select({
-          id: productsInventory.id,
-          name: productsInventory.name,
-          unit: productsInventory.unit
-        }).from(productsInventory).where((0, import_drizzle_orm28.inArray)(productsInventory.id, productIds)) : [];
-        const productMap = new Map(productRows.map((p) => [p.id, p]));
-        return sendSiteOpsResponse(req, res, {
-          status: 200,
-          data: rows.map((request) => {
-            const raw = String(request?.status || "IN_PROGRESS").toLowerCase();
-            const product = request.productId ? productMap.get(request.productId) || null : null;
-            return {
-              id: request.id,
-              siteRequestId: request.siteRequestId,
-              siteId: request.siteId,
-              productId: request.productId,
-              qty: request.qty,
-              status: raw === "pending" ? "in_progress" : raw,
-              priority: request.priority,
-              stageName: request.stageName,
-              stageWiseQty: request.stageWiseQty,
-              createdAt: request.createdAt,
-              updatedAt: request.updatedAt,
-              product
-            };
-          })
-        });
-      }
-      const hydrated = await Promise.all(rows.map((r) => hydrateRequest(r)));
-      return sendSiteOpsResponse(req, res, {
-        status: 200,
-        data: hydrated.map(serializeRequest)
-      });
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 500,
-        message: "Failed to fetch site requests",
-        error: error.message
-      });
-    }
-  },
-  getRequestsByStageNameFromBody: async (req, res) => {
-    try {
-      const body = req.body || {};
-      const stageName = normalizeStageName(body.stageName);
-      const siteId = body.siteId != null ? Number(body.siteId) : null;
-      if (Number.isFinite(siteId) && siteId > 0) {
-        if (!await ensureSiteAccess(req, res, siteId)) return;
-      }
-      const pageParam = body.page ?? req.query?.page;
-      const limitParam = body.limit ?? req.query?.limit;
-      const usePagination = pageParam != null || limitParam != null;
-      const statusFilterRaw = String(body.status || "").trim();
-      const statusFilter = statusFilterRaw ? normalizeStatus(statusFilterRaw) : null;
-      const priorityFilter = String(body.priority || "").trim().toLowerCase();
-      const search = String(body.search || "").trim();
-      const constructionStage = String(
-        body.stageFilter || body.constructionStage || ""
-      ).trim();
-      const conditions = [];
-      if (Number.isFinite(siteId) && siteId > 0) {
-        conditions.push((0, import_drizzle_orm28.eq)(materialRequests.siteId, siteId));
-      }
-      if (stageName) {
-        conditions.push(
-          (0, import_drizzle_orm28.or)(
-            (0, import_drizzle_orm28.eq)(materialRequests.stageName, stageName),
-            import_drizzle_orm28.sql`EXISTS (
-              SELECT 1 FROM request_stages rs
-              WHERE rs.request_id = ${materialRequests.id}
-                AND rs.stage_name = ${stageName}
-            )`
-          )
-        );
-      }
-      if (priorityFilter && VALID_PRIORITIES.includes(priorityFilter)) {
-        conditions.push((0, import_drizzle_orm28.eq)(materialRequests.priority, priorityFilter));
-      }
-      if (constructionStage) {
-        conditions.push(
-          import_drizzle_orm28.sql`${materialRequests.stageWiseQty} ? ${constructionStage}`
-        );
-      }
-      if (search) {
-        const searchNum = Number(search);
-        const searchConds = [
-          import_drizzle_orm28.sql`EXISTS (
-            SELECT 1 FROM products_inventory p
-            WHERE p.id = ${materialRequests.productId}
-              AND p.name ILIKE ${`%${search}%`}
-          )`,
-          import_drizzle_orm28.sql`EXISTS (
-            SELECT 1 FROM construction_sites s
-            WHERE s.id = ${materialRequests.siteId}
-              AND s.name ILIKE ${`%${search}%`}
-          )`
-        ];
-        if (Number.isFinite(searchNum) && searchNum > 0) {
-          searchConds.push((0, import_drizzle_orm28.eq)(materialRequests.siteRequestId, searchNum));
-          searchConds.push((0, import_drizzle_orm28.eq)(materialRequests.id, searchNum));
-        }
-        conditions.push((0, import_drizzle_orm28.or)(...searchConds));
-      }
-      const tabWhere = conditions.length ? (0, import_drizzle_orm28.and)(...conditions) : void 0;
-      const listConditions = [...conditions];
-      if (statusFilter) {
-        listConditions.push((0, import_drizzle_orm28.eq)(materialRequests.status, statusFilter));
-      }
-      const listWhere = listConditions.length ? (0, import_drizzle_orm28.and)(...listConditions) : void 0;
-      if (!usePagination) {
-        const rows = await db.select().from(materialRequests).where(listWhere).orderBy((0, import_drizzle_orm28.desc)(materialRequests.createdAt));
-        const hydrated2 = await Promise.all(rows.map((r) => hydrateRequest(r)));
-        return sendSiteOpsResponse(req, res, {
-          status: 200,
-          data: hydrated2.map(serializeRequest)
-        });
-      }
-      const page = Math.max(1, parseInt(String(pageParam), 10) || 1);
-      const limit = Math.min(100, Math.max(1, parseInt(String(limitParam), 10) || 10));
-      const [totalRow] = await db.select({ value: (0, import_drizzle_orm28.count)() }).from(materialRequests).where(listWhere);
-      const total = Number(totalRow?.value || 0);
-      const totalPages = Math.max(1, Math.ceil(total / limit) || 1);
-      const safePage = Math.min(page, totalPages);
-      const skip = (safePage - 1) * limit;
-      const pageRows = await db.select().from(materialRequests).where(listWhere).orderBy((0, import_drizzle_orm28.desc)(materialRequests.createdAt)).limit(limit).offset(skip);
-      const statusGroups = await db.select({
-        status: materialRequests.status,
-        cnt: (0, import_drizzle_orm28.count)()
-      }).from(materialRequests).where(tabWhere).groupBy(materialRequests.status);
-      const statusCounts = {
-        all: 0,
-        pending: 0,
-        in_progress: 0,
-        approved: 0,
-        rejected: 0,
-        completed: 0,
-        conflict: 0
-      };
-      statusGroups.forEach((row) => {
-        const key = String(row.status || "").toLowerCase().replace(/\s+/g, "_");
-        const c = Number(row.cnt || 0);
-        statusCounts.all += c;
-        if (Object.prototype.hasOwnProperty.call(statusCounts, key)) {
-          statusCounts[key] = c;
-        }
-      });
-      const hydrated = await Promise.all(pageRows.map((r) => hydrateRequest(r)));
-      return sendSiteOpsResponse(req, res, {
-        status: 200,
-        message: "Requests fetched successfully",
-        data: {
-          items: hydrated.map(serializeRequest),
-          pagination: {
-            page: safePage,
-            limit,
-            total,
-            totalPages,
-            from: total === 0 ? 0 : skip + 1,
-            to: Math.min(skip + pageRows.length, total)
-          },
-          statusCounts
-        }
-      });
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 500,
-        message: "Failed to fetch requests by stage",
-        error: error.message
-      });
-    }
-  },
-  recalculateSiteUsage: async (req, res) => {
-    try {
-      const siteId = Number(req.params.siteId);
-      if (!Number.isFinite(siteId) || siteId <= 0) {
-        return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid siteId" });
-      }
-      if (!await ensureSiteAccess(req, res, siteId)) return;
-      await recalculateSiteStageUsage(siteId);
-      const [[stageMaterial], [materialTotal]] = await Promise.all([
-        db.select().from(stageMaterials).where((0, import_drizzle_orm28.eq)(stageMaterials.siteId, siteId)).limit(1),
-        db.select().from(materialTotals).where((0, import_drizzle_orm28.eq)(materialTotals.siteId, siteId)).limit(1)
-      ]);
-      return sendSiteOpsResponse(req, res, {
-        status: 200,
-        message: "Site material usage recalculated",
-        data: {
-          stageMaterial: stageMaterial || null,
-          materialTotal: materialTotal || null
-        }
-      });
-    } catch (error) {
-      return sendSiteOpsResponse(req, res, {
-        status: 500,
-        message: "Failed to recalculate site material usage",
-        error: error.message
-      });
-    }
-  }
-};
-
-// src/site-ops/routes/request.ts
+init_middleware();
+init_fulfillmentService();
+init_requestsService();
 var router21 = (0, import_express21.Router)();
 router21.use(siteOpsAuth);
 var upload = (0, import_multer.default)({
@@ -17407,6 +18076,12 @@ router21.get("/", requestsService.getRequests);
 router21.post("/by-stage", requestsService.getRequestsByStageNameFromBody);
 router21.post("/site/:siteId/recalculate-usage", requestsService.recalculateSiteUsage);
 router21.get("/site/:siteId", requestsService.getRequestBySiteId);
+router21.get("/:id/fulfillments", fulfillmentService.listForRequest);
+router21.post(
+  "/:id/fulfillments/complete",
+  fulfillmentService.completeFromDirectDelivery
+);
+router21.get("/:id/dispatch-context", fulfillmentService.getDispatchContext);
 router21.get("/:id", requestsService.getRequestById);
 router21.put("/:id", requestsService.updateRequest);
 router21.delete("/:id", requestsService.deleteRequest);
@@ -17414,11 +18089,15 @@ var request_default = router21;
 
 // src/site-ops/routes/dailyUpdate.ts
 var import_express22 = require("express");
+init_middleware();
 
 // src/site-ops/services/dailyUpdateService.ts
-var import_drizzle_orm29 = require("drizzle-orm");
+var import_drizzle_orm30 = require("drizzle-orm");
 init_db();
 init_site_ops_schema();
+init_middleware();
+init_response();
+init_utils();
 var toNumber2 = (value) => {
   const parsed = parseFloat(String(value));
   return Number.isFinite(parsed) ? parsed : 0;
@@ -17441,11 +18120,11 @@ var getTodayUtcDateOnly = () => {
   return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
 };
 var getLatestPreviousUpdate = async (siteId, date2) => {
-  const [row] = await db.select().from(dailyMaterialUpdates).where((0, import_drizzle_orm29.and)((0, import_drizzle_orm29.eq)(dailyMaterialUpdates.siteId, siteId), (0, import_drizzle_orm29.lt)(dailyMaterialUpdates.date, date2))).orderBy((0, import_drizzle_orm29.desc)(dailyMaterialUpdates.date)).limit(1);
+  const [row] = await db.select().from(dailyMaterialUpdates).where((0, import_drizzle_orm30.and)((0, import_drizzle_orm30.eq)(dailyMaterialUpdates.siteId, siteId), (0, import_drizzle_orm30.lt)(dailyMaterialUpdates.date, date2))).orderBy((0, import_drizzle_orm30.desc)(dailyMaterialUpdates.date)).limit(1);
   return row || null;
 };
 var getTemplateRows = async (siteId) => {
-  const [totalMaterial] = await db.select().from(materialTotals).where((0, import_drizzle_orm29.eq)(materialTotals.siteId, siteId)).limit(1);
+  const [totalMaterial] = await db.select().from(materialTotals).where((0, import_drizzle_orm30.eq)(materialTotals.siteId, siteId)).limit(1);
   const materialRows = Array.isArray(totalMaterial?.data) ? totalMaterial.data : [];
   return materialRows.map((item) => {
     const totalQty = toNumber2(item.quantity ?? item.qty);
@@ -17544,7 +18223,7 @@ var dailyUpdateService = {
       const actorId = String(req.siteOpsUser?.id || "");
       const actorName = String(req.user?.name || req.siteOpsUser?.email || "");
       const [existing] = await db.select({ id: dailyMaterialUpdates.id }).from(dailyMaterialUpdates).where(
-        (0, import_drizzle_orm29.and)((0, import_drizzle_orm29.eq)(dailyMaterialUpdates.siteId, siteId), (0, import_drizzle_orm29.eq)(dailyMaterialUpdates.date, date2))
+        (0, import_drizzle_orm30.and)((0, import_drizzle_orm30.eq)(dailyMaterialUpdates.siteId, siteId), (0, import_drizzle_orm30.eq)(dailyMaterialUpdates.date, date2))
       ).limit(1);
       let saved;
       if (existing) {
@@ -17553,7 +18232,7 @@ var dailyUpdateService = {
           updatedBy: actorId || null,
           updatedByName: actorName || null,
           updatedAt: /* @__PURE__ */ new Date()
-        }).where((0, import_drizzle_orm29.eq)(dailyMaterialUpdates.id, existing.id)).returning();
+        }).where((0, import_drizzle_orm30.eq)(dailyMaterialUpdates.id, existing.id)).returning();
       } else {
         [saved] = await db.insert(dailyMaterialUpdates).values({
           siteId,
@@ -17589,7 +18268,7 @@ var dailyUpdateService = {
         });
       }
       const [saved] = await db.select().from(dailyMaterialUpdates).where(
-        (0, import_drizzle_orm29.and)((0, import_drizzle_orm29.eq)(dailyMaterialUpdates.siteId, siteId), (0, import_drizzle_orm29.eq)(dailyMaterialUpdates.date, date2))
+        (0, import_drizzle_orm30.and)((0, import_drizzle_orm30.eq)(dailyMaterialUpdates.siteId, siteId), (0, import_drizzle_orm30.eq)(dailyMaterialUpdates.date, date2))
       ).limit(1);
       if (saved) {
         return sendSiteOpsResponse(req, res, {
@@ -17621,7 +18300,7 @@ var dailyUpdateService = {
   getHistoryBySite: async (req, res) => {
     try {
       const siteId = Number(req.params.siteId);
-      const rows = await db.select().from(dailyMaterialUpdates).where((0, import_drizzle_orm29.eq)(dailyMaterialUpdates.siteId, siteId)).orderBy((0, import_drizzle_orm29.desc)(dailyMaterialUpdates.date));
+      const rows = await db.select().from(dailyMaterialUpdates).where((0, import_drizzle_orm30.eq)(dailyMaterialUpdates.siteId, siteId)).orderBy((0, import_drizzle_orm30.desc)(dailyMaterialUpdates.date));
       return sendSiteOpsResponse(req, res, {
         message: "Daily update history fetched",
         status: 200,
@@ -17655,7 +18334,7 @@ var dailyUpdateService = {
       }));
       const actorId = String(req.siteOpsUser?.id || "");
       const actorName = String(req.user?.name || req.siteOpsUser?.email || "");
-      const [existing] = await db.select({ id: dailyIssueUpdates.id }).from(dailyIssueUpdates).where((0, import_drizzle_orm29.and)((0, import_drizzle_orm29.eq)(dailyIssueUpdates.siteId, siteId), (0, import_drizzle_orm29.eq)(dailyIssueUpdates.date, date2))).limit(1);
+      const [existing] = await db.select({ id: dailyIssueUpdates.id }).from(dailyIssueUpdates).where((0, import_drizzle_orm30.and)((0, import_drizzle_orm30.eq)(dailyIssueUpdates.siteId, siteId), (0, import_drizzle_orm30.eq)(dailyIssueUpdates.date, date2))).limit(1);
       let saved;
       if (existing) {
         [saved] = await db.update(dailyIssueUpdates).set({
@@ -17663,7 +18342,7 @@ var dailyUpdateService = {
           updatedBy: actorId || null,
           updatedByName: actorName || null,
           updatedAt: /* @__PURE__ */ new Date()
-        }).where((0, import_drizzle_orm29.eq)(dailyIssueUpdates.id, existing.id)).returning();
+        }).where((0, import_drizzle_orm30.eq)(dailyIssueUpdates.id, existing.id)).returning();
       } else {
         [saved] = await db.insert(dailyIssueUpdates).values({
           siteId,
@@ -17698,7 +18377,7 @@ var dailyUpdateService = {
           status: 400
         });
       }
-      const [row] = await db.select().from(dailyIssueUpdates).where((0, import_drizzle_orm29.and)((0, import_drizzle_orm29.eq)(dailyIssueUpdates.siteId, siteId), (0, import_drizzle_orm29.eq)(dailyIssueUpdates.date, date2))).limit(1);
+      const [row] = await db.select().from(dailyIssueUpdates).where((0, import_drizzle_orm30.and)((0, import_drizzle_orm30.eq)(dailyIssueUpdates.siteId, siteId), (0, import_drizzle_orm30.eq)(dailyIssueUpdates.date, date2))).limit(1);
       return sendSiteOpsResponse(req, res, {
         message: "Issues fetched",
         status: 200,
@@ -17715,7 +18394,7 @@ var dailyUpdateService = {
   getIssuesHistoryBySite: async (req, res) => {
     try {
       const siteId = Number(req.params.siteId);
-      const rows = await db.select().from(dailyIssueUpdates).where((0, import_drizzle_orm29.eq)(dailyIssueUpdates.siteId, siteId)).orderBy((0, import_drizzle_orm29.desc)(dailyIssueUpdates.date));
+      const rows = await db.select().from(dailyIssueUpdates).where((0, import_drizzle_orm30.eq)(dailyIssueUpdates.siteId, siteId)).orderBy((0, import_drizzle_orm30.desc)(dailyIssueUpdates.date));
       return sendSiteOpsResponse(req, res, {
         message: "Issue history fetched",
         status: 200,
@@ -17731,7 +18410,7 @@ var dailyUpdateService = {
   },
   getAllIssuesHistory: async (req, res) => {
     try {
-      const rows = await db.select().from(dailyIssueUpdates).orderBy((0, import_drizzle_orm29.desc)(dailyIssueUpdates.date)).limit(200);
+      const rows = await db.select().from(dailyIssueUpdates).orderBy((0, import_drizzle_orm30.desc)(dailyIssueUpdates.date)).limit(200);
       return sendSiteOpsResponse(req, res, {
         message: "All issue history fetched",
         status: 200,
@@ -17763,9 +18442,9 @@ var dailyUpdateService = {
       const actorId = String(req.siteOpsUser?.id || "");
       const actorName = String(req.user?.name || req.siteOpsUser?.email || "");
       const [existing] = await db.select({ id: dailySiteProgressUpdates.id }).from(dailySiteProgressUpdates).where(
-        (0, import_drizzle_orm29.and)(
-          (0, import_drizzle_orm29.eq)(dailySiteProgressUpdates.siteId, siteId),
-          (0, import_drizzle_orm29.eq)(dailySiteProgressUpdates.date, date2)
+        (0, import_drizzle_orm30.and)(
+          (0, import_drizzle_orm30.eq)(dailySiteProgressUpdates.siteId, siteId),
+          (0, import_drizzle_orm30.eq)(dailySiteProgressUpdates.date, date2)
         )
       ).limit(1);
       let saved;
@@ -17776,7 +18455,7 @@ var dailyUpdateService = {
           updatedBy: actorId || null,
           updatedByName: actorName || null,
           updatedAt: /* @__PURE__ */ new Date()
-        }).where((0, import_drizzle_orm29.eq)(dailySiteProgressUpdates.id, existing.id)).returning();
+        }).where((0, import_drizzle_orm30.eq)(dailySiteProgressUpdates.id, existing.id)).returning();
       } else {
         [saved] = await db.insert(dailySiteProgressUpdates).values({
           siteId,
@@ -17813,9 +18492,9 @@ var dailyUpdateService = {
         });
       }
       const [row] = await db.select().from(dailySiteProgressUpdates).where(
-        (0, import_drizzle_orm29.and)(
-          (0, import_drizzle_orm29.eq)(dailySiteProgressUpdates.siteId, siteId),
-          (0, import_drizzle_orm29.eq)(dailySiteProgressUpdates.date, date2)
+        (0, import_drizzle_orm30.and)(
+          (0, import_drizzle_orm30.eq)(dailySiteProgressUpdates.siteId, siteId),
+          (0, import_drizzle_orm30.eq)(dailySiteProgressUpdates.date, date2)
         )
       ).limit(1);
       return sendSiteOpsResponse(req, res, {
@@ -17834,7 +18513,7 @@ var dailyUpdateService = {
   getSiteProgressHistoryBySite: async (req, res) => {
     try {
       const siteId = Number(req.params.siteId);
-      const rows = await db.select().from(dailySiteProgressUpdates).where((0, import_drizzle_orm29.eq)(dailySiteProgressUpdates.siteId, siteId)).orderBy((0, import_drizzle_orm29.desc)(dailySiteProgressUpdates.date));
+      const rows = await db.select().from(dailySiteProgressUpdates).where((0, import_drizzle_orm30.eq)(dailySiteProgressUpdates.siteId, siteId)).orderBy((0, import_drizzle_orm30.desc)(dailySiteProgressUpdates.date));
       return sendSiteOpsResponse(req, res, {
         message: "Site progress history fetched",
         status: 200,
@@ -17850,7 +18529,7 @@ var dailyUpdateService = {
   },
   getAllSiteProgressHistory: async (req, res) => {
     try {
-      const rows = await db.select().from(dailySiteProgressUpdates).orderBy((0, import_drizzle_orm29.desc)(dailySiteProgressUpdates.date)).limit(200);
+      const rows = await db.select().from(dailySiteProgressUpdates).orderBy((0, import_drizzle_orm30.desc)(dailySiteProgressUpdates.date)).limit(200);
       return sendSiteOpsResponse(req, res, {
         message: "All site progress history fetched",
         status: 200,
@@ -17928,7 +18607,7 @@ var dailyUpdateService = {
   getPhotoFile: async (req, res) => {
     try {
       const id = Number(req.params.id);
-      const [row] = await db.select().from(dailyUpdatePhotos).where((0, import_drizzle_orm29.eq)(dailyUpdatePhotos.id, id)).limit(1);
+      const [row] = await db.select().from(dailyUpdatePhotos).where((0, import_drizzle_orm30.eq)(dailyUpdatePhotos.id, id)).limit(1);
       if (!row?.data) {
         return sendSiteOpsResponse(req, res, { message: "Photo not found", status: 404 });
       }
@@ -17957,7 +18636,7 @@ var dailyUpdateService = {
         uploadedBy: dailyUpdatePhotos.uploadedBy,
         uploadedByName: dailyUpdatePhotos.uploadedByName,
         createdAt: dailyUpdatePhotos.createdAt
-      }).from(dailyUpdatePhotos).orderBy((0, import_drizzle_orm29.desc)(dailyUpdatePhotos.createdAt)).limit(100);
+      }).from(dailyUpdatePhotos).orderBy((0, import_drizzle_orm30.desc)(dailyUpdatePhotos.createdAt)).limit(100);
       return sendSiteOpsResponse(req, res, {
         message: "Gallery fetched",
         status: 200,
@@ -17987,7 +18666,7 @@ var dailyUpdateService = {
         uploadedBy: dailyUpdatePhotos.uploadedBy,
         uploadedByName: dailyUpdatePhotos.uploadedByName,
         createdAt: dailyUpdatePhotos.createdAt
-      }).from(dailyUpdatePhotos).where((0, import_drizzle_orm29.eq)(dailyUpdatePhotos.siteId, siteId)).orderBy((0, import_drizzle_orm29.desc)(dailyUpdatePhotos.createdAt));
+      }).from(dailyUpdatePhotos).where((0, import_drizzle_orm30.eq)(dailyUpdatePhotos.siteId, siteId)).orderBy((0, import_drizzle_orm30.desc)(dailyUpdatePhotos.createdAt));
       return sendSiteOpsResponse(req, res, {
         message: "Photos fetched",
         status: 200,
@@ -18024,7 +18703,7 @@ var dailyUpdateService = {
         uploadedBy: dailyUpdatePhotos.uploadedBy,
         uploadedByName: dailyUpdatePhotos.uploadedByName,
         createdAt: dailyUpdatePhotos.createdAt
-      }).from(dailyUpdatePhotos).where((0, import_drizzle_orm29.and)((0, import_drizzle_orm29.eq)(dailyUpdatePhotos.siteId, siteId), (0, import_drizzle_orm29.eq)(dailyUpdatePhotos.date, date2))).orderBy((0, import_drizzle_orm29.asc)(dailyUpdatePhotos.id));
+      }).from(dailyUpdatePhotos).where((0, import_drizzle_orm30.and)((0, import_drizzle_orm30.eq)(dailyUpdatePhotos.siteId, siteId), (0, import_drizzle_orm30.eq)(dailyUpdatePhotos.date, date2))).orderBy((0, import_drizzle_orm30.asc)(dailyUpdatePhotos.id));
       return sendSiteOpsResponse(req, res, {
         message: "Photos fetched",
         status: 200,
@@ -18042,7 +18721,7 @@ var dailyUpdateService = {
     try {
       const id = Number(req.params.id);
       const caption = String(req.body?.caption ?? req.body?.note ?? "");
-      const [updated] = await db.update(dailyUpdatePhotos).set({ caption }).where((0, import_drizzle_orm29.eq)(dailyUpdatePhotos.id, id)).returning({
+      const [updated] = await db.update(dailyUpdatePhotos).set({ caption }).where((0, import_drizzle_orm30.eq)(dailyUpdatePhotos.id, id)).returning({
         id: dailyUpdatePhotos.id,
         caption: dailyUpdatePhotos.caption
       });
@@ -18065,7 +18744,7 @@ var dailyUpdateService = {
   deletePhoto: async (req, res) => {
     try {
       const id = Number(req.params.id);
-      await db.delete(dailyUpdatePhotos).where((0, import_drizzle_orm29.eq)(dailyUpdatePhotos.id, id));
+      await db.delete(dailyUpdatePhotos).where((0, import_drizzle_orm30.eq)(dailyUpdatePhotos.id, id));
       return sendSiteOpsResponse(req, res, {
         message: "Photo deleted",
         status: 200
@@ -18105,11 +18784,14 @@ var dailyUpdate_default = router22;
 
 // src/site-ops/routes/materialTotal.ts
 var import_express23 = require("express");
+init_middleware();
 
 // src/site-ops/services/materialTotalService.ts
-var import_drizzle_orm30 = require("drizzle-orm");
+var import_drizzle_orm31 = require("drizzle-orm");
 init_db();
 init_site_ops_schema();
+init_response();
+init_utils();
 var materialTotalService = {
   createOrUpdate: async (req, res) => {
     try {
@@ -18123,7 +18805,7 @@ var materialTotalService = {
       if (!await siteExists(Number(siteId))) {
         return res.status(404).json({ message: "Site not found", status: 404 });
       }
-      const [existing] = await db.select().from(materialTotals).where((0, import_drizzle_orm30.eq)(materialTotals.siteId, Number(siteId))).limit(1);
+      const [existing] = await db.select().from(materialTotals).where((0, import_drizzle_orm31.eq)(materialTotals.siteId, Number(siteId))).limit(1);
       let result;
       if (existing) {
         let currentData = Array.isArray(existing.data) ? existing.data : [];
@@ -18133,7 +18815,7 @@ var materialTotalService = {
         if (index3 !== -1) {
           currentData[index3] = { ...currentData[index3], ...data };
         }
-        const [updated] = await db.update(materialTotals).set({ data: currentData, file_name, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm30.eq)(materialTotals.siteId, Number(siteId))).returning();
+        const [updated] = await db.update(materialTotals).set({ data: currentData, file_name, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm31.eq)(materialTotals.siteId, Number(siteId))).returning();
         result = updated;
       } else {
         const [created] = await db.insert(materialTotals).values({
@@ -18160,7 +18842,7 @@ var materialTotalService = {
   getBySiteId: async (req, res) => {
     try {
       const siteId = parseInt(String(req.params.id), 10);
-      const [material] = await db.select().from(materialTotals).where((0, import_drizzle_orm30.eq)(materialTotals.siteId, siteId)).limit(1);
+      const [material] = await db.select().from(materialTotals).where((0, import_drizzle_orm31.eq)(materialTotals.siteId, siteId)).limit(1);
       if (!material) {
         return sendSiteOpsResponse(req, res, {
           message: "No material total found for this site",
@@ -18187,7 +18869,7 @@ var materialTotalService = {
   deleteBySiteId: async (req, res) => {
     try {
       const siteId = parseInt(String(req.params.id), 10);
-      await db.delete(materialTotals).where((0, import_drizzle_orm30.eq)(materialTotals.siteId, siteId));
+      await db.delete(materialTotals).where((0, import_drizzle_orm31.eq)(materialTotals.siteId, siteId));
       return sendSiteOpsResponse(req, res, {
         message: "Material total deleted successfully",
         status: 200
@@ -18212,11 +18894,15 @@ var materialTotal_default = router23;
 
 // src/site-ops/routes/stageMaterial.ts
 var import_express24 = require("express");
+init_middleware();
 
 // src/site-ops/services/stageMaterialService.ts
-var import_drizzle_orm31 = require("drizzle-orm");
+var import_drizzle_orm32 = require("drizzle-orm");
 init_db();
 init_site_ops_schema();
+init_response();
+init_utils();
+init_requestsService();
 var stageMaterialService = {
   createOrUpdate: async (req, res) => {
     try {
@@ -18263,25 +18949,25 @@ var stageMaterialService = {
           const productId = String(item.productId || "").trim();
           if (!productId) continue;
           const [existingExtra] = await db.select().from(extraMaterials).where(
-            (0, import_drizzle_orm31.and)(
-              (0, import_drizzle_orm31.eq)(extraMaterials.siteId, Number(siteId)),
-              (0, import_drizzle_orm31.eq)(extraMaterials.productId, productId)
+            (0, import_drizzle_orm32.and)(
+              (0, import_drizzle_orm32.eq)(extraMaterials.siteId, Number(siteId)),
+              (0, import_drizzle_orm32.eq)(extraMaterials.productId, productId)
             )
           ).limit(1);
           if (existingExtra) {
             item.purchase_qty = existingExtra.purchase_qty || 0;
             item.rate = existingExtra.rate || item.rate || 0;
             item.amount = existingExtra.amount || item.amount || 0;
-            await db.delete(extraMaterials).where((0, import_drizzle_orm31.eq)(extraMaterials.id, existingExtra.id));
+            await db.delete(extraMaterials).where((0, import_drizzle_orm32.eq)(extraMaterials.id, existingExtra.id));
           }
         }
         stage.items = mergeStageItems(items);
         if (!Array.isArray(stage.extraMaterial)) stage.extraMaterial = [];
       }
-      const [existing] = await db.select().from(stageMaterials).where((0, import_drizzle_orm31.eq)(stageMaterials.siteId, Number(siteId))).limit(1);
+      const [existing] = await db.select().from(stageMaterials).where((0, import_drizzle_orm32.eq)(stageMaterials.siteId, Number(siteId))).limit(1);
       let stageResult;
       if (existing) {
-        const [updated] = await db.update(stageMaterials).set({ data: stageData, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm31.eq)(stageMaterials.siteId, Number(siteId))).returning();
+        const [updated] = await db.update(stageMaterials).set({ data: stageData, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm32.eq)(stageMaterials.siteId, Number(siteId))).returning();
         stageResult = updated;
       } else {
         const stageNames = Object.keys(stageData);
@@ -18289,7 +18975,7 @@ var stageMaterialService = {
         const [created] = await db.insert(stageMaterials).values({ siteId: Number(siteId), data: stageData }).returning();
         stageResult = created;
         if (firstStageName) {
-          await db.update(constructionSites).set({ currentStage: firstStageName, updated_at: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm31.eq)(constructionSites.id, Number(siteId)));
+          await db.update(constructionSites).set({ currentStage: firstStageName, updated_at: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm32.eq)(constructionSites.id, Number(siteId)));
         }
       }
       const materialTotalsMap = {};
@@ -18334,9 +19020,9 @@ var stageMaterialService = {
         purchase_qty: parseFloat((item.purchase_qty || 0).toFixed(6)),
         amount: parseFloat((item.amount || 0).toFixed(6))
       }));
-      const [existingTotal] = await db.select({ id: materialTotals.id }).from(materialTotals).where((0, import_drizzle_orm31.eq)(materialTotals.siteId, Number(siteId))).limit(1);
+      const [existingTotal] = await db.select({ id: materialTotals.id }).from(materialTotals).where((0, import_drizzle_orm32.eq)(materialTotals.siteId, Number(siteId))).limit(1);
       if (existingTotal) {
-        await db.update(materialTotals).set({ data: formattedData, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm31.eq)(materialTotals.siteId, Number(siteId)));
+        await db.update(materialTotals).set({ data: formattedData, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm32.eq)(materialTotals.siteId, Number(siteId)));
       } else {
         await db.insert(materialTotals).values({
           siteId: Number(siteId),
@@ -18377,7 +19063,7 @@ var stageMaterialService = {
           );
         }
       }
-      const [material] = await db.select().from(stageMaterials).where((0, import_drizzle_orm31.eq)(stageMaterials.siteId, siteId)).limit(1);
+      const [material] = await db.select().from(stageMaterials).where((0, import_drizzle_orm32.eq)(stageMaterials.siteId, siteId)).limit(1);
       if (!material) {
         return sendSiteOpsResponse(req, res, {
           message: "No material total found for this site",
@@ -18406,7 +19092,7 @@ var stageMaterialService = {
           status: 400
         });
       }
-      await db.delete(stageMaterials).where((0, import_drizzle_orm31.eq)(stageMaterials.siteId, siteId));
+      await db.delete(stageMaterials).where((0, import_drizzle_orm32.eq)(stageMaterials.siteId, siteId));
       return sendSiteOpsResponse(req, res, {
         message: "Stage material deleted successfully",
         status: 200
@@ -18431,12 +19117,16 @@ var stageMaterial_default = router24;
 
 // src/site-ops/routes/stage.ts
 var import_express25 = require("express");
+init_middleware();
 
 // src/site-ops/services/stageService.ts
-var import_drizzle_orm32 = require("drizzle-orm");
+var import_drizzle_orm33 = require("drizzle-orm");
 init_db();
 init_schema();
 init_site_ops_schema();
+init_middleware();
+init_response();
+init_utils();
 var coerceInventoryProductId2 = (value) => {
   const id = String(value ?? "").trim();
   return id || null;
@@ -18452,7 +19142,7 @@ var DEFAULT_PLOT_SIZES = [
 ];
 var hasManagementAccess = (role) => hasAnySiteOpsRole(role, ["admin", "super_admin", "director", "qa"]);
 async function ensureDefaultPlotSizes() {
-  const [row] = await db.select({ cnt: import_drizzle_orm32.sql`count(*)::int` }).from(plotSizes);
+  const [row] = await db.select({ cnt: import_drizzle_orm33.sql`count(*)::int` }).from(plotSizes);
   if (Number(row?.cnt || 0) > 0) return;
   await db.insert(plotSizes).values(DEFAULT_PLOT_SIZES).onConflictDoNothing();
 }
@@ -18460,7 +19150,7 @@ async function resolvePlotSizeId(raw) {
   if (raw == null || raw === "") return null;
   const asNumber = Number(raw);
   if (Number.isFinite(asNumber) && asNumber > 0) {
-    const [byId] = await db.select({ id: plotSizes.id }).from(plotSizes).where((0, import_drizzle_orm32.eq)(plotSizes.id, asNumber)).limit(1);
+    const [byId] = await db.select({ id: plotSizes.id }).from(plotSizes).where((0, import_drizzle_orm33.eq)(plotSizes.id, asNumber)).limit(1);
     return byId?.id || null;
   }
   const name = String(raw).trim();
@@ -18469,11 +19159,11 @@ async function resolvePlotSizeId(raw) {
   return byName?.id || null;
 }
 async function loadStageWithItems(stageId) {
-  const [stage] = await db.select().from(stages).where((0, import_drizzle_orm32.eq)(stages.id, stageId)).limit(1);
+  const [stage] = await db.select().from(stages).where((0, import_drizzle_orm33.eq)(stages.id, stageId)).limit(1);
   if (!stage) return null;
   let plotSize = null;
   if (stage.plotSizeId) {
-    const [ps] = await db.select({ id: plotSizes.id, name: plotSizes.name, sortOrder: plotSizes.sortOrder }).from(plotSizes).where((0, import_drizzle_orm32.eq)(plotSizes.id, stage.plotSizeId)).limit(1);
+    const [ps] = await db.select({ id: plotSizes.id, name: plotSizes.name, sortOrder: plotSizes.sortOrder }).from(plotSizes).where((0, import_drizzle_orm33.eq)(plotSizes.id, stage.plotSizeId)).limit(1);
     plotSize = ps || null;
   }
   const items = await db.select({
@@ -18489,7 +19179,7 @@ async function loadStageWithItems(stageId) {
       unit: productsInventory.unit,
       company_name: productsInventory.company_name
     }
-  }).from(stageItems).leftJoin(productsInventory, (0, import_drizzle_orm32.eq)(stageItems.productId, productsInventory.id)).where((0, import_drizzle_orm32.eq)(stageItems.stageId, stageId)).orderBy((0, import_drizzle_orm32.asc)(stageItems.id));
+  }).from(stageItems).leftJoin(productsInventory, (0, import_drizzle_orm33.eq)(stageItems.productId, productsInventory.id)).where((0, import_drizzle_orm33.eq)(stageItems.stageId, stageId)).orderBy((0, import_drizzle_orm33.asc)(stageItems.id));
   return {
     ...stage,
     plotSize,
@@ -18513,7 +19203,7 @@ var stageService = {
   listPlotSizes: async (req, res) => {
     try {
       await ensureDefaultPlotSizes();
-      const rows = await db.select().from(plotSizes).orderBy((0, import_drizzle_orm32.asc)(plotSizes.sortOrder), (0, import_drizzle_orm32.asc)(plotSizes.name));
+      const rows = await db.select().from(plotSizes).orderBy((0, import_drizzle_orm33.asc)(plotSizes.sortOrder), (0, import_drizzle_orm33.asc)(plotSizes.name));
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Plot sizes fetched successfully",
@@ -18542,7 +19232,7 @@ var stageService = {
           message: "Plot size name is required"
         });
       }
-      const [maxSort] = await db.select({ v: (0, import_drizzle_orm32.max)(plotSizes.sortOrder) }).from(plotSizes);
+      const [maxSort] = await db.select({ v: (0, import_drizzle_orm33.max)(plotSizes.sortOrder) }).from(plotSizes);
       const sortOrder = Number.isFinite(Number(req.body?.sortOrder)) ? Number(req.body.sortOrder) : Number(maxSort?.v || 0) + 1;
       const [created] = await db.insert(plotSizes).values({ name, sortOrder }).returning();
       return sendSiteOpsResponse(req, res, {
@@ -18578,7 +19268,7 @@ var stageService = {
       if (req.body?.sortOrder != null && Number.isFinite(Number(req.body.sortOrder))) {
         patch.sortOrder = Number(req.body.sortOrder);
       }
-      const [updated] = await db.update(plotSizes).set(patch).where((0, import_drizzle_orm32.eq)(plotSizes.id, id)).returning();
+      const [updated] = await db.update(plotSizes).set(patch).where((0, import_drizzle_orm33.eq)(plotSizes.id, id)).returning();
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Plot size updated successfully",
@@ -18607,7 +19297,7 @@ var stageService = {
           message: "Plot size id is required"
         });
       }
-      const [existing] = await db.select().from(plotSizes).where((0, import_drizzle_orm32.eq)(plotSizes.id, id)).limit(1);
+      const [existing] = await db.select().from(plotSizes).where((0, import_drizzle_orm33.eq)(plotSizes.id, id)).limit(1);
       if (!existing) {
         return sendSiteOpsResponse(req, res, { status: 404, message: "Plot size not found" });
       }
@@ -18617,14 +19307,14 @@ var stageService = {
           message: "The default Other plot size cannot be deleted"
         });
       }
-      const [stageCount] = await db.select({ cnt: import_drizzle_orm32.sql`count(*)::int` }).from(stages).where((0, import_drizzle_orm32.eq)(stages.plotSizeId, id));
+      const [stageCount] = await db.select({ cnt: import_drizzle_orm33.sql`count(*)::int` }).from(stages).where((0, import_drizzle_orm33.eq)(stages.plotSizeId, id));
       if (Number(stageCount?.cnt || 0) > 0) {
         return sendSiteOpsResponse(req, res, {
           status: 400,
           message: "Cannot delete plot size that still has stages"
         });
       }
-      await db.delete(plotSizes).where((0, import_drizzle_orm32.eq)(plotSizes.id, id));
+      await db.delete(plotSizes).where((0, import_drizzle_orm33.eq)(plotSizes.id, id));
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Plot size deleted successfully"
@@ -18651,9 +19341,9 @@ var stageService = {
             data: []
           });
         }
-        stageRows = await db.select().from(stages).where((0, import_drizzle_orm32.eq)(stages.plotSizeId, plotSizeId)).orderBy((0, import_drizzle_orm32.asc)(stages.id));
+        stageRows = await db.select().from(stages).where((0, import_drizzle_orm33.eq)(stages.plotSizeId, plotSizeId)).orderBy((0, import_drizzle_orm33.asc)(stages.id));
       } else {
-        stageRows = await db.select().from(stages).orderBy((0, import_drizzle_orm32.asc)(stages.id));
+        stageRows = await db.select().from(stages).orderBy((0, import_drizzle_orm33.asc)(stages.id));
       }
       const data = await Promise.all(stageRows.map((s) => loadStageWithItems(s.id)));
       return sendSiteOpsResponse(req, res, {
@@ -18736,7 +19426,7 @@ var stageService = {
           req.body?.plotSizeId ?? req.body?.plot_size ?? req.body?.plotSize
         );
       }
-      const [updated] = await db.update(stages).set(patch).where((0, import_drizzle_orm32.eq)(stages.id, stageId)).returning();
+      const [updated] = await db.update(stages).set(patch).where((0, import_drizzle_orm33.eq)(stages.id, stageId)).returning();
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Stage updated successfully",
@@ -18765,11 +19455,11 @@ var stageService = {
           message: "stage id is required"
         });
       }
-      const [existing] = await db.select({ id: stages.id, name: stages.name }).from(stages).where((0, import_drizzle_orm32.eq)(stages.id, stageId)).limit(1);
+      const [existing] = await db.select({ id: stages.id, name: stages.name }).from(stages).where((0, import_drizzle_orm33.eq)(stages.id, stageId)).limit(1);
       if (!existing) {
         return sendSiteOpsResponse(req, res, { status: 404, message: "Stage not found" });
       }
-      await db.delete(stages).where((0, import_drizzle_orm32.eq)(stages.id, stageId));
+      await db.delete(stages).where((0, import_drizzle_orm33.eq)(stages.id, stageId));
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Stage deleted successfully",
@@ -18800,13 +19490,13 @@ var stageService = {
         });
       }
       const [[stage], [product]] = await Promise.all([
-        db.select({ id: stages.id }).from(stages).where((0, import_drizzle_orm32.eq)(stages.id, stageId)).limit(1),
+        db.select({ id: stages.id }).from(stages).where((0, import_drizzle_orm33.eq)(stages.id, stageId)).limit(1),
         db.select({
           id: productsInventory.id,
           name: productsInventory.name,
           unit: productsInventory.unit,
           company_name: productsInventory.company_name
-        }).from(productsInventory).where((0, import_drizzle_orm32.eq)(productsInventory.id, productId)).limit(1)
+        }).from(productsInventory).where((0, import_drizzle_orm33.eq)(productsInventory.id, productId)).limit(1)
       ]);
       if (!stage || !product) {
         return sendSiteOpsResponse(req, res, {
@@ -18816,7 +19506,7 @@ var stageService = {
       }
       let qty = Number(req.body?.qty);
       if (!Number.isFinite(qty)) {
-        const [lastItem] = await db.select({ qty: stageItems.qty }).from(stageItems).where((0, import_drizzle_orm32.eq)(stageItems.productId, productId)).orderBy((0, import_drizzle_orm32.desc)(stageItems.createdAt)).limit(1);
+        const [lastItem] = await db.select({ qty: stageItems.qty }).from(stageItems).where((0, import_drizzle_orm33.eq)(stageItems.productId, productId)).orderBy((0, import_drizzle_orm33.desc)(stageItems.createdAt)).limit(1);
         qty = Number(lastItem?.qty || 0);
       }
       const [created] = await db.insert(stageItems).values({ stageId, productId, qty }).returning();
@@ -18858,12 +19548,12 @@ var stageService = {
           message: "stageId and at least one productId are required"
         });
       }
-      const [stage] = await db.select({ id: stages.id }).from(stages).where((0, import_drizzle_orm32.eq)(stages.id, stageId)).limit(1);
+      const [stage] = await db.select({ id: stages.id }).from(stages).where((0, import_drizzle_orm33.eq)(stages.id, stageId)).limit(1);
       if (!stage) {
         return sendSiteOpsResponse(req, res, { status: 404, message: "Stage not found" });
       }
       const uniqueProductIds = [...new Set(productIds)];
-      const existingProducts = await db.select({ id: productsInventory.id }).from(productsInventory).where((0, import_drizzle_orm32.inArray)(productsInventory.id, uniqueProductIds));
+      const existingProducts = await db.select({ id: productsInventory.id }).from(productsInventory).where((0, import_drizzle_orm33.inArray)(productsInventory.id, uniqueProductIds));
       const existingProductIds = new Set(existingProducts.map((p) => p.id));
       const validProductIds = uniqueProductIds.filter(
         (id) => existingProductIds.has(id)
@@ -18911,7 +19601,7 @@ var stageService = {
           message: "stageId and itemId are required"
         });
       }
-      const [existing] = await db.select().from(stageItems).where((0, import_drizzle_orm32.and)((0, import_drizzle_orm32.eq)(stageItems.id, itemId), (0, import_drizzle_orm32.eq)(stageItems.stageId, stageId))).limit(1);
+      const [existing] = await db.select().from(stageItems).where((0, import_drizzle_orm33.and)((0, import_drizzle_orm33.eq)(stageItems.id, itemId), (0, import_drizzle_orm33.eq)(stageItems.stageId, stageId))).limit(1);
       if (!existing) {
         return sendSiteOpsResponse(req, res, { status: 404, message: "Stage item not found" });
       }
@@ -18921,7 +19611,7 @@ var stageService = {
         if (!productId) {
           return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid productId" });
         }
-        const [product] = await db.select({ id: productsInventory.id }).from(productsInventory).where((0, import_drizzle_orm32.eq)(productsInventory.id, productId)).limit(1);
+        const [product] = await db.select({ id: productsInventory.id }).from(productsInventory).where((0, import_drizzle_orm33.eq)(productsInventory.id, productId)).limit(1);
         if (!product) {
           return sendSiteOpsResponse(req, res, { status: 404, message: "Product not found" });
         }
@@ -18934,7 +19624,7 @@ var stageService = {
         }
         patch.qty = qty;
       }
-      const [updated] = await db.update(stageItems).set(patch).where((0, import_drizzle_orm32.eq)(stageItems.id, itemId)).returning();
+      const [updated] = await db.update(stageItems).set(patch).where((0, import_drizzle_orm33.eq)(stageItems.id, itemId)).returning();
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Stage item updated successfully",
@@ -18964,7 +19654,7 @@ var stageService = {
           message: "stageId and itemId are required"
         });
       }
-      await db.delete(stageItems).where((0, import_drizzle_orm32.and)((0, import_drizzle_orm32.eq)(stageItems.id, itemId), (0, import_drizzle_orm32.eq)(stageItems.stageId, stageId)));
+      await db.delete(stageItems).where((0, import_drizzle_orm33.and)((0, import_drizzle_orm33.eq)(stageItems.id, itemId), (0, import_drizzle_orm33.eq)(stageItems.stageId, stageId)));
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Stage item deleted successfully"
@@ -18998,11 +19688,14 @@ var stage_default = router25;
 
 // src/site-ops/routes/product.ts
 var import_express26 = require("express");
+init_middleware();
 
 // src/site-ops/services/productsService.ts
-var import_drizzle_orm33 = require("drizzle-orm");
+var import_drizzle_orm34 = require("drizzle-orm");
 init_schema();
 init_db();
+init_response();
+init_utils();
 function toSiteOpsProduct(row) {
   return {
     id: row.id,
@@ -19172,12 +19865,14 @@ var product_default = router26;
 
 // src/site-ops/routes/extraMaterial.ts
 var import_express27 = require("express");
+init_middleware();
 
 // src/site-ops/services/extraMaterialService.ts
-var import_drizzle_orm34 = require("drizzle-orm");
+var import_drizzle_orm35 = require("drizzle-orm");
 init_db();
 init_schema();
 init_site_ops_schema();
+init_response();
 var extraMaterialService = {
   getExtraMaterialsBySite: async (req, res) => {
     try {
@@ -19197,7 +19892,7 @@ var extraMaterialService = {
           unit: productsInventory.unit,
           company_name: productsInventory.company_name
         }
-      }).from(extraMaterials).leftJoin(productsInventory, (0, import_drizzle_orm34.eq)(extraMaterials.productId, productsInventory.id)).where((0, import_drizzle_orm34.eq)(extraMaterials.siteId, siteId)).orderBy((0, import_drizzle_orm34.desc)(extraMaterials.createdAt));
+      }).from(extraMaterials).leftJoin(productsInventory, (0, import_drizzle_orm35.eq)(extraMaterials.productId, productsInventory.id)).where((0, import_drizzle_orm35.eq)(extraMaterials.siteId, siteId)).orderBy((0, import_drizzle_orm35.desc)(extraMaterials.createdAt));
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Extra materials fetched successfully",
@@ -19229,11 +19924,14 @@ var extraMaterial_default = router27;
 
 // src/site-ops/routes/contractorData.ts
 var import_express28 = require("express");
+init_middleware();
 
 // src/site-ops/services/contractorDataService.ts
-var import_drizzle_orm35 = require("drizzle-orm");
+var import_drizzle_orm36 = require("drizzle-orm");
 init_db();
 init_site_ops_schema();
+init_response();
+init_utils();
 var normalizeContractorRows = (rows) => rows.map((row, index3) => {
   const normalizedName = String(row?.name || "").trim().toUpperCase();
   return {
@@ -19269,10 +19967,10 @@ var contractorDataService = {
         return sendSiteOpsResponse(req, res, { status: 404, message: "Site not found" });
       }
       const payload = { contractors: normalizeContractorRows(data) };
-      const [existing] = await db.select({ id: contractorData.id }).from(contractorData).where((0, import_drizzle_orm35.eq)(contractorData.siteId, siteId)).limit(1);
+      const [existing] = await db.select({ id: contractorData.id }).from(contractorData).where((0, import_drizzle_orm36.eq)(contractorData.siteId, siteId)).limit(1);
       let saved;
       if (existing) {
-        [saved] = await db.update(contractorData).set({ data: payload, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm35.eq)(contractorData.siteId, siteId)).returning();
+        [saved] = await db.update(contractorData).set({ data: payload, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm36.eq)(contractorData.siteId, siteId)).returning();
       } else {
         [saved] = await db.insert(contractorData).values({ siteId, data: payload }).returning();
       }
@@ -19298,7 +19996,7 @@ var contractorDataService = {
           message: "Valid siteId is required"
         });
       }
-      const [result] = await db.select().from(contractorData).where((0, import_drizzle_orm35.eq)(contractorData.siteId, siteId)).limit(1);
+      const [result] = await db.select().from(contractorData).where((0, import_drizzle_orm36.eq)(contractorData.siteId, siteId)).limit(1);
       const rawData = result?.data;
       const contractors = Array.isArray(rawData) ? rawData : Array.isArray(rawData?.contractors) ? rawData.contractors : [];
       return sendSiteOpsResponse(req, res, {
@@ -19329,7 +20027,7 @@ var contractorDataService = {
           message: "Valid siteId is required"
         });
       }
-      await db.delete(contractorData).where((0, import_drizzle_orm35.eq)(contractorData.siteId, siteId));
+      await db.delete(contractorData).where((0, import_drizzle_orm36.eq)(contractorData.siteId, siteId));
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Contractor data deleted successfully"
@@ -19354,13 +20052,17 @@ var contractorData_default = router28;
 
 // src/site-ops/routes/agreementData.ts
 var import_express29 = require("express");
+init_middleware();
 
 // src/site-ops/services/agreementDataService.ts
 var import_fs = __toESM(require("fs"), 1);
 var import_path2 = __toESM(require("path"), 1);
-var import_drizzle_orm36 = require("drizzle-orm");
+var import_drizzle_orm37 = require("drizzle-orm");
 init_db();
 init_site_ops_schema();
+init_middleware();
+init_response();
+init_utils();
 var UPLOADS_DIR = "uploads";
 var MAX_AGREEMENT_FILE_BYTES = 20 * 1024 * 1024;
 var UPLOADS_ROOT = process.env.VERCEL === "1" ? import_path2.default.join("/tmp", UPLOADS_DIR, "agreements") : import_path2.default.join(process.cwd(), UPLOADS_DIR, "agreements");
@@ -19438,7 +20140,7 @@ var persistIncomingFile = async (siteId, file) => {
       data: "",
       filePath
     };
-    const [updated] = await db.update(agreementData).set({ data: payload2, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm36.eq)(agreementData.id, row2.id)).returning();
+    const [updated] = await db.update(agreementData).set({ data: payload2, updatedAt: /* @__PURE__ */ new Date() }).where((0, import_drizzle_orm37.eq)(agreementData.id, row2.id)).returning();
     return updated;
   }
   const payload = {
@@ -19516,7 +20218,7 @@ var agreementDataService = {
       if (!await siteExists(siteId)) {
         return sendSiteOpsResponse(req, res, { status: 404, message: "Site not found" });
       }
-      const existingRows = await db.select().from(agreementData).where((0, import_drizzle_orm36.eq)(agreementData.siteId, siteId));
+      const existingRows = await db.select().from(agreementData).where((0, import_drizzle_orm37.eq)(agreementData.siteId, siteId));
       const existingSignatures = new Set(
         existingRows.map((row) => normalizeAgreementFile(row?.data)).filter((item) => item.fileName).map(
           (item) => item.filePath ? `${item.fileName}::${item.size}::${item.filePath}` : `${item.fileName}::${item.size}::${String(item.data || "").slice(0, 64)}`
@@ -19528,7 +20230,7 @@ var agreementDataService = {
         existingSignatures.add(signature);
         await persistIncomingFile(siteId, file);
       }
-      const saved = await db.select().from(agreementData).where((0, import_drizzle_orm36.eq)(agreementData.siteId, siteId)).orderBy((0, import_drizzle_orm36.desc)(agreementData.createdAt));
+      const saved = await db.select().from(agreementData).where((0, import_drizzle_orm37.eq)(agreementData.siteId, siteId)).orderBy((0, import_drizzle_orm37.desc)(agreementData.createdAt));
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Agreement data saved successfully",
@@ -19555,7 +20257,7 @@ var agreementDataService = {
           message: "Valid siteId is required"
         });
       }
-      const rows = await db.select().from(agreementData).where((0, import_drizzle_orm36.eq)(agreementData.siteId, siteId)).orderBy((0, import_drizzle_orm36.desc)(agreementData.createdAt));
+      const rows = await db.select().from(agreementData).where((0, import_drizzle_orm37.eq)(agreementData.siteId, siteId)).orderBy((0, import_drizzle_orm37.desc)(agreementData.createdAt));
       return sendSiteOpsResponse(req, res, {
         status: 200,
         message: "Agreement data fetched successfully",
@@ -19578,7 +20280,7 @@ var agreementDataService = {
       if (!Number.isFinite(fileId) || fileId <= 0) {
         return sendSiteOpsResponse(req, res, { status: 400, message: "Invalid file id" });
       }
-      const [row] = await db.select().from(agreementData).where((0, import_drizzle_orm36.eq)(agreementData.id, fileId)).limit(1);
+      const [row] = await db.select().from(agreementData).where((0, import_drizzle_orm37.eq)(agreementData.id, fileId)).limit(1);
       if (!row) {
         return sendSiteOpsResponse(req, res, {
           status: 404,
@@ -19634,8 +20336,8 @@ var agreementDataService = {
           message: "Valid siteId is required"
         });
       }
-      const existingRows = await db.select().from(agreementData).where((0, import_drizzle_orm36.eq)(agreementData.siteId, siteId));
-      await db.delete(agreementData).where((0, import_drizzle_orm36.eq)(agreementData.siteId, siteId));
+      const existingRows = await db.select().from(agreementData).where((0, import_drizzle_orm37.eq)(agreementData.siteId, siteId));
+      await db.delete(agreementData).where((0, import_drizzle_orm37.eq)(agreementData.siteId, siteId));
       for (const row of existingRows) {
         removeStoredFile(row.id, normalizeAgreementFile(row.data), siteId);
       }
@@ -19676,18 +20378,18 @@ var agreementDataService = {
       }
       let deletedRow = null;
       if (Number.isFinite(fileId) && fileId > 0) {
-        const [row] = await db.select().from(agreementData).where((0, import_drizzle_orm36.and)((0, import_drizzle_orm36.eq)(agreementData.id, fileId), (0, import_drizzle_orm36.eq)(agreementData.siteId, siteId))).limit(1);
+        const [row] = await db.select().from(agreementData).where((0, import_drizzle_orm37.and)((0, import_drizzle_orm37.eq)(agreementData.id, fileId), (0, import_drizzle_orm37.eq)(agreementData.siteId, siteId))).limit(1);
         if (row) {
           deletedRow = row;
-          await db.delete(agreementData).where((0, import_drizzle_orm36.and)((0, import_drizzle_orm36.eq)(agreementData.id, fileId), (0, import_drizzle_orm36.eq)(agreementData.siteId, siteId)));
+          await db.delete(agreementData).where((0, import_drizzle_orm37.and)((0, import_drizzle_orm37.eq)(agreementData.id, fileId), (0, import_drizzle_orm37.eq)(agreementData.siteId, siteId)));
         }
       } else {
-        const rows = await db.select().from(agreementData).where((0, import_drizzle_orm36.eq)(agreementData.siteId, siteId));
+        const rows = await db.select().from(agreementData).where((0, import_drizzle_orm37.eq)(agreementData.siteId, siteId));
         for (const row of rows) {
           const normalized = normalizeAgreementFile(row.data);
           if (normalized.fileName === fileName) {
             deletedRow = row;
-            await db.delete(agreementData).where((0, import_drizzle_orm36.eq)(agreementData.id, row.id));
+            await db.delete(agreementData).where((0, import_drizzle_orm37.eq)(agreementData.id, row.id));
             break;
           }
         }
@@ -19721,6 +20423,8 @@ var agreementData_default = router29;
 
 // src/site-ops/routes/file.ts
 var import_express30 = require("express");
+init_middleware();
+init_response();
 var router30 = (0, import_express30.Router)();
 router30.use(siteOpsAuth);
 router30.all("*", (req, res) => {
@@ -19733,6 +20437,8 @@ var file_default = router30;
 
 // src/site-ops/routes/notification.ts
 var import_express31 = require("express");
+init_middleware();
+init_response();
 var router31 = (0, import_express31.Router)();
 router31.use(siteOpsAuth);
 router31.get(

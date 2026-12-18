@@ -3630,8 +3630,12 @@ export const transactionsService = {
               ? currentQuantity + purchaseQuantity
               : currentQuantity;
 
-          // Generate batch number
-          const batchNumber = await batchInventoryService.generateBatchNumber(productCalc.product_id);
+          // Generate batch number on the same connection as this purchase tx
+          // (Vercel pool max=1 — using global db here deadlocks until connect timeout).
+          const batchNumber = await batchInventoryService.generateBatchNumber(
+            productCalc.product_id,
+            tx,
+          );
 
           // Create batch record with discounted values and location
           const batchData = {
